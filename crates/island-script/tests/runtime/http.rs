@@ -7,6 +7,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use windows::{
+    Win32::System::Registry::*,
+    core::{GUID, HSTRING, Owned, s},
+};
 
 const OK: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok";
 const PARTIAL: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\nx";
@@ -219,12 +223,73 @@ fn redirects_require_opt_in_and_303_returns_the_final_get_response() {
     assert_eq!(target.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
 
+// 子进程把 HKCU 映射到独立的临时子树，走真实的 Windows 代理查询，不改用户网络设置。
+struct ProxyProfile(HSTRING, Owned<HKEY>);
+
+impl Drop for ProxyProfile {
+    fn drop(&mut self) {
+        // SAFETY: 先撤销本进程的映射，再删除夹具独占的临时子树。
+        unsafe {
+            RegOverridePredefKey(HKEY_CURRENT_USER, None).ok().unwrap();
+            RegDeleteTreeW(HKEY_CURRENT_USER, &self.0).ok().unwrap();
+        }
+    }
+}
+
+fn proxy_profile(server: &str) -> ProxyProfile {
+    let create = |parent, path: &HSTRING| {
+        let mut key = HKEY::default();
+        // SAFETY: 路径在调用期间有效，创建成功后由 Owned 独占并关闭句柄。
+        unsafe {
+            RegCreateKeyExW(
+                parent,
+                path,
+                None,
+                None,
+                REG_OPTION_VOLATILE,
+                KEY_ALL_ACCESS,
+                None,
+                &mut key,
+                None,
+            )
+            .ok()
+            .unwrap();
+            Owned::new(key)
+        }
+    };
+    let path = HSTRING::from(format!(r"Software\Island-HTTP-{:?}", GUID::new().unwrap()));
+    let root = create(HKEY_CURRENT_USER, &path);
+    let profile = ProxyProfile(path, root);
+    let settings = create(
+        *profile.1,
+        &HSTRING::from(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"),
+    );
+    // SAFETY: 值只写入临时子树，字符串为以 NUL 结尾的 ASCII；映射期间根句柄保持有效。
+    unsafe {
+        let set = |name, kind, bytes: &[u8]| {
+            RegSetValueExA(*settings, name, None, kind, Some(bytes))
+                .ok()
+                .unwrap();
+        };
+        set(s!("ProxyEnable"), REG_DWORD, &1u32.to_le_bytes());
+        set(s!("ProxyServer"), REG_SZ, format!("{server}\0").as_bytes());
+        // 取消 Windows 对回环地址的隐式绕过，仅对 localhost 保留例外。
+        set(s!("ProxyOverride"), REG_SZ, b"<-loopback>;localhost\0");
+        RegOverridePredefKey(HKEY_CURRENT_USER, Some(*profile.1))
+            .ok()
+            .unwrap();
+    }
+    profile
+}
+
 #[test]
 fn proxy_routes_and_credentials_are_request_local() {
     const CHILD: &str = "ISLAND_TEST_LUA_HTTP_PORTS";
     if let Ok(ports) = std::env::var(CHILD) {
-        let (origin, custom) = ports.split_once(':').unwrap();
+        let (origin, proxies) = ports.split_once(':').unwrap();
+        let (system, custom) = proxies.split_once(':').unwrap();
         let addr = |port: &str| format!("127.0.0.1:{}", port.parse::<u16>().unwrap());
+        let _profile = proxy_profile(&addr(system));
         let f = Fixture::new();
         f.plugin(
             "test",
@@ -236,10 +301,14 @@ fn proxy_routes_and_credentials_are_request_local() {
                 headers={Authorization="Bearer demo", Cookie="id=demo", ["X-Api-Key"]="demo"}
             }
             assert(r == nil and type(err) == "string")
-            assert(http.post(url .. "/direct", "", {proxy="", no_proxy=""}).body == "ok")
-            assert(http.get(url .. "/env", {no_proxy=""}).body == "ok")
-            assert(http.get(url .. "/bypass", {proxy=proxy}).body == "ok")
-            assert(http.request_async({url=url .. "/custom", proxy=proxy, no_proxy=""}, function(r)
+            assert(http.post(url .. "/direct", "", {proxy=""}).body == "ok")
+            assert(http.get(url .. "/system").body == "ok")
+            local local_url = url:gsub("127%.0%.0%.1", "localhost")
+            assert(http.get(local_url .. "/local", {no_proxy=""}).body == "ok")
+            assert(http.get(url .. "/skip", {no_proxy="127.0.0.1"}).body == "ok")
+            assert(http.get(url .. "/bypass", {proxy=proxy, no_proxy="localhost,127.0.0.1"}).body == "ok")
+            assert(http.get(url .. "/all", {proxy=proxy, no_proxy="*"}).body == "ok")
+            assert(http.request_async({url=url .. "/custom", proxy=proxy}, function(r)
                 island.activity {id=r.body}
             end))
         "#
@@ -250,15 +319,20 @@ fn proxy_routes_and_credentials_are_request_local() {
         return;
     }
 
-    // 只覆盖子进程的代理环境；源站和两种代理都由本测试监听。
-    let (origin, configured, custom) = (loopback(), loopback(), loopback());
+    // 只在子进程设置冲突的环境变量：环境代理不能接管请求，NO_PROXY 也不能绕过指定代理。
+    let (origin, system, custom, environment) = (loopback(), loopback(), loopback(), loopback());
     let addr = origin.local_addr().unwrap();
-    let proxy = format!("http://{}", configured.local_addr().unwrap());
+    let proxy = format!("http://{}", environment.local_addr().unwrap());
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", thread::current().name().unwrap()])
         .env(
             CHILD,
-            format!("{}:{}", addr.port(), custom.local_addr().unwrap().port()),
+            format!(
+                "{}:{}:{}",
+                addr.port(),
+                system.local_addr().unwrap().port(),
+                custom.local_addr().unwrap().port()
+            ),
         )
         .env("http_proxy", &proxy)
         .env("https_proxy", &proxy)
@@ -282,8 +356,11 @@ fn proxy_routes_and_credentials_are_request_local() {
     drop(tunnel);
     for (server, line) in [
         (&origin, "POST /direct"),
-        (&configured, &format!("GET http://{addr}/env")),
+        (&system, &format!("GET http://{addr}/system")),
+        (&origin, "GET /local"),
+        (&origin, "GET /skip"),
         (&origin, "GET /bypass"),
+        (&origin, "GET /all"),
         (&custom, &format!("GET http://{addr}/custom")),
     ] {
         let (mut peer, head) = request(server, line, b"");
@@ -291,6 +368,10 @@ fn proxy_routes_and_credentials_are_request_local() {
         peer.write_all(OK).unwrap();
     }
     assert!(child.wait().unwrap().success());
+    assert_eq!(
+        environment.accept().unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
 }
 
 #[test]

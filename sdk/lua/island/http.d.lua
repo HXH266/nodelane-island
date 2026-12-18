@@ -7,8 +7,8 @@
 ---@field connect_timeout_ms? integer # 连接阶段超时（毫秒），0 使用 libcurl 内建连接时限。
 ---@field follow_redirects? boolean # 只接受布尔值，默认 false。自动跳转可能把自定义头中的密钥发给其他站点。
 ---@field max_redirects? integer # 跟随重定向时的最大跳转次数，非负整数。
----@field proxy? string # 省略时由 libcurl 决定。"" 直连，或指定 HTTP(S)、SOCKS5、SOCKS5H 代理地址。不改写 no_proxy。
----@field no_proxy? string # 省略时由 libcurl 决定。逗号分隔绕过列表，"*" 全部绕过，"" 忽略环境变量 NO_PROXY。
+---@field proxy? string # 省略时跟随 Windows 系统代理。"" 强制直连，或指定 HTTP(S)、SOCKS5、SOCKS5H 代理地址。忽略代理环境变量。
+---@field no_proxy? string # 本次请求额外绕过代理的目标，逗号分隔。"*" 全部绕过，"" 或省略表示不额外绕过。
 ---@field proxy_username? string # 本次请求的代理用户名。
 ---@field proxy_password? string # 本次请求的代理密码。
 ---@field proxy_tunnel? boolean # true 要求通过 HTTP(S) 代理建立 CONNECT 隧道。

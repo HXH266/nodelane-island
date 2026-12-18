@@ -30,6 +30,7 @@ zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate
 windows = { version = "=0.62.2", features = [
     "ApplicationModel",
     "Data_Xml_Dom",
+    "Networking_Connectivity",
     "UI_Notifications_Management",
     "Win32_Foundation",
     "Win32_Globalization",

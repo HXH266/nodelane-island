@@ -1,16 +1,17 @@
 //! 所有代次共用一个按需启动的线程。只有它持有 curl 句柄；撤销方只删任务并唤醒。
 use super::{Outcome, Request, Response};
-use crate::{GenerationState, PluginEvent, mailbox::wait_ms};
+use crate::{GenerationState, PluginEvent, mailbox::wait_ms, pump::Apartment};
 use curl::{
     easy::{Easy2, Handler, List, WriteError},
     multi::{Easy2Handle, Multi, MultiWaker},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak},
     thread,
     time::{Duration, Instant},
 };
+use windows::{Foundation::Uri, Networking::Connectivity::NetworkInformation, core::HSTRING};
 
 const FAILED: &str = "HTTP request failed";
 const STOPPED: &str = "plugin stopped";
@@ -26,6 +27,20 @@ struct Queue {
     cancelled: bool,
     next: usize,
     jobs: BTreeMap<usize, Job>,
+    resolved: Vec<(usize, VecDeque<String>)>,
+}
+
+enum Transfer {
+    Resolving(Box<Request>, Box<dyn Fn()>),
+    Sending(Easy2Handle<Response>, VecDeque<String>),
+}
+
+impl Transfer {
+    fn cancel_lookup(&self) {
+        if let Self::Resolving(_, cancel) = self {
+            cancel();
+        }
+    }
 }
 
 struct Job {
@@ -188,35 +203,45 @@ fn worker() {
 }
 
 fn run(multi: &Multi) -> Result<(), curl::MultiError> {
+    let _com = Apartment::new();
     let mut active = BTreeMap::new();
     let mut next = 0;
     loop {
         let mut q = queue();
-        // 空闲时无限等新任务；有传输时由 socket、curl 截止时间或显式撤销唤醒。
+        // 空闲时无限等新任务；在途时由代理查询、socket、截止时间或显式撤销唤醒。
         if active.is_empty() {
             q.wake = None;
-            q = WORK.wait_while(q, |q| q.next == next).expect("HTTP queue");
+            q = WORK
+                .wait_while(q, |q| q.next == next && q.resolved.is_empty())
+                .expect("HTTP queue");
             q.wake = Some(multi.waker());
         }
         // 只取上次唤醒以后提交的任务，网络活动不反复扫描积压的回执。
-        let new: Vec<_> = q
+        let mut new: Vec<_> = q
             .jobs
             .range_mut(next..)
-            .filter_map(|(&id, j)| Some((id, j.pending.take()?)))
+            .filter_map(|(&id, j)| Some((id, j.pending.take()?, None)))
             .collect();
+        let resolved = std::mem::take(&mut q.resolved);
         next = q.next;
         drop(q);
-        for (id, request) in new {
+        for (id, routes) in resolved {
+            // 取消、超时或卸载已移除原请求，迟到的系统代理结果不能重新发起传输。
+            if let Some((_, Transfer::Resolving(request, _))) = active.remove(&id) {
+                new.push((id, *request, Some(routes)));
+            }
+        }
+        for (id, request, routes) in new {
             let deadline = request.deadline;
-            match start(multi, id, request) {
-                Ok(handle) => {
-                    active.insert(id, (deadline, handle));
+            match start(multi, id, request, routes) {
+                Ok(transfer) => {
+                    active.insert(id, (deadline, transfer));
                 }
                 Err(reason) => complete(id, Err(reason)),
             }
         }
         let mut q = queue();
-        // 在首次 perform 前也检查取消；Easy2Handle 析构关闭连接，必须放到锁外。
+        // 在首次 perform 前也检查取消；取消查询可能同步触发回调，和关闭连接一样必须放到锁外。
         let removed: Vec<_> = if std::mem::take(&mut q.cancelled) {
             active
                 .extract_if(.., |id, _| !q.jobs.contains_key(id))
@@ -225,12 +250,15 @@ fn run(multi: &Multi) -> Result<(), curl::MultiError> {
             Vec::new()
         };
         drop(q);
-        drop(removed);
+        for (_, (_, transfer)) in removed {
+            transfer.cancel_lookup();
+        }
         // curl 从首次 perform 才开始计时。用提交时的截止时间，连同批其他请求的准备也计入。
         let now = Instant::now();
-        active.retain(|&id, (deadline, _)| {
+        active.retain(|&id, (deadline, transfer)| {
             if deadline.is_some_and(|at| at <= now) {
                 complete(id, Err(TIMEOUT));
+                transfer.cancel_lookup();
                 return false;
             }
             true
@@ -240,11 +268,31 @@ fn run(multi: &Multi) -> Result<(), curl::MultiError> {
         }
         multi.perform()?;
         multi.messages(|msg| {
-            if let Some(result) = msg.result() {
-                let id = msg.token().expect("每个在途句柄都设置了请求号");
-                if let Some((deadline, handle)) = active.remove(&id) {
-                    complete(id, finish(handle, deadline, result));
+            let Some(result) = msg.result() else { return };
+            let id = msg.token().expect("每个在途句柄都设置了请求号");
+            let Some((deadline, Transfer::Sending(handle, routes))) = active.remove(&id) else {
+                return;
+            };
+            // 仅代理解析或建连失败且未发出请求时尝试下一项，避免重发 POST 或重放跳转。
+            if !routes.is_empty()
+                && result
+                    .as_ref()
+                    .is_err_and(|e| e.is_couldnt_resolve_proxy() || e.is_couldnt_connect())
+                && handle.request_size().ok() == Some(0)
+                && handle.redirect_count().ok() == Some(0)
+            {
+                let retry = multi
+                    .remove2(handle)
+                    .map_err(|_| FAILED)
+                    .and_then(|easy| send(multi, id, easy, routes));
+                match retry {
+                    Ok(transfer) => {
+                        active.insert(id, (deadline, transfer));
+                    }
+                    Err(reason) => complete(id, Err(reason)),
                 }
+            } else {
+                complete(id, finish(handle, deadline, result));
             }
         });
         if !active.is_empty() {
@@ -262,27 +310,69 @@ fn run(multi: &Multi) -> Result<(), curl::MultiError> {
 fn start(
     multi: &Multi,
     id: usize,
-    request: Request,
-) -> Result<Easy2Handle<Response>, &'static str> {
+    mut request: Request,
+    resolved: Option<VecDeque<String>>,
+) -> Result<Transfer, &'static str> {
     if request.deadline.is_some_and(|at| at <= Instant::now()) {
         return Err(TIMEOUT);
     }
-    let easy = easy(request).map_err(|_| FAILED)?;
+    let routes = match resolved {
+        Some(routes) => routes,
+        None if request.proxy.is_none() && request.no_proxy.as_deref() != Some("*") => {
+            let cancel = resolve_proxy(id, request.url.as_str()).map_err(|_| FAILED)?;
+            return Ok(Transfer::Resolving(Box::new(request), cancel));
+        }
+        None => VecDeque::from([request.proxy.take().unwrap_or_default()]),
+    };
+    send(multi, id, easy(request).map_err(|_| FAILED)?, routes)
+}
+
+fn send(
+    multi: &Multi,
+    id: usize,
+    mut easy: Easy2<Response>,
+    mut routes: VecDeque<String>,
+) -> Result<Transfer, &'static str> {
+    // 空列表表示查询失败或系统禁止连接；只有明确的空字符串才允许直连。
+    easy.proxy(&routes.pop_front().ok_or(FAILED)?)
+        .map_err(|_| FAILED)?;
     let mut handle = multi.add2(easy).map_err(|_| FAILED)?;
     handle.set_token(id).map_err(|_| FAILED)?;
-    Ok(handle)
+    Ok(Transfer::Sending(handle, routes))
+}
+
+fn resolve_proxy(id: usize, url: &str) -> windows::core::Result<Box<dyn Fn()>> {
+    // Windows 按目标地址处理系统例外和自动配置脚本。异步查询，避免阻塞其他插件的传输。
+    let uri = Uri::CreateUri(&HSTRING::from(url))?;
+    let query = NetworkInformation::GetProxyConfigurationAsync(&uri)?;
+    query.when(move |config| {
+        let routes = config.and_then(|config| {
+            let proxies = config.ProxyUris()?;
+            let mut routes = VecDeque::new();
+            for index in 0..proxies.Size()? {
+                routes.push_back(proxies.GetAt(index)?.RawUri()?.to_string_lossy());
+            }
+            if config.CanConnectDirectly()? {
+                routes.push_back(String::new());
+            }
+            Ok(routes)
+        });
+        let mut q = queue();
+        if q.jobs.get(&id).is_some_and(|job| job.result.is_none()) {
+            q.resolved.push((id, routes.unwrap_or_default()));
+            q.wake();
+        }
+    })?;
+    Ok(Box::new(move || {
+        let _ = query.Cancel();
+    }))
 }
 
 fn easy(mut request: Request) -> Result<Easy2<Response>, curl::Error> {
     let mut easy = Easy2::new(Response::default());
     easy.url(request.url.as_str())?;
-    // 缺省交给 curl；空串分别表示强制直连、覆盖环境中的免代理名单。
-    if let Some(proxy) = request.proxy {
-        easy.proxy(&proxy)?;
-    }
-    if let Some(skip) = request.no_proxy {
-        easy.noproxy(&skip)?;
-    }
+    // 即使指定了代理，libcurl 仍会读取 NO_PROXY，必须显式覆盖。
+    easy.noproxy(request.no_proxy.as_deref().unwrap_or_default())?;
     if let Some(user) = request.proxy_username {
         easy.proxy_username(&user)?;
     }
