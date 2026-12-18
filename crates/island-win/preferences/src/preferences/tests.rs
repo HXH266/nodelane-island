@@ -148,6 +148,15 @@ fn store_receipt(prefs: &Preferences) {
     });
 }
 
+fn searches(rx: &mpsc::Receiver<Command>) -> Vec<(String, Option<String>)> {
+    rx.try_iter()
+        .filter_map(|command| match command {
+            Command::Store(Action::Discover(q, url)) => Some((q, url)),
+            _ => None,
+        })
+        .collect()
+}
+
 fn down(x: f32, y: f32) -> PlatformInput {
     PlatformInput::MouseDown(MouseDownEvent {
         position: point(px(x), px(y)),
@@ -250,7 +259,9 @@ fn gated_window(target: Target, gate: Arc<Mutex<()>>) -> (Preferences, mpsc::Rec
     let welcome = target == Target::Welcome;
     let prefs = Preferences::new(move || {
         let snapshot = if welcome {
-            Snapshot::default()
+            let mut s = Snapshot::default();
+            Arc::make_mut(&mut s.store).sources = data::catalog().store.sources.clone();
+            s
         } else {
             data::catalog()
         };
@@ -362,8 +373,17 @@ fn notification_settings() {
 fn plugins() {
     let gate = Arc::<Mutex<()>>::default();
     let (prefs, rx) = gated_window(Target::Home, gate.clone());
+    let hold = gate.lock().unwrap();
     click(&prefs, 86., 124.);
+    // 在途时再次点击角标，不能排队重发同一查询。
+    click(&prefs, 165., 124.);
+    drop(hold);
+    store_receipt(&prefs);
+    shot(&prefs, "plugins-default");
+    assert_eq!(searches(&rx), [(String::new(), None)]);
+    click(&prefs, 280., 102.);
     shot(&prefs, "installed");
+    rx.try_iter().for_each(drop);
     click(&prefs, 650., 193.);
     thread::sleep(Duration::from_millis(350));
     shot(&prefs, "plugin-settings");
@@ -419,10 +439,7 @@ fn plugins() {
     keypress(&prefs, "escape");
     click(&prefs, 400., 102.);
     shot(&prefs, "discover");
-    assert!(
-        rx.try_iter()
-            .any(|c| matches!(c, Command::Store(Action::Discover(q)) if q.is_empty()))
-    );
+    assert!(searches(&rx).is_empty());
     click(&prefs, 320., 188.);
     shot(&prefs, "store-detail");
     assert!(drive(&prefs, |p, _, _| p.market.open()));
@@ -469,25 +486,28 @@ fn plugins() {
     keypress(&prefs, "enter");
     shot(&prefs, "source-offline");
     assert!(drive(&prefs, |p, _, _| p.snapshot.store.error.is_some()));
-    click(&prefs, 711., 306.);
-    keypress(&prefs, "ctrl-a");
-    type_input(&prefs, "https://mirror.example.org");
-    keypress(&prefs, "enter");
-    assert!(drive(&prefs, |p, _, _| p
-        .snapshot
-        .store
-        .sources
-        .iter()
-        .any(
-            |s| s.name == "主站" && s.url == "https://mirror.example.org"
-        )));
-    shot(&prefs, "source-saved");
-    keypress(&prefs, "escape");
-    assert!(!drive(&prefs, |p, _, _| p.market.open()));
     assert!(!rx.try_iter().any(|c| matches!(
         c,
         Command::TestAlert(_) | Command::Store(Action::Install(_) | Action::RemoveSource(_))
     )));
+    click(&prefs, 711., 306.);
+    keypress(&prefs, "ctrl-a");
+    type_input(&prefs, "https://mirror.example.org");
+    keypress(&prefs, "enter");
+    store_receipt(&prefs);
+    let mirror = drive(&prefs, |p, _, _| p.snapshot.store.sources[1].clone());
+    assert_eq!(mirror.url, "https://mirror.example.org");
+    shot(&prefs, "source-saved");
+    keypress(&prefs, "escape");
+    assert!(!drive(&prefs, |p, _, _| p.market.open()));
+    // 新增来源补查默认列表；单源提交的词不能在全源检查后重放。
+    assert_eq!(searches(&rx), [(String::new(), None)]);
+    let filter = Some(mirror.url.clone());
+    receipt(&prefs, move |p, cx| {
+        p.post(Command::Store(Action::Filter(filter)), cx)
+    });
+    store_receipt(&prefs);
+    assert_eq!(searches(&rx), [(String::new(), Some(mirror.url.clone()))]);
     click(&prefs, 946., 99.);
     // 私有桌面不启动系统输入法，直接走 GPUI 的预编辑与确定接口。
     drive(&prefs, |_, w, cx| {
@@ -501,16 +521,18 @@ fn plugins() {
         });
     });
     settle(&prefs);
-    assert!(
-        !rx.try_iter()
-            .any(|c| matches!(c, Command::Store(Action::Discover(_))))
-    );
+    assert!(searches(&rx).is_empty());
     type_input(&prefs, "专注");
     keypress(&prefs, "enter");
-    assert!(
-        rx.try_iter()
-            .any(|c| matches!(c, Command::Store(Action::Discover(q)) if q == "专注"))
-    );
+    store_receipt(&prefs);
+    assert_eq!(searches(&rx), [("专注".into(), Some(mirror.url))]);
+    click(&prefs, 280., 102.);
+    receipt(&prefs, |p, cx| {
+        p.post(Command::Store(Action::RefreshAll), cx)
+    });
+    click(&prefs, 400., 102.);
+    store_receipt(&prefs);
+    assert_eq!(searches(&rx), [(String::new(), None)]);
     click(&prefs, 510., 100.);
     shot(&prefs, "updates");
     let hold = gate.lock().unwrap();
@@ -542,8 +564,11 @@ fn plugins() {
         && p.install_error.is_none()
         && p.snapshot.store.updates[0].error.is_some()));
     click(&prefs, 452., 300.);
+    store_receipt(&prefs);
     assert!(drive(&prefs, |p, _, _| p.install_error.is_none()
-        && p.snapshot.store.updates.is_empty()));
+        && p.snapshot.store.updates.is_empty()
+        && p.snapshot.store.update_count == 0));
+    shot(&prefs, "updates-empty");
     prefs.shutdown().unwrap();
 }
 
@@ -656,7 +681,6 @@ fn discover_open() {
     });
     settle(&prefs);
     click(&prefs, 86., 124.);
-    click(&prefs, 400., 102.);
     shot(&prefs, "discover-after");
     let on_card = |p: &mut Panel, w: &mut Window, _: &mut Context<Panel>| {
         p.detail.is_none()
@@ -733,7 +757,7 @@ fn discover_open() {
     click(&prefs, 243., 55.);
     shot(&prefs, "discover-return");
     assert!(drive(&prefs, |p, _, _| p.detail.is_none()
-        && p.market.query.as_deref() == Some("正在播放")
+        && p.market.query == "正在播放"
         && p.snapshot.store.filter.is_some()));
     prefs.shutdown().unwrap();
 
@@ -742,7 +766,6 @@ fn discover_open() {
         let gate = Arc::<Mutex<()>>::default();
         let (prefs, _rx) = gated_window(Target::Home, gate.clone());
         click(&prefs, 86., 124.);
-        click(&prefs, 400., 102.);
         store_receipt(&prefs);
         receipt(&prefs, |p, cx| {
             p.post(Command::Enable("music".into(), false), cx)
@@ -837,7 +860,7 @@ fn welcome_install() {
     drop(hold);
     store_receipt(&prefs);
     shot(&prefs, "welcome-offline");
-    assert!(matches!(rx.try_recv(), Ok(Command::Store(Action::Discover(q))) if q.is_empty()));
+    assert_eq!(searches(&rx), [(String::new(), None)]);
     click(&prefs, 1040., 47.);
     store_receipt(&prefs);
     shot(&prefs, "welcome-unselected");
@@ -919,12 +942,11 @@ fn package_updates() {
     shot(&prefs, "import");
     assert!(drive(&prefs, |p, _, _| p.market.open()
         && p.snapshot.store.detail.is_some()));
-    assert!(
-        rx.try_iter()
-            .any(|c| matches!(c, Command::Store(Action::Import(p)) if p == path))
-    );
+    assert!(matches!(rx.try_recv(), Ok(Command::Store(Action::Import(p))) if p == path));
     keypress(&prefs, "escape");
-    click(&prefs, 510., 100.);
+    prefs.open(Target::PluginUpdates).unwrap();
+    settle(&prefs);
+    assert!(searches(&rx).is_empty());
     assert!(drive(&prefs, |p, _, _| p.snapshot.store.auto_update));
     click(&prefs, 781., 47.);
     store_receipt(&prefs);
@@ -945,6 +967,23 @@ fn package_updates() {
         rx.try_iter()
             .any(|c| matches!(c, Command::Store(Action::UpdateAll(t)) if t == ["clock:1.2.0"]))
     );
+    // 提醒直达应解除旧筛选；再点一级入口才进入「发现」。
+    store_receipt(&prefs);
+    receipt(&prefs, |p, cx| {
+        let filter = Some(p.snapshot.store.sources[0].url.clone());
+        p.post(Command::Store(Action::Filter(filter)), cx)
+    });
+    prefs.open(Target::PluginUpdates).unwrap();
+    settle(&prefs);
+    store_receipt(&prefs);
+    assert!(drive(&prefs, |p, _, _| p.snapshot.store.filter.is_none()));
+    click(&prefs, 602., 32.);
+    assert!(rx.try_iter().any(
+        |c| matches!(c, Command::Store(Action::UpdateAll(t)) if t == ["timer:1.2.0", "clock:1.2.0"])
+    ));
+    click(&prefs, 28., 124.);
+    store_receipt(&prefs);
+    assert_eq!(searches(&rx), [(String::new(), None)]);
     prefs.shutdown().unwrap();
 }
 
@@ -1129,6 +1168,7 @@ fn slow_plugin() {
         && p.page == super::panel::Page::Overview));
     assert!(rx.try_iter().any(|c| matches!(c, Command::Select(None))));
     click(&prefs, 82., 126.);
+    click(&prefs, 280., 102.);
     click(&prefs, 650., 193.);
     let next = || rx.recv_timeout(Duration::from_secs(2));
     let fill = || {

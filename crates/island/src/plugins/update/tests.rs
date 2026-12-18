@@ -1,6 +1,6 @@
 use super::*;
 use island::upgrade::ZONE;
-use std::fs;
+use std::{fs, sync::mpsc};
 
 // scripts/update-manifest.py 用独立测试种子 bytes(range(32)) 对 b"abc" 生成。
 const KEY: &str = "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8";

@@ -1,5 +1,6 @@
 //! NuShelf v0.2.0 的同步客户端。所有网络操作由调用方在后台线程执行。
 
+mod catalog;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -12,6 +13,7 @@ use ureq::{
 };
 use url::Position;
 
+pub use catalog::Cursor;
 use transport::{Network, address, bytes};
 pub use transport::{public_download, public_file, screenshot};
 

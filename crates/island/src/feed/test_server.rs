@@ -31,6 +31,18 @@ pub fn reply(status: u16, body: &(impl AsRef<[u8]> + ?Sized)) -> Vec<u8> {
     response
 }
 
+pub fn catalog(base: &str, seq: u8) -> Vec<u8> {
+    let at = format!("2026-12-18T00:00:{seq:02}Z");
+    let page = |n, time: &str| json!({"@id":format!("{base}/v3/catalog/pages/{n}.json"), "commitTimeStamp":time});
+    let mut pages = vec![page(0, "2026-12-17T23:59:59Z")];
+    if seq == 2 {
+        pages.push(page(1, "2026-12-18T00:00:01Z"));
+    }
+    pages.push(page(pages.len(), &at));
+    let body = json!({"commitTimeStamp":at, "count":pages.len(), "items":pages}).to_string();
+    format!("HTTP/1.1 200 OK\r\nETag: \"{seq}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+}
+
 // 逐次回放真实 HTTP 报文并记录收到的请求；只绑定随机回环端口。
 pub fn server(replies: impl FnOnce(&str) -> Vec<Vec<u8>>) -> (String, Receiver<(String, Vec<u8>)>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

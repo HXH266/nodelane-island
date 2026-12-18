@@ -475,6 +475,9 @@ impl Panel {
             self.images.replace(images, w);
             self.ready = true;
             let previous = self.snapshot.store.clone();
+            if previous.filter != next.store.filter || previous.sources != next.store.sources {
+                self.market.reset_search(w, cx);
+            }
             self.snapshot = Arc::new(next);
             // 安装期间重开窗口也停在「关于」，避免宿主退出时丢失新草稿。
             if self.installing() {
@@ -531,8 +534,8 @@ impl Panel {
                         self.source_saved();
                         Some("已保存插件源".into())
                     }
-                    Action::Discover(query) => {
-                        self.market.query = Some(query.trim().to_lowercase());
+                    Action::Discover(query, _) => {
+                        self.market.query = query.trim().to_lowercase();
                         None
                     }
                     Action::Choose { .. } => {
@@ -558,8 +561,8 @@ impl Panel {
                     {
                         Some(format!("已更新 {} 个插件", tickets.len()))
                     }
-                    Action::Refresh | Action::Filter(None)
-                        if catalog.offline.is_empty() && catalog.check_errors.is_empty() =>
+                    Action::Refresh | Action::RefreshAll
+                        if catalog.source_errors.is_empty() && catalog.check_errors.is_empty() =>
                     {
                         Some("已检查更新".into())
                     }
@@ -627,25 +630,59 @@ impl Panel {
             .bg(c.nav)
             .border_r(stroke::LINE)
             .border_color(c.line);
+        let count = self.snapshot.store.update_count;
         for (page, label, glyph) in Page::ALL {
             let selected = page == self.page && self.detail.is_none();
+            let updates = page == Page::Plugins && count > 0;
+            let name: SharedString = if updates {
+                format!("插件，{count} 个可更新").into()
+            } else {
+                label.into()
+            };
             let content = row()
                 .w_full()
                 .gap(space::MD)
                 .when(compact, |d| d.justify_center())
+                .when(compact && updates, |d| d.pr(space::XS).pt(space::XS))
                 .child(icon(glyph).text_size(typography::NAV_ICON))
                 .when(!compact, |d| {
                     d.child(div().text_size(typography::BODY).flex_1().child(label))
-                })
-                .when(!compact && page == Page::Plugins, |d| {
-                    d.child(caption(c, self.snapshot.plugins.len().to_string()))
                 });
             let button = Button::new(label)
-                .accessibility_label(label)
-                .when(compact, |b| b.tooltip(label))
+                .accessibility_label(name.clone())
+                .when(compact || updates, |b| b.tooltip(name))
                 .child(content)
                 .on_click(cx.listener(move |p, _, w, cx| p.navigate(page, w, cx)));
-            nav = nav.child(item(button, selected, layout::NAV_ITEM));
+            nav = nav.child(item(button, selected, layout::NAV_ITEM).when(updates, |d| {
+                // 角标放在按钮裁剪区外；窄窗超过两位数时由提示和读屏给出准确数量。
+                let text = if compact && count > 99 {
+                    "99+".into()
+                } else {
+                    count.to_string()
+                };
+                d.child(
+                    caption(c, text)
+                        .absolute()
+                        .font_weight(typography::EMPHASIS)
+                        .text_center()
+                        .rounded_full()
+                        .bg(c.accent)
+                        .text_color(c.on_accent)
+                        .when(compact, |b| {
+                            b.top(-space::XS)
+                                .right(-space::XS)
+                                .min_w(typography::NAV_ICON)
+                                .px(space::XXS)
+                        })
+                        .when(!compact, |b| {
+                            b.top((layout::NAV_ITEM - typography::BODY_LINE) * 0.5)
+                                .right(space::MD)
+                                .min_w(typography::BODY_LINE)
+                                .line_height(typography::BODY_LINE)
+                                .px(space::XS)
+                        }),
+                )
+            }));
 
             let plugins = &self.snapshot.plugins;
             if page != Page::Plugins || plugins.is_empty() {

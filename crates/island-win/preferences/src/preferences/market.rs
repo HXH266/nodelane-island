@@ -40,7 +40,7 @@ pub(super) struct Market {
     // 仅首装时保留用户勾选的发行票据，不能用插件 ID 跨版本或跨源续选。
     pub welcome: Option<Vec<String>>,
     search: [Entity<InputState>; 3],
-    pub query: Option<String>,
+    pub query: String,
     queued: Option<String>,
     layer: Option<(Layer, DrawerState)>,
     pub sources: Sources,
@@ -78,11 +78,12 @@ impl Market {
             state
         });
         Self {
-            tab: INSTALLED,
+            tab: DISCOVER,
             welcome: None,
             search,
-            query: None,
-            queued: None,
+            query: String::new(),
+            // 从设置或诊断直达后，等真正返回发现列表再发起首次查询。
+            queued: Some(String::new()),
             layer: None,
             sources: Sources::default(),
             shot: 0,
@@ -92,6 +93,13 @@ impl Market {
 
     pub fn open(&self) -> bool {
         self.layer.is_some()
+    }
+
+    // 切换来源后旧词和排队的查询都作废，回到「发现」时只加载默认列表。
+    pub fn reset_search(&mut self, w: &mut Window, cx: &mut App) {
+        self.search[DISCOVER].update(cx, |s, cx| s.set_value("", w, cx));
+        self.query.clear();
+        self.queued = Some(String::new());
     }
 
     fn checked(&self, item: &Item) -> bool {
@@ -107,10 +115,17 @@ impl Market {
 }
 
 impl Panel {
-    pub fn welcome(&mut self, cx: &mut Context<Self>) {
-        self.market.welcome = Some(Vec::new());
-        self.market.tab = DISCOVER;
-        self.discover(self.market.search[DISCOVER].read(cx).text().to_string(), cx);
+    pub fn open_discover(&mut self, cx: &mut Context<Self>) {
+        self.browse(DISCOVER, cx);
+    }
+
+    pub fn open_updates(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        // 启动提醒汇总全部来源，不能让旧搜索或单源筛选藏起待处理项。
+        self.browse(UPDATES, cx);
+        self.market.search[UPDATES].update(cx, |s, cx| s.set_value("", w, cx));
+        if self.snapshot.store.filter.is_some() {
+            self.send(Command::Store(Action::Filter(None)), cx);
+        }
     }
 
     pub fn skip_welcome(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -191,22 +206,22 @@ impl Panel {
 
     fn discover(&mut self, query: String, cx: &mut Context<Self>) {
         // 启动检查或上一轮查询未结束时，只保留最后一次明确提交的搜索。
-        if self.store_busy() {
-            self.market.queued = Some(query);
-        } else {
-            self.market.queued = None;
-            self.scroll.set_offset(Default::default());
-            self.send(Command::Store(Action::Discover(query)), cx);
-        }
+        let pending =
+            matches!(&self.store_request, Some((_, Action::Discover(q, _))) if q == &query);
+        self.market.queued = (!pending).then_some(query);
+        self.run_search(cx);
     }
 
     pub fn run_search(&mut self, cx: &mut Context<Self>) {
         if !self.store_busy()
             && self.page == Page::Plugins
+            && self.detail.is_none()
             && self.market.tab == DISCOVER
             && let Some(query) = self.market.queued.take()
         {
-            self.discover(query, cx);
+            self.scroll.set_offset(Default::default());
+            let filter = self.snapshot.store.filter.clone();
+            self.send(Command::Store(Action::Discover(query, filter)), cx);
         }
     }
 
@@ -216,12 +231,7 @@ impl Panel {
         }
         self.market.tab = tab;
         self.scroll.set_offset(Default::default());
-        if tab == DISCOVER {
-            let query = self.market.search[tab].read(cx).text().to_string();
-            if self.market.query.as_ref() != Some(&query) {
-                self.discover(query, cx);
-            }
-        }
+        self.run_search(cx);
         cx.notify();
     }
 
@@ -397,15 +407,6 @@ impl Panel {
         self.show_store(Action::Import(path), w, cx);
     }
 
-    pub fn check_sources(&self, all: bool) -> Command {
-        // 已安装页和源管理没有筛选器，取消隐藏筛选的同时重新检查全部启用源。
-        Command::Store(if all && self.snapshot.store.filter.is_some() {
-            Action::Filter(None)
-        } else {
-            Action::Refresh
-        })
-    }
-
     pub fn plugins(&mut self, width: Pixels, cx: &Context<Self>) -> Div {
         let c = self.colors;
         let tab = self.market.tab;
@@ -418,16 +419,22 @@ impl Panel {
         let query = input.text().to_string();
         let (label, refresh) = if self.market.welcome.is_some() {
             let label = if catalog.error.is_some()
-                || !catalog.offline.is_empty()
+                || !catalog.search_errors.is_empty()
                 || !catalog.check_errors.is_empty()
             {
                 "重试"
             } else {
                 "刷新"
             };
-            (label, Command::Store(Action::Discover(query.clone())))
+            let search = Action::Discover(query.clone(), catalog.filter.clone());
+            (label, Command::Store(search))
         } else {
-            ("检查更新", self.check_sources(tab == INSTALLED))
+            let check = if tab == INSTALLED {
+                Action::RefreshAll
+            } else {
+                Action::Refresh
+            };
+            ("检查更新", Command::Store(check))
         };
         let mut header = row()
             .child(title("插件").flex_1())
@@ -498,12 +505,8 @@ impl Panel {
                 move |i, _, cx| {
                     let _ = weak.update(cx, |p, cx| {
                         p.scroll.set_offset(Default::default());
-                        p.send(
-                            Command::Store(Action::Filter(
-                                i.checked_sub(1).map(|i| urls[i].clone()),
-                            )),
-                            cx,
-                        );
+                        let url = i.checked_sub(1).map(|i| urls[i].clone());
+                        p.send(Command::Store(Action::Filter(url)), cx);
                     });
                 },
             );
@@ -551,7 +554,7 @@ impl Panel {
                 &catalog.items
             };
             for item in items {
-                if (tab == UPDATES || self.market.query.as_deref() != Some(query.as_str()))
+                if (tab == UPDATES || self.market.query != query)
                     && !matches(
                         &item.id,
                         &item.name,
@@ -606,15 +609,16 @@ impl Panel {
             .iter()
             .filter(|s| tab == INSTALLED || catalog.filter.as_ref().is_none_or(|u| u == &s.url))
         {
-            if let Some(e) = catalog.offline.get(&source.url) {
+            if let Some(e) = catalog.source_errors.get(&source.url) {
                 body = body.child(div().id(key(&source.url)).child(info_bar(
                     c,
                     Severity::Warning,
-                    format!("{} 暂时离线：{e}", source.name),
+                    format!("{}：{e}", source.name),
                 )));
             }
         }
-        for (i, e) in catalog.check_errors.iter().enumerate() {
+        let search_errors = catalog.search_errors.iter().filter(|_| tab == DISCOVER);
+        for (i, e) in catalog.check_errors.iter().chain(search_errors).enumerate() {
             body = body.child(div().id(("check-error", i)).child(info_bar(
                 c,
                 Severity::Warning,

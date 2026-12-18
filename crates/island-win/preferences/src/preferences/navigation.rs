@@ -84,7 +84,12 @@ impl Panel {
     pub fn finish_leave(&mut self, leave: Leave, w: &mut Window, cx: &mut Context<Self>) {
         match leave {
             Leave::Back => self.leave_detail(w, cx),
-            Leave::Page(page) => self.switch_page(page, w, cx),
+            Leave::Page(page) => {
+                self.switch_page(page, w, cx);
+                if page == Page::Plugins {
+                    self.open_discover(cx);
+                }
+            }
             Leave::Close => w.remove_window(),
             Leave::Disable | Leave::Uninstall => self.change_installation(leave, w, cx),
         }
@@ -394,11 +399,22 @@ impl Panel {
             Target::Welcome => {
                 if self.market.welcome.is_none() {
                     self.switch_page(Page::Plugins, w, cx);
-                    self.welcome(cx);
+                    self.market.welcome = Some(Vec::new());
+                    self.market.reset_search(w, cx);
+                    self.open_discover(cx);
                 }
                 return;
             }
             Target::About => return self.switch_page(Page::About, w, cx),
+            Target::PluginUpdates => {
+                if self.store_busy() {
+                    self.target = Some((target, menu_focus));
+                } else {
+                    self.switch_page(Page::Plugins, w, cx);
+                    self.open_updates(w, cx);
+                }
+                return;
+            }
             Target::Import(path) => {
                 // 已在确认的操作先收到回执；多次唤起只保留最近一次。
                 if self.store_request.is_some() {
@@ -431,7 +447,8 @@ impl Panel {
             if self.page == Page::Plugins && self.detail.is_none() && settings {
                 self.close_drawer(w, cx);
             } else {
-                self.navigate(Page::Plugins, w, cx);
+                // 直达设置或诊断不在后台请求发现列表，返回时才加载。
+                self.switch_page(Page::Plugins, w, cx);
             }
             self.open_plugin(id.clone(), !settings, menu_focus, w, cx);
             if let Target::Channel(channel) = target {

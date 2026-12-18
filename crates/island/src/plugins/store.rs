@@ -5,16 +5,18 @@ mod source;
 #[cfg(test)]
 mod tests;
 
-use crate::config_writer::{ConfigEdit, ConfigWriter};
+use crate::config_writer::{ConfigEdit, ConfigWriter, read_file, update_file};
 use anyhow::{Context, Result, ensure};
 use island::feed::{self, Feed};
 use island_core::{
     prefs::store::{Action, Catalog, DEFAULT_AUTO_UPDATE, Item, Source, Status},
+    stage::Input,
     view::DecodedImage,
 };
 use island_script::{
     PluginRouter, Supervisor,
     managed::{self, Mode, Record},
+    package,
 };
 use release::{Candidate, select};
 use source::Origin;
@@ -23,12 +25,15 @@ use std::{
     fs,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
+
+const CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 pub(super) fn bootstrap(config: &ConfigWriter) -> Result<()> {
     let exe = std::env::current_exe()?;
@@ -53,27 +58,72 @@ fn enable_new(config: &ConfigWriter, id: &str) -> Result<()> {
 enum Request {
     Action(Action),
     Sync,
+    CheckUpdates,
     Drained(mpsc::Sender<()>),
     Stop,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Check {
+    Discover { more: bool },
+    Refresh,
+    Background,
 }
 
 #[derive(Default)]
 struct Published {
     catalog: Arc<Catalog>,
     queued: usize,
+    // 首帧回执可能晚于下一次刷新，只能记下启动提醒实际对应的版本。
+    notice: Option<(PathBuf, String)>,
 }
 
 #[derive(Default)]
 struct Shared {
     published: Mutex<Published>,
     syncing: AtomicBool,
+    draining: AtomicBool,
     stopping: AtomicBool,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Published> {
+        self.published.lock().expect("store snapshot")
+    }
+
+    fn sync(&self, tx: &mpsc::SyncSender<Request>) {
+        if !self.syncing.swap(true, Ordering::AcqRel) && tx.try_send(Request::Sync).is_err() {
+            self.syncing.store(false, Ordering::Release);
+        }
+    }
 }
 
 pub(super) struct Service {
     shared: Arc<Shared>,
     tx: mpsc::SyncSender<Request>,
     thread: Option<JoinHandle<()>>,
+}
+
+// 交接期间即使配置重扫唤醒商店，也只能同步本机状态。取消或失败时恢复到期检查。
+pub(super) struct Drain {
+    pub ready: mpsc::Receiver<()>,
+    shared: Arc<Shared>,
+    resume: Option<mpsc::SyncSender<Request>>,
+}
+
+impl Drain {
+    pub fn commit(mut self) {
+        self.resume = None;
+    }
+}
+
+impl Drop for Drain {
+    fn drop(&mut self) {
+        if let Some(tx) = &self.resume {
+            self.shared.draining.store(false, Ordering::Release);
+            self.shared.sync(tx);
+        }
+    }
 }
 
 impl Service {
@@ -83,19 +133,30 @@ impl Service {
         supervisor: &Supervisor,
         bootstrap: Result<()>,
         normal_start: bool,
+        send: impl FnOnce(Input) -> bool + Send + 'static,
     ) -> Result<Self> {
         let mut state = State::new(routes, config, supervisor.refresher())?;
         let shared = state.shared.clone();
         let (tx, rx) = mpsc::sync_channel(64);
+        if normal_start {
+            // 没有启用源时商店无限等待；关窗后修改或修复配置也要能唤醒它。
+            let wake = tx.clone();
+            let store = Arc::downgrade(&shared);
+            config.on_scan(move || {
+                if let Some(store) = store.upgrade() {
+                    store.sync(&wake);
+                }
+            });
+        }
         let thread = thread::Builder::new()
             .name("Island plugin store".into())
             .spawn(move || {
                 let _ = fs::create_dir_all(&state.cache);
-                let result = state.sync().and_then(|_| {
+                let result = state.rescan().and_then(|_| {
                     // 双击冷启动只读本机记录，不能让慢源把导入确认挡在网络请求后。
                     if normal_start {
                         state.publish(true, None);
-                        state.check(false);
+                        state.check(Check::Refresh);
                     }
                     bootstrap?;
                     // 开发目录、隔离自检和双击导入也会启动商店，只有正常启动才自动更新。
@@ -105,7 +166,10 @@ impl Service {
                     Ok(())
                 });
                 state.finish(result);
-                while let Ok(request) = rx.recv() {
+                if normal_start && let Err(error) = state.startup_notice(send) {
+                    tracing::warn!(%error, "无法读取插件更新提醒记录");
+                }
+                while let Some(request) = state.receive(&rx, normal_start) {
                     if state.shared.stopping.load(Ordering::Acquire) {
                         break;
                     }
@@ -114,9 +178,19 @@ impl Service {
                         Request::Drained(done) => {
                             let _ = done.send(());
                         }
+                        Request::CheckUpdates => {
+                            if let Ok(local) = state.rescan() {
+                                if state.check(Check::Background) || local {
+                                    state.publish(false, None);
+                                }
+                            } else {
+                                // 读取配置失败也要推迟下一次检查，避免到期后空转。
+                                state.next_check = Instant::now() + CHECK_INTERVAL;
+                            }
+                        }
                         Request::Sync => {
                             state.shared.syncing.store(false, Ordering::Release);
-                            match state.sync() {
+                            match state.rescan() {
                                 Ok(false) => continue,
                                 Ok(true) => state.publish(false, None),
                                 Err(e) if state.error.as_deref() != Some(&format!("{e:#}")) => {
@@ -131,12 +205,7 @@ impl Service {
                                 _ => None,
                             };
                             if !action.quiet() {
-                                state
-                                    .shared
-                                    .published
-                                    .lock()
-                                    .expect("store snapshot")
-                                    .queued -= 1;
+                                state.shared.lock().queued -= 1;
                                 state.error = None;
                                 if let Some(ticket) = &install {
                                     state.install_errors.remove(ticket);
@@ -166,16 +235,19 @@ impl Service {
     }
 
     pub fn snapshot(&self) -> Arc<Catalog> {
-        self.shared
-            .published
-            .lock()
-            .expect("store snapshot")
-            .catalog
-            .clone()
+        self.shared.lock().catalog.clone()
+    }
+
+    pub fn mark_notified(&self) -> Result<()> {
+        let notice = self.shared.lock().notice.take();
+        if let Some((path, versions)) = notice {
+            update_file(&path, |_| Ok(Some(versions.clone())))?;
+        }
+        Ok(())
     }
 
     pub fn send(&self, action: Action) -> Result<()> {
-        let mut published = self.shared.published.lock().expect("store snapshot");
+        let mut published = self.shared.lock();
         let busy = !action.quiet();
         self.tx
             .try_send(Request::Action(action))
@@ -189,20 +261,25 @@ impl Service {
     }
 
     pub fn sync(&self) {
-        if !self.shared.syncing.swap(true, Ordering::AcqRel)
-            && self.tx.try_send(Request::Sync).is_err()
-        {
-            self.shared.syncing.store(false, Ordering::Release);
-        }
+        self.shared.sync(&self.tx);
     }
 
     // 和商店操作共用串行队列，连不占 busy 的图片请求也必须在安装握手前结束。
-    pub fn drained(&self) -> Result<mpsc::Receiver<()>> {
-        let (done, wait) = mpsc::channel();
+    pub fn drained(&self) -> Result<Drain> {
+        ensure!(
+            !self.shared.draining.swap(true, Ordering::AcqRel),
+            "正在更新 NodeLane Island"
+        );
+        let (done, ready) = mpsc::channel();
+        let drain = Drain {
+            ready,
+            shared: self.shared.clone(),
+            resume: Some(self.tx.clone()),
+        };
         self.tx
             .try_send(Request::Drained(done))
             .map_err(|_| anyhow::anyhow!("商店正忙，请稍后重试"))?;
-        Ok(wait)
+        Ok(drain)
     }
 }
 
@@ -230,14 +307,16 @@ struct State {
     root: PathBuf,
     cache: PathBuf,
     sources: Vec<Source>,
+    next_check: Instant,
     auto_update: Option<bool>,
     origins: BTreeMap<String, Origin>,
     records: BTreeMap<String, Record>,
-    query: Option<String>,
+    query: String,
     filter: Option<String>,
     detail: Option<Detail>,
     icons: BTreeMap<String, Option<Arc<DecodedImage>>>,
     error: Option<String>,
+    scan_error: Option<String>,
     install_errors: BTreeMap<String, String>,
     last_install: Option<(String, Result<(), String>)>,
 }
@@ -257,17 +336,65 @@ impl State {
             cache: root.with_file_name("store-cache"),
             root,
             sources: vec![],
+            next_check: Instant::now() + CHECK_INTERVAL,
             auto_update: Some(DEFAULT_AUTO_UPDATE),
             origins: BTreeMap::new(),
             records: BTreeMap::new(),
-            query: None,
+            query: String::new(),
             filter: None,
             detail: None,
             icons: BTreeMap::new(),
             error: None,
+            scan_error: None,
             install_errors: BTreeMap::new(),
             last_install: None,
         })
+    }
+
+    fn receive(&self, rx: &mpsc::Receiver<Request>, normal_start: bool) -> Option<Request> {
+        // 复用商店线程的阻塞等待。没有检查对象就无限等待；图片请求不能推迟检查。
+        if !normal_start
+            || self.shared.draining.load(Ordering::Acquire)
+            || self.origins.is_empty()
+            || !self.records.values().any(|r| r.current.is_some())
+        {
+            return rx.recv().ok();
+        }
+        match rx.recv_timeout(self.next_check.saturating_duration_since(Instant::now())) {
+            Ok(request) => Some(request),
+            Err(mpsc::RecvTimeoutError::Timeout) => Some(Request::CheckUpdates),
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+        }
+    }
+
+    fn startup_notice(&self, send: impl FnOnce(Input) -> bool) -> Result<()> {
+        let catalog = self.shared.lock().catalog.clone();
+        if catalog.error.is_some() || catalog.updates.is_empty() {
+            return Ok(());
+        }
+        let path = self.cache.join("notified.json");
+        let mut seen: BTreeMap<String, [u32; 3]> = read_file(&path)?
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        // 启动提醒只数在线确认且高于已提醒记录的版本；角标仍含全部待处理项。
+        let mut count = 0;
+        for item in catalog.updates.iter().filter(|i| {
+            i.sources
+                .iter()
+                .any(|s| self.origins[&s.url].checked.contains(&i.id))
+        }) {
+            let version = package::version(&item.version)?;
+            if seen.get(&item.id).is_none_or(|old| *old < version) {
+                seen.insert(item.id.clone(), version);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            seen.retain(|id, _| catalog.managed.contains(id));
+            self.shared.lock().notice = Some((path, serde_json::to_string(&seen)?));
+            send(Input::Command(super::update::plugin_announcement(count)));
+        }
+        Ok(())
     }
 
     fn records(&mut self) -> Result<bool> {
@@ -288,6 +415,21 @@ impl State {
             detail.item.error = updated.error;
         }
         Ok(true)
+    }
+
+    fn rescan(&mut self) -> Result<bool> {
+        let changed = self
+            .sync()
+            .inspect_err(|e| self.scan_error = Some(format!("{e:#}")))?;
+        if let Some(error) = self.scan_error.take() {
+            // 恢复原配置也要补查；仅撤下扫描错误，保留期间发生的操作错误。
+            self.next_check = Instant::now();
+            if self.error.as_ref() == Some(&error) {
+                self.error = None;
+                return Ok(true);
+            }
+        }
+        Ok(changed)
     }
 
     fn sync(&mut self) -> Result<bool> {
@@ -316,10 +458,11 @@ impl State {
         }
         self.origins.retain(|url, _| enabled(url));
         for source in sources.iter().filter(|s| s.enabled) {
-            let origin = self
-                .origins
-                .entry(source.url.clone())
-                .or_insert_with(|| Origin::new(&self.cache, source));
+            let origin = self.origins.entry(source.url.clone()).or_insert_with(|| {
+                // 新启用的源可能不在当前筛选内；全源刷新会覆盖这次补查。
+                self.next_check = Instant::now();
+                Origin::new(&self.cache, source)
+            });
             for entry in origin.items.values_mut().flatten() {
                 entry.source.clone_from(source);
             }
@@ -335,22 +478,25 @@ impl State {
     }
 
     fn selected(&self, id: &str, chosen: Option<&str>) -> Option<(&Candidate, Item)> {
-        let candidates = self.filtered().filter_map(|o| o.candidates(id)).flatten();
-        select(candidates, self.records.get(id), chosen, |c| {
-            self.origins[&c.source.url].checked(id)
+        let record = self.records.get(id);
+        let installed = record.is_some_and(|r| r.current.is_some());
+        // 已安装项可立即使用刚启用源的签名缓存；其他 ID 只允许当前搜索命中的源参与。
+        let candidates = self
+            .filtered()
+            .filter(|o| installed || o.search.visible.contains(id))
+            .filter_map(|o| o.items.get(id))
+            .flatten();
+        select(candidates, record, chosen, |c| {
+            self.origins[&c.source.url].checked.contains(id)
         })
     }
 
     fn publish(&self, busy: bool, ticket: Option<&str>) {
-        let managed = self
-            .records
-            .values()
-            .filter(|r| r.current.is_some())
-            .map(|r| r.id.clone())
-            .collect::<BTreeSet<_>>();
+        let installed = self.records.values().filter_map(|r| r.current.as_ref());
+        let managed: BTreeSet<_> = installed.clone().map(|r| r.id.clone()).collect();
         let visible = self
             .filtered()
-            .flat_map(|s| s.visible.iter())
+            .flat_map(|s| s.search.visible.iter())
             .collect::<BTreeSet<_>>();
         let decorate = |mut item: Item| {
             if let Some(image) = self.icons.get(&item.ticket) {
@@ -369,18 +515,36 @@ impl State {
             .filter_map(|id| self.selected(id, None))
             .map(|(_, i)| decorate(i))
             .collect();
-        let updates = managed
+        let updates: Vec<_> = managed
             .iter()
             .filter_map(|id| self.selected(id, None))
             .filter(|(_, i)| matches!(i.status, Status::Update | Status::Conflict))
             .map(|(_, i)| decorate(i))
             .collect();
+        // 筛选来源时，其他源的兼容新版仍计入侧栏；同版冲突也只算一个插件。
+        let update_count = if self.filter.is_none() {
+            updates.len()
+        } else {
+            installed
+                .filter(|r| {
+                    self.origins
+                        .values()
+                        .filter_map(|o| o.items.get(&r.id))
+                        .flatten()
+                        .any(|c| c.can_update(&r.version))
+                })
+                .count()
+        };
         let mut catalog = Catalog {
             sources: self.sources.clone(),
-            offline: self
+            source_errors: self
                 .origins
                 .iter()
                 .filter_map(|(url, o)| Some((url.clone(), o.error.clone()?)))
+                .collect(),
+            search_errors: self
+                .filtered()
+                .filter_map(|o| o.search.error.clone())
                 .collect(),
             check_errors: self
                 .filtered()
@@ -394,15 +558,16 @@ impl State {
             filter: self.filter.clone(),
             items,
             updates,
+            update_count,
             auto_update: self.auto_update == Some(true),
             managed,
             detail: self.detail.as_ref().map(|d| decorate(d.item.clone())),
             last_install: self.last_install.clone(),
-            more: self.query.is_some() && self.filtered().any(|o| o.more),
+            more: self.filtered().any(|o| o.search.more),
             busy,
             error: self.error.clone(),
         };
-        let mut published = self.shared.published.lock().expect("store snapshot");
+        let mut published = self.shared.lock();
         catalog.busy |= published.queued > 0;
         published.catalog = Arc::new(catalog);
         drop(published);
@@ -416,14 +581,41 @@ impl State {
         self.publish(false, None);
     }
 
-    fn check(&mut self, more: bool) {
+    fn check(&mut self, check: Check) -> bool {
         let shared = &self.shared;
-        let keep = || !shared.stopping.load(Ordering::Acquire);
-        let query = self.query.as_deref();
-        // 每个源仅一个在途查询。慢源与离线源不阻塞其他源的连接。
+        let silent = check == Check::Background;
+        // 仅在请求之间确实让路时补查；最后一个请求返回 304 时无需重查。
+        let interrupted = AtomicBool::new(false);
+        let keep = || {
+            if silent && (shared.draining.load(Ordering::Acquire) || shared.lock().queued > 0) {
+                interrupted.store(true, Ordering::Relaxed);
+                return false;
+            }
+            !shared.stopping.load(Ordering::Acquire)
+        };
+        let query = &self.query;
+        let installed: Vec<_> = self
+            .records
+            .values()
+            .filter_map(|r| r.current.as_ref().map(|p| p.id.as_str()))
+            .collect();
+        // 各源并行；全部未变时不重建快照、不唤醒偏好窗口。
+        let changed = &AtomicBool::new(false);
         thread::scope(|scope| {
             for (url, origin) in &mut self.origins {
-                if self.filter.as_ref().is_some_and(|s| s != url) {
+                // 新搜索同时作废筛选外的旧结果；热停用当前源后不能沿用别的词的页码。
+                match check {
+                    Check::Discover { more: false } => {
+                        origin.search = Default::default();
+                        origin
+                            .lookup_errors
+                            .retain(|id, _| installed.contains(&id.as_str()));
+                    }
+                    Check::Discover { more: true } if !origin.search.more => continue,
+                    Check::Refresh | Check::Background if installed.is_empty() => break,
+                    _ => {}
+                }
+                if !silent && self.filter.as_ref().is_some_and(|s| s != url) {
                     continue;
                 }
                 let source = self
@@ -431,17 +623,30 @@ impl State {
                     .iter()
                     .find(|s| &s.url == url)
                     .expect("enabled source");
-                let records = &self.records;
-                scope.spawn(move || origin.refresh(source, records, query, more, keep));
+                let installed = &installed;
+                scope.spawn(move || {
+                    if !keep() {
+                        return;
+                    }
+                    if let Check::Discover { .. } = check {
+                        origin.discover(source, query, keep);
+                    } else {
+                        match origin.updates(source, installed, silent, keep) {
+                            Ok(true) => changed.store(true, Ordering::Relaxed),
+                            Err(e) if !silent => origin.error = Some(format!("{e:#}")),
+                            _ => {}
+                        }
+                    }
+                });
             }
         });
-        if more {
-            let error = self
-                .filtered()
-                .filter(|o| o.more)
-                .find_map(|o| o.error.clone());
-            self.error = error;
+        if interrupted.load(Ordering::Relaxed) {
+            // 只有本线程能消费排队操作。先处理它们，队列排空后立即补查。
+            self.next_check = Instant::now();
+        } else if silent || check == Check::Refresh && self.filter.is_none() {
+            self.next_check = Instant::now() + CHECK_INTERVAL;
         }
+        changed.load(Ordering::Relaxed)
     }
 
     fn download(&self, candidate: &Candidate) -> Result<()> {
@@ -452,6 +657,13 @@ impl State {
             .get(&candidate.source.url)
             .context("插件源已停用")?;
         let feed = origin.feed.as_ref().context("插件源离线，请刷新")?;
+        // 下架不会删除包文件。静默检查发现未安装项变更后，在用户确认时才复查上架状态。
+        if !origin.checked.contains(&r.id) {
+            ensure!(
+                feed.versions(&r.id)?.iter().any(|v| v.version == r.version),
+                "发行信息已变化，请刷新"
+            );
+        }
         let bytes = feed
             .download(&r.id, &r.version)
             .with_context(|| format!("从「{}」下载失败", candidate.source.name))?;
@@ -501,7 +713,7 @@ impl State {
                 // 离线缓存、查询失败、旧清单失效或换签都留给用户手动确认。
                 let origin = &self.origins[&candidate.source.url];
                 self.auto_update == Some(true)
-                    && origin.checked(&id)
+                    && origin.checked.contains(&id)
                     && old.key == candidate.package.key
                     && Candidate::saved(old).is_ok()
             };
@@ -520,13 +732,7 @@ impl State {
     fn install_selected(&mut self, tickets: Vec<String>) -> Result<()> {
         let mut pending = BTreeSet::from_iter(tickets);
         // 只认发现列表里可新装的原票据。配置或记录可能在排队、下载期间变化，逐项重新选版。
-        let shown = self
-            .shared
-            .published
-            .lock()
-            .expect("store snapshot")
-            .catalog
-            .clone();
+        let shown = self.shared.lock().catalog.clone();
         self.sync()?;
         for item in &shown.items {
             if self.shared.stopping.load(Ordering::Acquire) {
@@ -534,7 +740,6 @@ impl State {
             }
             if item.status == Status::Install
                 && pending.contains(&item.ticket)
-                && self.filtered().any(|o| o.visible.contains(&item.id))
                 && let Some((candidate, current)) = self.selected(&item.id, None)
                 && current.status == Status::Install
                 && current.ticket == item.ticket
@@ -604,8 +809,6 @@ impl State {
     fn edit_sources(&mut self, edit: impl FnOnce(&mut Vec<Source>) -> Result<()>) -> Result<()> {
         let sources = source::edit(&self.config, edit)?;
         self.configure(sources);
-        self.publish(true, None);
-        self.check(false);
         Ok(())
     }
 
@@ -714,14 +917,18 @@ impl State {
                     .enabled = enabled;
                 Ok(())
             })?,
-            Action::Discover(query) => {
+            Action::Discover(query, filter) => {
                 self.sync()?;
-                self.query = Some(query.trim().to_owned());
-                self.check(false);
+                ensure!(filter == self.filter, "插件源已变化，请重新搜索");
+                self.query = query.trim().to_owned();
+                self.check(Check::Discover { more: false });
             }
-            Action::Refresh => {
+            Action::Refresh | Action::RefreshAll => {
                 self.sync()?;
-                self.check(false);
+                if matches!(action, Action::RefreshAll) {
+                    self.filter = None;
+                }
+                self.check(Check::Refresh);
             }
             Action::Filter(url) => {
                 ensure!(
@@ -729,9 +936,10 @@ impl State {
                     "该插件源未启用"
                 );
                 self.filter = url;
-                self.check(false);
             }
-            Action::More => self.check(true),
+            Action::More => {
+                self.check(Check::Discover { more: true });
+            }
             Action::Detail(id) => self.details(id, None)?,
             Action::Choose { id, url } => self.details(id, Some(url))?,
             Action::CloseDetail => self.detail = None,

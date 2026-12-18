@@ -11,7 +11,7 @@ use std::{
     fmt, io,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread::{self, JoinHandle},
@@ -56,6 +56,7 @@ enum Command {
 pub struct ConfigWriter {
     tx: Sender<Command>,
     worker: Option<JoinHandle<()>>,
+    after_scan: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 /// 只有 effective 可交给插件。保留原始覆盖值，供目标代次按自己的 Header 复验和核对凭据引用。
@@ -111,6 +112,7 @@ impl ConfigWriter {
         Ok(Self {
             tx,
             worker: Some(worker),
+            after_scan: Mutex::default(),
         })
     }
 
@@ -205,6 +207,14 @@ impl ConfigWriter {
 
     pub(crate) fn scanned(&self) {
         let _ = self.send(Command::Scanned);
+        if let Some(notify) = self.after_scan.lock().expect("scan callback").as_ref() {
+            notify();
+        }
+    }
+
+    /// 复用运行时的配置目录监听；回调在插件生命周期线程上，只能投递唤醒。
+    pub(crate) fn on_scan(&self, notify: impl Fn() + Send + 'static) {
+        *self.after_scan.lock().expect("scan callback") = Some(Box::new(notify));
     }
 
     pub(crate) fn commit(&self, draft: PreferenceDraft) -> Result<Table> {

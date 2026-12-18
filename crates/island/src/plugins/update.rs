@@ -19,7 +19,7 @@ use island_win::{InputSender, launch_and_wait_ready, named_objects::Event};
 use std::{
     io::Read,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, mpsc},
+    sync::{Arc, Mutex, MutexGuard},
     thread,
     time::{Duration, Instant},
 };
@@ -27,14 +27,40 @@ use std::{
 const INDEX: &str = "https://island.nodelane.net/updates/latest.json";
 // 插件 ID 不含 NUL，宿主按钮不会与任何诊断目标重名。
 pub(super) const ACTION: &str = "\0island/update/";
+pub(super) const PLUGIN_ACTION: &str = "\0island/plugin-updates";
 
-fn about_button(text: &str) -> View {
+fn update_button(text: &str, action: &str) -> View {
     let arrow = View::symbol_with("ChevronRight", Some(12.), None);
     let label = View::hstack(6., vec![View::text(text, TextStyle::Metric), arrow]);
-    let mut button = View::accent_button(label, Color::rgb(0x1569E0)).key(ACTION);
+    let mut button = View::accent_button(label, Color::rgb(0x1569E0)).key(action);
     button.common.frame.width = Width::Fill;
     button.common.frame.min.width = 92.;
     button
+}
+
+fn update_actions(action: &str) -> View {
+    // 普通按钮只结束 Alert；主按钮按动作 Key 打开对应的更新页。
+    let later = View::button(View::text("暂不更新", TextStyle::Label)).frame(Some(112.), None);
+    View::hstack(10., vec![later, update_button("查看更新", action)])
+}
+
+pub(super) fn plugin_announcement(count: usize) -> HostCommand {
+    island_script::host_alert(
+        PLUGIN_ACTION,
+        ExpandedViews {
+            leading: Some(View::symbol_with(
+                "\u{eca5}",
+                Some(32.),
+                Some(Color::ACCENT_DEFAULT),
+            )),
+            center: Some(View::text(
+                &format!("{count} 个插件可更新"),
+                TextStyle::Title,
+            )),
+            bottom: Some(update_actions(PLUGIN_ACTION)),
+            ..Default::default()
+        },
+    )
 }
 
 fn ready_alert(setup: &Installer) -> HostCommand {
@@ -43,14 +69,14 @@ fn ready_alert(setup: &Installer) -> HostCommand {
         &format!("{ACTION}{}", setup.version),
         ExpandedViews {
             center: Some(View::text(&message, TextStyle::Title)),
-            bottom: Some(about_button("选择更新时间")),
+            bottom: Some(update_button("选择更新时间", ACTION)),
             ..Default::default()
         },
     )
 }
 
 fn announcement(setup: &Installer, notes: &str) -> HostCommand {
-    use TextStyle::{Label, Metric, Subtitle, Title};
+    use TextStyle::{Metric, Subtitle, Title};
     let column = |spacing, children| {
         View::new(ViewKind::VStack(Stack {
             spacing,
@@ -71,15 +97,13 @@ fn announcement(setup: &Installer, notes: &str) -> HostCommand {
     if let ViewKind::Text(text) = &mut body.kind {
         text.lines = 2;
     }
-    // 普通按钮自动结束 Alert；只有带动作 Key 的主按钮才打开偏好窗口。
-    let later = View::button(View::text("暂不更新", Label)).frame(Some(112.), None);
     let logo = island_script::decode_image(
         include_bytes!("../../update.png"),
         Some(Size::new(56., 56.)),
     )
     .map(|image| View::image(image, None, Some(0.)))
     .unwrap_or_else(|_| View::symbol("Sync"));
-    let actions = View::hstack(10., vec![later, about_button("查看更新")]);
+    let actions = update_actions(ACTION);
     let title = View::text("NodeLane Island 更新", Title);
     let version = View::text_with(&version, Subtitle, Some(Color::rgb(0x77BDFF)), None);
     let download = View::symbol_with("Download", Some(14.), Some(Color::ACCENT_DEFAULT));
@@ -362,7 +386,7 @@ impl Service {
         self: &Arc<Self>,
         installer: Installer,
         ui: InputSender,
-        drained: mpsc::Receiver<()>,
+        drained: super::store::Drain,
     ) -> Result<()> {
         let mut state = self.lock();
         state.ready(&installer)?;
@@ -373,9 +397,11 @@ impl Service {
         state.update = AppUpdate::Installing;
         self.start(&mut state, move |_| {
             // 交接后宿主退出时间有限，只有确认立即重启后才排空商店。
-            drained.recv().context("插件商店已停止")?;
+            drained.ready.recv().context("插件商店已停止")?;
             launch(&pending, true)?;
-            Ok(ui.quit()?)
+            ui.quit()?;
+            drained.commit();
+            Ok(())
         });
         Ok(())
     }

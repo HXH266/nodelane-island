@@ -87,6 +87,7 @@ CLI 读取图片并补齐大小和摘要，包中只保留签名清单里的截�
 
 | 服务索引资源 | 用途 |
 |---|---|
+| `Catalog/3.0.0` | 仅更新检测使用 `/v3/catalog/index.json` 的 ETag 和[提交时间](https://github.com/MCKanpolat/NuShelf/blob/v0.2.0/docs/catalog.md)，不含上游缓存填充 |
 | `SearchQueryService` | 分页搜索，`totalDownloads` 为该源该插件全版本累计下载量 |
 | `RegistrationsBaseUrl` | 读取各版本及其 `listed` 状态 |
 | `PackageBaseAddress` | 读取 `quota/1.2.0/quota.nuspec`；安装时取 `quota/1.2.0/quota.1.2.0.nupkg` |

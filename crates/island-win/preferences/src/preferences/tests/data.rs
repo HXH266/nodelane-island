@@ -392,26 +392,24 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
                 store.sources.push(source.clone());
             }
         }
-        Command::Store(Action::Discover(_)) if s.plugins.is_empty() && s.store.items.is_empty() => {
+        Command::Store(Action::Discover(..))
+            if s.plugins.is_empty() && s.store.items.is_empty() =>
+        {
             let store = Arc::make_mut(&mut s.store);
-            if store.sources.is_empty() {
-                let url = "https://example.org/v3/index.json".to_owned();
-                store.offline.insert(url.clone(), "无法连接插件源".into());
-                store.sources.push(Source {
-                    name: "主站".into(),
-                    url,
-                    enabled: true,
-                });
+            if store.search_errors.is_empty() {
+                store
+                    .search_errors
+                    .push("搜索「主站」失败：无法连接插件源".into());
                 return;
             }
-            store.offline.clear();
+            store.search_errors.clear();
             store.items = catalog().store.items.clone();
             for item in &mut store.items {
                 item.installed = None;
                 item.status = Status::Install;
             }
         }
-        Command::Store(Action::Discover(query)) if !query.is_empty() => {
+        Command::Store(Action::Discover(query, _)) if !query.is_empty() => {
             Arc::make_mut(&mut s.store)
                 .items
                 .retain(|i| i.name.contains(query));
@@ -470,8 +468,10 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
             }
             store.last_install = Some((ticket.clone(), Ok(())));
             store.updates.retain(|i| i.ticket != *ticket);
+            store.update_count = store.updates.len();
         }
         Command::Store(Action::Filter(url)) => Arc::make_mut(&mut s.store).filter.clone_from(url),
+        Command::Store(Action::RefreshAll) => Arc::make_mut(&mut s.store).filter = None,
         Command::Store(Action::EnableSource(url, enabled)) => {
             Arc::make_mut(&mut s.store)
                 .sources
@@ -597,6 +597,7 @@ pub fn catalog() -> Snapshot {
         };
         if status == Status::Update {
             store.updates.push(item.clone());
+            store.update_count += 1;
         }
         store.items.push(item);
         if status == Status::Install {

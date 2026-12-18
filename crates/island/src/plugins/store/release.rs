@@ -88,6 +88,10 @@ impl Candidate {
         })?)
     }
 
+    pub fn can_update(&self, installed: &str) -> bool {
+        self.incompatible.is_none() && version(installed).is_ok_and(|n| n < self.number)
+    }
+
     pub fn item(&self, record: Option<&Record>) -> Item {
         let release = &self.package.release;
         let current = record.and_then(|r| r.current.as_ref());
@@ -95,7 +99,7 @@ impl Candidate {
         let status = if self.incompatible.is_some() {
             Status::Incompatible
         } else if let Some(old) = current {
-            if version(&old.version).is_ok_and(|n| n < self.number) {
+            if self.can_update(&old.version) {
                 Status::Update
             } else {
                 Status::Installed

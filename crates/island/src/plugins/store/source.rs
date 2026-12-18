@@ -3,10 +3,7 @@ use crate::config_writer::{ConfigEdit, ConfigWriter};
 use anyhow::{Context, Result, ensure};
 use island::feed::{self, Feed};
 use island_core::prefs::store::{DEFAULT_AUTO_UPDATE, Source};
-use island_script::{
-    managed::Record,
-    package::{self, version},
-};
+use island_script::package::{self, version};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -102,15 +99,23 @@ pub(super) fn edit(
 }
 
 #[derive(Default)]
+pub(super) struct Search {
+    pub visible: BTreeSet<String>,
+    pub more: bool,
+    pub error: Option<String>,
+    skip: usize,
+}
+
+#[derive(Default)]
 pub(super) struct Origin {
     pub items: BTreeMap<String, Vec<Candidate>>,
-    pub visible: BTreeSet<String>,
-    installed: BTreeSet<String>,
+    pub search: Search,
+    // 只有在线查过、此后未见变更的 ID 才能免复查；签名缓存本身不授予自动更新资格。
+    pub checked: BTreeSet<String>,
     pub feed: Option<Feed>,
+    cursor: Option<feed::Cursor>,
     pub error: Option<String>,
     pub lookup_errors: BTreeMap<String, String>,
-    pub more: bool,
-    skip: usize,
     cache: PathBuf,
 }
 
@@ -122,10 +127,6 @@ struct Cached {
 }
 
 impl Origin {
-    pub fn checked(&self, id: &str) -> bool {
-        self.feed.is_some() && self.error.is_none() && !self.lookup_errors.contains_key(id)
-    }
-
     pub fn new(cache: &Path, source: &Source) -> Self {
         let mut origin = Self {
             cache: cache.join(package::sha256(source.url.as_bytes())),
@@ -152,15 +153,6 @@ impl Origin {
         origin
     }
 
-    pub fn candidates(&self, id: &str) -> Option<&Vec<Candidate>> {
-        // 其他源命中了同一 ID，也不能让本源往次搜索的缓存重新参与选版。
-        if self.visible.contains(id) || self.installed.contains(id) {
-            self.items.get(id)
-        } else {
-            None
-        }
-    }
-
     fn persist(&self) {
         let entries = self
             .items
@@ -177,138 +169,140 @@ impl Origin {
         }
     }
 
-    pub fn refresh(
-        &mut self,
-        source: &Source,
-        records: &BTreeMap<String, Record>,
-        query: Option<&str>,
-        more: bool,
-        keep_going: impl Fn() -> bool,
-    ) {
-        if !more {
-            self.installed = records
-                .values()
-                .filter(|r| r.current.is_some())
-                .map(|r| r.id.clone())
-                .collect();
-            self.visible.clear();
-            self.lookup_errors.clear();
-            self.skip = 0;
-            self.more = true;
+    fn connect(&mut self, source: &Source) -> Result<&Feed> {
+        if self.feed.is_none() {
+            self.feed = Some(Feed::connect(&source.url).context("无法连接插件源")?);
+            self.error = None;
         }
-        if more && !self.more {
-            return;
-        }
-        let start = self.skip;
-        self.error = None;
-        let result = self.fetch(source, query, more, keep_going);
-        if let Err(error) = result {
-            self.error = Some(error.to_string());
-            if more {
-                // 搜索页请求失败，重试仍从这页开始。
-                self.skip = start;
-                self.more = true;
+        Ok(self.feed.as_ref().expect("已连接插件源"))
+    }
+
+    pub fn discover(&mut self, source: &Source, query: &str, keep: impl Fn() -> bool) {
+        let skip = self.search.skip;
+        let q = if query.is_empty() { "island" } else { query };
+        let page = match self.connect(source).and_then(|f| f.search(q, skip, PAGE)) {
+            Ok(page) => page,
+            Err(e) => {
+                self.search.error = Some(format!("搜索「{}」失败：{e:#}", source.name));
+                // 首页失败显示缓存；翻页失败保留原列表和页码，仍可重试。
+                if skip == 0 {
+                    self.cached_search(&query.to_lowercase());
+                }
                 return;
             }
-            // 仅搜索本身失败时才用历史缓存填充列表；已收到的搜索页仍是该源的准确信息。
-            if let Some(query) = query
-                && self.skip == 0
-                && self.more
-            {
-                let query = query.to_lowercase();
-                self.more = false;
-                self.visible
-                    .extend(self.items.iter().filter_map(|(id, candidates)| {
-                        let r = &candidates.first()?.package.release;
-                        (id.contains(&query)
-                            || r.name.to_lowercase().contains(&query)
-                            || r.author
-                                .as_ref()
-                                .is_some_and(|a| a.to_lowercase().contains(&query))
-                            || r.tags.iter().any(|t| t.to_lowercase().contains(&query)))
-                        .then(|| id.clone())
-                    }));
+        };
+        self.search.error = None;
+        self.search.skip += page.items.len();
+        self.search.more = !page.items.is_empty() && self.search.skip < page.total;
+        for hit in page.items {
+            let id = hit.id.to_ascii_lowercase();
+            if package::validate_id(&id).is_ok() && self.search.visible.insert(id.clone()) {
+                self.lookup(source, &id, hit.downloads, false, &keep);
             }
-        } else {
+        }
+        if self.search.skip != skip {
             self.persist();
         }
     }
 
-    fn fetch(
+    fn cached_search(&mut self, query: &str) {
+        for (id, candidates) in &self.items {
+            let Some(c) = candidates.first() else {
+                continue;
+            };
+            let r = &c.package.release;
+            let matches = |s: &String| s.to_lowercase().contains(query);
+            if id.contains(query)
+                || matches(&r.name)
+                || r.author.as_ref().is_some_and(matches)
+                || r.tags.iter().any(matches)
+            {
+                self.search.visible.insert(id.clone());
+            }
+        }
+    }
+
+    pub fn updates(
         &mut self,
         source: &Source,
-        query: Option<&str>,
-        more: bool,
-        keep_going: impl Fn() -> bool,
-    ) -> Result<()> {
-        if query.is_none() && self.installed.is_empty() {
-            return Ok(());
+        installed: &[&str],
+        silent: bool,
+        keep: impl Fn() -> bool,
+    ) -> Result<bool> {
+        self.connect(source)?;
+        ensure!(keep(), "检查已中断");
+        let since = if silent { self.cursor.as_ref() } else { None };
+        let feed = self.feed.as_ref().expect("已连接插件源");
+        let invalidate = |id: &str| {
+            self.checked.remove(id);
+        };
+        let next = feed
+            .catalog(since, &keep, invalidate)
+            .context("无法检查插件更新")?;
+        if since.is_none() {
+            self.checked.clear();
         }
-        if !more || self.feed.is_none() {
-            self.feed = Some(Feed::connect(&source.url).context("无法连接插件源")?);
-        }
-        let feed = self.feed.as_ref().context("未连接插件源")?;
-        let mut ids = BTreeMap::new();
-        if let Some(query) = query
-            && self.more
-        {
-            let page = feed.search(
-                if query.is_empty() { "island" } else { query },
-                self.skip,
-                PAGE,
-            )?;
-            self.skip += page.items.len();
-            self.more = !page.items.is_empty() && self.skip < page.total;
-            for hit in page.items {
-                let id = hit.id.to_ascii_lowercase();
-                if package::validate_id(&id).is_err() {
-                    continue;
-                }
-                self.visible.insert(id.clone());
-                ids.insert(id, hit.downloads);
+        // 按本机 ID 查一次即可去重。304 也要补查新装和上次失败的项。
+        let mut dirty = false;
+        for &id in installed {
+            if self.checked.contains(id) {
+                continue;
             }
+            let downloads = self.items.get(id).and_then(|v| v.first()?.downloads);
+            ensure!(
+                self.lookup(source, id, downloads, silent, &keep),
+                "检查已中断"
+            );
+            dirty = true;
         }
-        if !more {
-            for id in &self.installed {
-                if !keep_going() {
-                    return Ok(());
-                }
-                if !ids.contains_key(id) {
-                    let downloads = feed
-                        .search(id, 0, PAGE)
-                        .ok()
-                        .and_then(|p| p.items.into_iter().find(|i| i.id.eq_ignore_ascii_case(id)))
-                        .and_then(|hit| hit.downloads);
-                    ids.insert(id.clone(), downloads);
+        self.cursor = Some(next);
+        if dirty {
+            self.persist();
+        }
+        Ok(self.error.take().is_some() || dirty)
+    }
+
+    fn lookup(
+        &mut self,
+        source: &Source,
+        id: &str,
+        downloads: Option<u64>,
+        silent: bool,
+        keep: &impl Fn() -> bool,
+    ) -> bool {
+        if !keep() {
+            return false;
+        }
+        let feed = self.feed.as_ref().expect("已连接插件源");
+        let cached = self.items.get(id).map_or(&[][..], Vec::as_slice);
+        let result = candidates(feed, source, id, downloads, cached, keep);
+        if !keep() {
+            return false;
+        }
+        // 单项失败保留签名缓存，继续检查同源其他插件。只有中断才停止推进游标。
+        match result {
+            Ok(candidates) => {
+                self.lookup_errors.remove(id);
+                self.checked.insert(id.to_owned());
+                if candidates.is_empty() {
+                    self.items.remove(id);
+                } else {
+                    self.items.insert(id.to_owned(), candidates);
                 }
             }
-        }
-        for (id, downloads) in ids {
-            if !keep_going() {
-                return Ok(());
-            }
-            // 单个 ID 的注册页或清单请求失败时保留原缓存，继续检查同源其他插件。
-            let cached = self.items.get(&id).map_or(&[][..], Vec::as_slice);
-            match lookup(feed, source, &id, downloads, cached, &keep_going) {
-                Ok(candidates) => {
-                    self.lookup_errors.remove(&id);
-                    if candidates.is_empty() {
-                        self.items.remove(&id);
-                    } else {
-                        self.items.insert(id, candidates);
-                    }
-                }
-                Err(error) => {
+            Err(error) => {
+                self.checked.remove(id);
+                if !silent {
                     let message = format!("检查「{}」的 {id} 失败：{error:#}", source.name);
-                    self.lookup_errors.insert(id, message);
+                    self.lookup_errors.insert(id.to_owned(), message);
                 }
             }
         }
-        Ok(())
+        true
     }
 }
 
-fn lookup(
+fn candidates(
     feed: &Feed,
     source: &Source,
     id: &str,

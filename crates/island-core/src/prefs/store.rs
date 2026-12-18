@@ -67,13 +67,16 @@ pub const DEFAULT_AUTO_UPDATE: bool = true;
 #[derive(Clone)]
 pub struct Catalog {
     pub sources: Vec<Source>,
-    /// 以规范化地址关联每个离线源，源名可重复或修改。
-    pub offline: BTreeMap<String, String>,
+    /// 连接失败或更新检查失败，以规范化地址关联，源名可重复或修改。
+    pub source_errors: BTreeMap<String, String>,
+    pub search_errors: Vec<String>,
     /// 个别插件查询失败时，源内其他插件仍可用。
     pub check_errors: Vec<String>,
     pub filter: Option<String>,
     pub items: Vec<Item>,
     pub updates: Vec<Item>,
+    /// 侧栏按全部启用源计数，列表和批量操作仍遵循当前筛选。
+    pub update_count: usize,
     pub auto_update: bool,
     pub managed: BTreeSet<String>,
     pub detail: Option<Item>,
@@ -88,11 +91,13 @@ impl Default for Catalog {
     fn default() -> Self {
         Self {
             sources: vec![],
-            offline: BTreeMap::new(),
+            source_errors: BTreeMap::new(),
+            search_errors: vec![],
             check_errors: vec![],
             filter: None,
             items: vec![],
             updates: vec![],
+            update_count: 0,
             auto_update: DEFAULT_AUTO_UPDATE,
             managed: BTreeSet::new(),
             detail: None,
@@ -106,9 +111,11 @@ impl Default for Catalog {
 
 #[derive(Clone)]
 pub enum Action {
-    Discover(String),
+    /// 搜索词与提交时的来源一起传递，避免排队期间单源筛选失效后扩大查询范围。
+    Discover(String, Option<String>),
     More,
     Refresh,
+    RefreshAll,
     Filter(Option<String>),
     SaveSource {
         previous: Option<String>,

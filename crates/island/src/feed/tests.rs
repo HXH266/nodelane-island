@@ -3,7 +3,7 @@ use anyhow::Result;
 use std::{io::Read, net::TcpListener, sync::mpsc, thread, time::Duration};
 #[path = "test_server.rs"]
 mod test_server;
-use test_server::{index, reply, server};
+use test_server::{catalog, index, reply, server};
 
 #[test]
 fn canonical_index_and_rejected_aliases() -> Result<()> {
@@ -42,6 +42,7 @@ fn root_and_named_feeds_use_the_same_scoped_protocol() -> Result<()> {
         let (origin, requests) = server(|origin| {
             let base = format!("{origin}{prefix}");
             vec![
+                // 通用操作不依赖服务索引声明 Catalog。
                 reply(200, &index(&base)),
                 reply(201, r#"{"id":"timer","version":"1.2.0"}"#),
                 reply(
@@ -150,6 +151,9 @@ fn rejects_untrusted_endpoints_and_redirects_before_sending_secrets() -> Result<
             ),
             reply(200, &good.replace("PackageBaseAddress", "Other")),
             reply(200, &good),
+            reply(200, r#"{"items":[],"count":0,"commitTimeStamp":"1970-01-01T00:00:00Z"}"#),
+            catalog(&base, 0),
+            catalog(origin, 1),
             format!(
                 "HTTP/1.1 307 Redirect\r\nLocation: {origin}/api/v2/package\r\nContent-Length: 0\r\n\r\n"
             ).into_bytes(),
@@ -161,6 +165,10 @@ fn rejects_untrusted_endpoints_and_redirects_before_sending_secrets() -> Result<
         assert!(Feed::connect(&source).is_err());
     }
     let feed = Feed::connect(&source)?;
+    // 不能接受无 ETag 的索引，命名源也不能借变更页跳回根源。
+    assert!(feed.catalog(None, || true, |_| {}).is_err());
+    let cursor = feed.catalog(None, || true, |_| {})?;
+    assert!(feed.catalog(Some(&cursor), || true, |_| {}).is_err());
     for invalid in ["", ".", "..", "../b", r"a\b", "v?key", "%2F", "1#x"] {
         assert!(feed.versions(invalid).is_err());
         assert!(feed.unlist("timer", invalid, "secret").is_err());
@@ -169,9 +177,12 @@ fn rejects_untrusted_endpoints_and_redirects_before_sending_secrets() -> Result<
     assert!(feed.publish(b"pkg", "secret").is_err());
     assert_eq!(feed.icon("timer", "1.0.0")?, b"ok");
     let sent: Vec<_> = requests.try_iter().collect();
-    assert_eq!(sent.len(), 8);
-    assert!(sent[6].0.starts_with("PUT /feeds/a/api/v2/package "));
-    assert!(!sent[7].0.contains("secret"));
+    assert_eq!(sent.len(), 11);
+    for (h, _) in &sent[6..9] {
+        assert!(h.starts_with("GET /feeds/a/v3/catalog/index.json "));
+    }
+    assert!(sent[9].0.starts_with("PUT /feeds/a/api/v2/package "));
+    assert!(!sent[10].0.contains("secret"));
     Ok(())
 }
 

@@ -460,6 +460,7 @@ mod tests {
             &mut bytes,
             &Down::Activate(2, Target::Settings("test".into())),
         )?;
+        out.down(&mut bytes, &Down::Activate(3, Target::PluginUpdates))?;
         let mut inbox = Inbox::default();
         let mut pipe = bytes.as_slice();
         assert!(matches!(
@@ -473,6 +474,10 @@ mod tests {
         assert!(
             matches!(inbox.down(&mut pipe)?, Down::Activate(2, Target::Settings(id)) if &*id == "test")
         );
+        assert!(matches!(
+            inbox.down(&mut pipe)?,
+            Down::Activate(3, Target::PluginUpdates)
+        ));
         bytes.clear();
         out.send(&mut bytes, &Up::Activated(1), MAX_COMMAND, false)?;
         assert!(matches!(Up::read(&mut bytes.as_slice())?, Up::Activated(1)));

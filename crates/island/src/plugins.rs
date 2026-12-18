@@ -229,8 +229,8 @@ impl<'a> Services<'a> {
             let bootstrap = store::bootstrap(&writers.config);
             let send = move |input| output.send(input).is_ok();
             let supervisor = match development.clone() {
-                Some(dir) => Supervisor::development(routes.clone(), dir, send)?,
-                None => Supervisor::installed(routes.clone(), send)?,
+                Some(dir) => Supervisor::development(routes.clone(), dir, send.clone())?,
+                None => Supervisor::installed(routes.clone(), send.clone())?,
             };
             let store = store::Service::start(
                 &routes,
@@ -238,6 +238,7 @@ impl<'a> Services<'a> {
                 &supervisor,
                 bootstrap,
                 normal_start,
+                send,
             )?;
             let updates = update::Service::new()?;
             // 双击导入、开发和自检不消费新版提醒；正常启动只检查一次。
@@ -315,6 +316,10 @@ impl<'a> Services<'a> {
             Request::HostAlertShown(id) => {
                 if let Some(version) = id.strip_prefix(update::ACTION) {
                     update::mark_notified(&island::upgrade::folder(true)?.0, version)?;
+                } else if &*id == update::PLUGIN_ACTION
+                    && let Ok(runtime) = &self.runtime
+                {
+                    runtime.store.mark_notified()?;
                 }
                 return Ok(());
             }
@@ -323,6 +328,7 @@ impl<'a> Services<'a> {
                     HostAction::Settings(id) => Target::Settings(id),
                     HostAction::Alert(id) => match &*id {
                         update::ACTION => Target::About,
+                        update::PLUGIN_ACTION => Target::PluginUpdates,
                         "" => Target::Home,
                         _ => Target::Diagnostic(id),
                     },
@@ -434,7 +440,14 @@ mod tests {
         let dir = tray::app_dir()?.join("plugins");
         let supervisor = Supervisor::development(routes.clone(), dir.clone(), send)?;
         Ok(Runtime {
-            store: store::Service::start(&routes, &writers.config, &supervisor, Ok(()), false)?,
+            store: store::Service::start(
+                &routes,
+                &writers.config,
+                &supervisor,
+                Ok(()),
+                false,
+                |_| true,
+            )?,
             updates: update::Service::new()?,
             dev_root: Some(dir),
             routes,

@@ -31,6 +31,7 @@ pub enum Target {
     Diagnostic(Arc<str>),
     Settings(Arc<str>),
     Welcome,
+    PluginUpdates,
 }
 
 #[derive(Clone, Debug)]

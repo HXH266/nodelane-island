@@ -76,7 +76,8 @@ variants!(
     Channel(id),
     Diagnostic(id),
     Settings(id),
-    Welcome
+    Welcome,
+    PluginUpdates
 );
 variants!(
     Command,
@@ -332,11 +333,13 @@ record!(
 record!(
     Catalog,
     sources,
-    offline,
+    source_errors,
+    search_errors,
     check_errors,
     filter,
     items,
     updates,
+    update_count,
     auto_update,
     managed,
     detail,
@@ -347,10 +350,11 @@ record!(
 );
 variants!(
     StoreAction,
-    Discover(query),
+    Discover(query, filter),
     More,
     Refresh,
-    Filter(filter),
+    RefreshAll,
+    Filter(url),
     SaveSource { previous, source },
     EnableSource(url, enabled),
     RemoveSource(url),

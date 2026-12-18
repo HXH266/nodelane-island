@@ -247,8 +247,8 @@ impl Panel {
             .child(controls)
             .child(caption(c, source.url.clone()).whitespace_normal())
             .when_some(
-                self.snapshot.store.offline.get(&source.url),
-                |el, reason| el.child(info_bar(c, Severity::Warning, format!("离线：{reason}"))),
+                self.snapshot.store.source_errors.get(&source.url),
+                |el, reason| el.child(info_bar(c, Severity::Warning, reason.clone())),
             )
     }
 
@@ -351,9 +351,10 @@ impl Panel {
             } else {
                 body = body.children(store.sources.iter().map(|s| self.source_card(s, cx)));
             }
-            if !store.offline.is_empty() || store.error.is_some() {
+            if !store.source_errors.is_empty() || store.error.is_some() {
+                let refresh = Command::Store(Action::RefreshAll);
                 footer = footer.child(
-                    self.action("refresh-sources", "刷新", self.check_sources(true), cx)
+                    self.action("refresh-sources", "刷新", refresh, cx)
                         .disabled(locked),
                 );
             }
