@@ -259,6 +259,9 @@ impl Renderer {
         if self.order.is_empty() {
             return Ok(());
         }
+        for &i in &self.order {
+            self.pool[i].restore_chain()?;
+        }
         // SAFETY: Both COM objects belong to the UI thread. A Commit is asynchronous,
         // so finish this single removal before the HWND can appear on its new monitor.
         unsafe {
@@ -356,7 +359,11 @@ impl Renderer {
         let sizes = frame
             .clusters
             .iter()
-            .map(|c| c.bucket(project(c.bounds.midpoint().x).scale))
+            .map(|c| {
+                let scale = project(c.bounds.midpoint().x).scale;
+                c.morph_bounds
+                    .map_or_else(|| c.bucket(scale), |r| surface::morph_canvas(r, scale).1)
+            })
             .chain(
                 overlays
                     .iter()
@@ -451,6 +458,7 @@ impl Renderer {
                 }
                 for &i in &self.order {
                     if !self.next.contains(&i) {
+                        self.pool[i].restore_chain()?;
                         self.pool[i].last = None;
                         self.pool[i].members.clear();
                     }
@@ -483,8 +491,38 @@ impl Renderer {
                 {
                     continue;
                 }
-                // 只按整像素提交画布，防止合成器再次插值整簇文字。局部绘制仍相对浮点原点。
-                let (origin, visual) = offset(c.bounds, &frame.blobs[c.blobs()[0]], scale);
+                let was_pinned = s.pinned && !s.members.is_empty();
+                s.pinned =
+                    c.morph_bounds.is_some() || (was_pinned && !c.settled && !stage.capturing());
+                let (fixed, size) = if s.pinned {
+                    let (xy, size) = s.fixed_canvas(projection, c.morph_bounds.unwrap_or(c.bounds));
+                    (Some(xy), size)
+                } else {
+                    (None, c.bucket(scale))
+                };
+                let (origin, visual) = offset(c.bounds, &frame.blobs[c.blobs()[0]], scale, fixed);
+                let rebind = !s.members.is_empty()
+                    && (s.pinned || was_pinned)
+                    && !s.placed_at(projection, visual);
+                if rebind {
+                    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
+                    let start = self.measurements.as_ref().map(|_| Instant::now());
+                    let size = if c.settled {
+                        size
+                    } else {
+                        (size.0.max(s.size.0), size.1.max(s.size.1))
+                    };
+                    s.rebind(
+                        &self.factory,
+                        &self.pipeline.device,
+                        &self.pipeline.context,
+                        size,
+                    )?;
+                    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
+                    if let (Some(m), Some(start)) = (&mut self.measurements, start) {
+                        m.creates.push(start.elapsed());
+                    }
+                }
                 #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                 let t = self.measurements.as_ref().map(|_| Instant::now());
                 if s.place(projection, visual)? {
@@ -494,7 +532,7 @@ impl Renderer {
                     }
                     changed = true;
                 }
-                let _elapsed = s.resize(&self.pipeline.context, c.bucket(scale), c.settled)?;
+                let _elapsed = s.resize(&self.pipeline.context, size, c.settled)?;
                 #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                 if let Some(elapsed) = _elapsed
                     && let Some(m) = &mut self.measurements
@@ -521,6 +559,11 @@ impl Renderer {
                     s.members.clear();
                     s.members
                         .extend(c.blobs().iter().map(|&j| frame.blobs[j].id));
+                }
+                if rebind {
+                    s.snapshot = true;
+                } else {
+                    changed |= s.restore_chain()?;
                 }
                 self.paint(stage, ci, i, &constants, origin, overlay)?;
                 self.pool[i].revisions = revisions;
@@ -781,6 +824,9 @@ impl Renderer {
         let buffers = s.buffers.as_ref().expect("prepared swap-chain buffers");
         self.pipeline
             .composite(s.size, &buffers.output, buffers.layers.as_ref(), constants);
+        if s.snapshot {
+            s.show_snapshot(&self.composition, &self.pipeline.context)?;
+        }
         // SAFETY: 全屏三角形已覆盖整个后备缓冲，诊断读取在翻转前复制到同设备暂存纹理。
         unsafe {
             #[cfg(any(test, debug_assertions, feature = "dev-tools"))]

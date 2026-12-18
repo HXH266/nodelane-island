@@ -115,7 +115,7 @@ impl Renderer {
         let scale = projection.scale;
         let origin = overlay.origin(scale);
         let s = &mut self.pool[i];
-        let moved = s.place(projection, origin)?;
+        let moved = s.place(projection, origin)? | s.restore_chain()?;
         let pipeline = &self.pipeline;
         s.resize(&pipeline.context, overlay.bucket(scale), settled)?;
         let constants = match overlay {

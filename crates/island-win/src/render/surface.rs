@@ -1,14 +1,15 @@
-use super::{Layers, created};
+use super::{Layers, created, finish_draw};
 use crate::native::Projection;
 use island_core::{
     Stage, TextMeasurer,
+    geometry::bucket_pixels,
     scene::{BlobId, Cluster, FocusRing, Frame, MAX_CLUSTER_BLOBS, SceneBlob},
     view::{Color, Rect},
 };
 use std::time::{Duration, Instant};
 use windows::{
     Win32::{
-        Foundation::E_INVALIDARG,
+        Foundation::{E_INVALIDARG, POINT},
         Graphics::{
             Direct2D::{Common::D2D_RECT_F, ID2D1DeviceContext},
             Direct3D11::*,
@@ -16,7 +17,7 @@ use windows::{
             Dxgi::{Common::*, *},
         },
     },
-    core::Result,
+    core::{Interface, Result},
 };
 
 #[repr(C)]
@@ -244,6 +245,8 @@ pub(super) fn staging(
 pub(super) struct Surface {
     pub visual: IDCompositionVisual,
     pub chain: IDXGISwapChain1,
+    pub snapshot: bool,
+    pub pinned: bool,
     pub size: (u32, u32),
     pub offset: Option<(f32, f32)>,
     pub projection: Projection,
@@ -256,14 +259,38 @@ pub(super) struct Surface {
     pub presents: u64,
 }
 
-pub(super) fn offset(bounds: Rect, reference: &SceneBlob, scale: f32) -> ((f32, f32), (f32, f32)) {
+pub(super) fn offset(
+    bounds: Rect,
+    reference: &SceneBlob,
+    scale: f32,
+    fixed: Option<(f32, f32)>,
+) -> ((f32, f32), (f32, f32)) {
     // 簇首在画布内落整像素，纯平移可复用光栅。先对齐世界锚点再减去画布内偏移，
     // 避免负出血区的半像素与静止描边向相反方向取整。
     let top = reference.contour.rect().y;
     let (x, y) = (reference.raster_x * scale, top * scale);
-    let dx = ((reference.raster_x - bounds.x) * scale).round();
-    let dy = ((top - bounds.y) * scale).round();
-    ((x - dx, y - dy), (x.round() - dx, y.round() - dy))
+    let visual = fixed.unwrap_or_else(|| {
+        let dx = ((reference.raster_x - bounds.x) * scale).round();
+        let dy = ((top - bounds.y) * scale).round();
+        (x.round() - dx, y.round() - dy)
+    });
+    (
+        (visual.0 + (x - x.round()), visual.1 + (y - y.round())),
+        visual,
+    )
+}
+
+pub(super) fn morph_canvas(bounds: Rect, scale: f32) -> ((f32, f32), (u32, u32)) {
+    // 给弹簧过冲留余量，打断后若仍越界则按实时轮廓重新计算。
+    let r = bounds.outset(16.);
+    let (x, y) = ((r.x * scale).floor(), (r.y * scale).floor());
+    (
+        (x, y),
+        (
+            bucket_pixels(r.right() * scale - x, 1.),
+            bucket_pixels(r.bottom() * scale - y, 1.),
+        ),
+    )
 }
 
 /// World-space center X and top Y used by the Blob shader, in physical pixels.
@@ -290,13 +317,12 @@ pub(super) fn raster_anchor(b: &SceneBlob, scale: f32, settled: bool) -> (f32, f
 }
 
 impl Surface {
-    pub fn new(
+    fn swap_chain(
         factory: &IDXGIFactory2,
         device: &ID3D11Device,
-        composition: &IDCompositionDevice,
         size: (u32, u32),
-    ) -> Result<Self> {
-        // SAFETY: The chain, visual and device share the UI thread and adapter.
+    ) -> Result<IDXGISwapChain1> {
+        // SAFETY: The factory and device share the UI thread and adapter.
         unsafe {
             let mut desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: size.0,
@@ -313,7 +339,7 @@ impl Surface {
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
                 ..Default::default()
             };
-            let chain = match factory.CreateSwapChainForComposition(device, &desc, None) {
+            match factory.CreateSwapChainForComposition(device, &desc, None) {
                 Err(e)
                     if matches!(
                         e.code(),
@@ -321,15 +347,29 @@ impl Surface {
                     ) =>
                 {
                     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-                    factory.CreateSwapChainForComposition(device, &desc, None)?
+                    factory.CreateSwapChainForComposition(device, &desc, None)
                 }
-                result => result?,
-            };
+                result => result,
+            }
+        }
+    }
+
+    pub fn new(
+        factory: &IDXGIFactory2,
+        device: &ID3D11Device,
+        composition: &IDCompositionDevice,
+        size: (u32, u32),
+    ) -> Result<Self> {
+        let chain = Self::swap_chain(factory, device, size)?;
+        // SAFETY: The chain, visual and device share the UI thread and adapter.
+        unsafe {
             let visual = composition.CreateVisual()?;
             visual.SetContent(&chain)?;
             Ok(Self {
                 visual,
                 chain,
+                snapshot: false,
+                pinned: false,
                 size,
                 offset: None,
                 projection: Projection::local(1.),
@@ -344,11 +384,92 @@ impl Surface {
         }
     }
 
-    pub fn place(&mut self, p: Projection, origin: (f32, f32)) -> Result<bool> {
-        let offset = (origin.0 + p.x as f32, origin.1 + p.y as f32);
-        if self.projection == p && self.offset == Some(offset) {
+    pub fn fixed_canvas(&self, p: Projection, r: Rect) -> ((f32, f32), (u32, u32)) {
+        if self.projection == p
+            && let Some((x, y)) = self.offset
+        {
+            let (x, y) = (x - p.x as f32, y - p.y as f32);
+            if x <= r.x * p.scale
+                && y <= r.y * p.scale
+                && x + self.size.0 as f32 >= r.right() * p.scale
+                && y + self.size.1 as f32 >= r.bottom() * p.scale
+            {
+                return ((x, y), self.size);
+            }
+        }
+        morph_canvas(r, p.scale)
+    }
+
+    pub fn rebind(
+        &mut self,
+        factory: &IDXGIFactory2,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        size: (u32, u32),
+    ) -> Result<()> {
+        self.chain = Self::swap_chain(factory, device, size)?;
+        // SAFETY: 与 resize 一样，在释放旧后备缓冲前解绑绘制目标。
+        unsafe { context.OMSetRenderTargets(None, None) };
+        self.size = size;
+        self.buffers = None;
+        self.last = None;
+        Ok(())
+    }
+
+    pub fn restore_chain(&mut self) -> Result<bool> {
+        if !self.snapshot {
             return Ok(false);
         }
+        // SAFETY: 新链已提交上一帧，只在下次实际绘制时替换首帧快照。
+        unsafe { self.visual.SetContent(&self.chain)? };
+        self.snapshot = false;
+        Ok(true)
+    }
+
+    // 新交换链的首次 Present 可能晚于 Commit，首帧让 DComp 连同新偏移一起提交。
+    pub fn show_snapshot(
+        &self,
+        composition: &IDCompositionDevice,
+        context: &ID3D11DeviceContext,
+    ) -> Result<()> {
+        // SAFETY: 同设备等大 BGRA 纹理，复制到 BeginDraw 指定的图集区域，失败也配对 EndDraw。
+        unsafe {
+            let back: ID3D11Texture2D = self.chain.GetBuffer(0)?;
+            let surface = composition.CreateSurface(
+                self.size.0,
+                self.size.1,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_ALPHA_MODE_PREMULTIPLIED,
+            )?;
+            let mut point = POINT::default();
+            let atlas: IDXGISurface = surface.BeginDraw(None, &mut point)?;
+            let copy = atlas.cast::<ID3D11Texture2D>().map(|dest| {
+                context.CopySubresourceRegion(
+                    &dest,
+                    0,
+                    point.x as u32,
+                    point.y as u32,
+                    0,
+                    &back,
+                    0,
+                    None,
+                );
+            });
+            drop(atlas);
+            finish_draw(copy, surface.EndDraw())?;
+            self.visual.SetContent(&surface)
+        }
+    }
+
+    pub fn placed_at(&self, p: Projection, origin: (f32, f32)) -> bool {
+        self.projection == p && self.offset == Some((origin.0 + p.x as f32, origin.1 + p.y as f32))
+    }
+
+    pub fn place(&mut self, p: Projection, origin: (f32, f32)) -> Result<bool> {
+        if self.placed_at(p, origin) {
+            return Ok(false);
+        }
+        let offset = (origin.0 + p.x as f32, origin.1 + p.y as f32);
         // 只有本簇的位图带旧 DPI；其他屏的缓存与交换链继续复用。
         if self.projection.scale != p.scale {
             self.buffers = None;

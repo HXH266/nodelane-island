@@ -706,6 +706,8 @@ pub struct Coupling {
 pub struct Cluster {
     anchor: Anchor,
     pub bounds: Rect,
+    /// 形变期间覆盖当前与目标轮廓的画布范围，含出血，不参与命中。
+    pub morph_bounds: Option<Rect>,
     /// Geometry and offscreen content have no active springs in this cluster.
     pub settled: bool,
     /// 簇内各 Blob 的光栅参照已落位，可吸附物理像素。
@@ -812,6 +814,7 @@ impl Cluster {
         Self {
             anchor,
             bounds: Rect::default(),
+            morph_bounds: None,
             settled: true,
             raster_stable: true,
             dirty: false,

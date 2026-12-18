@@ -1,7 +1,7 @@
 use super::*;
 use island_core::{
     DockPosition,
-    activity::ExpandedViews,
+    activity::{ExpandedSize, ExpandedViews},
     geometry::{Contour, Taskbar, smooth_min},
     scene::Frame,
     view::{DecodedImage, ImageFit, SymbolId},
@@ -13,6 +13,112 @@ fn blank_anchor() -> ActivityViews {
         compact_leading: Some(View::canvas(4., 4., vec![])),
         ..Default::default()
     }
+}
+
+#[test]
+fn interrupted_expansion_keeps_each_swap_chain_at_one_screen_origin() -> Result<()> {
+    for position in [
+        DockPosition::TaskbarRight,
+        DockPosition::LeftCenter,
+        DockPosition::RightCenter,
+        DockPosition::BottomCenter,
+        DockPosition::TopCenter,
+    ] {
+        let mut d = Desktop::new(1.5, false)?;
+        d.input(Input::Viewport(Viewport {
+            monitor: Rect::new(0., 0., 952., 512.),
+            work: Rect::new(0., 0., 952., 464.),
+        }));
+        d.stage.set_taskbars(vec![Taskbar {
+            bounds: Rect::new(0., 464., 952., 48.),
+            left: 0.0..400.,
+            right: 500.0..952.,
+        }]);
+        d.input(Input::DockPosition(position));
+        for (name, priority) in [("first", 3), ("middle", 2), ("last", 1)] {
+            let mut views = blank_anchor();
+            if name == "last" {
+                views.expanded.size = ExpandedSize::Xl;
+            }
+            d.activity(name, priority, views);
+        }
+        d.settle();
+        d.gpu.draw(&d.stage, None)?;
+        let surface = &d.gpu.pool[d.gpu.order[0]];
+        let initial = surface.size;
+        let mut chain = surface.chain.clone();
+        let mut origin = surface.offset;
+        let mut replacements = 0;
+        for tick in 0..90 {
+            match tick {
+                0 | 5 | 16 => {
+                    let p = d
+                        .stage
+                        .segments(&BlobId::Anchor(Anchor::Dock))
+                        .nth(if tick == 5 { 2 } else { 0 })
+                        .unwrap()
+                        .rect
+                        .midpoint();
+                    d.input(Input::Down(p, Gesture::Left));
+                    d.input(Input::Up(p));
+                }
+                11 | 36 => d.input(Input::OutsideDown),
+                _ => {}
+            }
+            if !d.advance(Duration::from_millis(24)) {
+                continue;
+            }
+            d.gpu.draw(&d.stage, None)?;
+            let s = &d.gpu.pool[d.gpu.order[0]];
+            if chain == s.chain {
+                assert_eq!(s.offset, origin, "{position:?} tick {tick}");
+            } else {
+                assert!(s.snapshot, "首帧必须和新原点一起提交");
+                replacements += 1;
+                chain = s.chain.clone();
+                origin = s.offset;
+            }
+            let (x, y) = origin.unwrap();
+            let r = d.stage.frame().clusters[0].bounds;
+            assert!(x <= r.x * d.scale + 1. && y <= r.y * d.scale + 1.);
+            assert!(x + s.size.0 as f32 >= r.right() * d.scale - 1.);
+            assert!(y + s.size.1 as f32 >= r.bottom() * d.scale - 1.);
+        }
+        assert!(d.stage.is_settled());
+        assert!(
+            (2..=4).contains(&replacements),
+            "{position:?}: {replacements}"
+        );
+        assert_eq!(d.gpu.pool[d.gpu.order[0]].size, initial);
+        let commits = d.gpu.draw_commits;
+        let frame = d.capture(None)?;
+        assert_eq!(d.gpu.draw_commits, commits);
+        let dock = d.blob(BlobId::Anchor(Anchor::Dock));
+        assert_eq!(d.pixel(&frame, dock.contour.center)[3], 255);
+    }
+    Ok(())
+}
+
+#[test]
+fn rescaling_an_opening_cluster_keeps_its_first_frame_visible() -> Result<()> {
+    let mut d = Desktop::new(1.5, false)?;
+    d.activity("single", 1, blank_anchor());
+    d.settle();
+    d.gpu.draw(&d.stage, None)?;
+    d.open();
+    for scale in [1.5, 1.25, 1.] {
+        d.scale = scale;
+        d.gpu.set_scale(scale);
+        for first in [true, false] {
+            assert!(d.advance(Duration::from_millis(16)));
+            let frame = d.capture(None)?;
+            let s = &d.gpu.pool[d.gpu.order[0]];
+            assert_eq!(s.snapshot, first);
+            let center = d.blob(BlobId::Expanded(Anchor::Dock)).contour.center;
+            assert!(d.pixel(&frame, center)[3] > 0);
+        }
+    }
+    Ok(())
 }
 
 #[test]

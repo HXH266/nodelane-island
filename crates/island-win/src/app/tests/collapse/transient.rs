@@ -252,6 +252,9 @@ fn transient_pins_dock_across_attached_displays_and_recovers_after_unplug() -> R
                 assert!((w.display.screen(blob.contour.center).x - origin.x).abs() <= 1);
                 app.set_scale(IslandScale::default(), now)?;
                 app.sync_hook(now)?;
+                // 恢复缩放也使主岛失效，进入下一块屏前补上主窗口的绘制。
+                settle(&mut app.stage, &mut now);
+                app.draw(false, now)?;
                 assert_eq!(draw(app, &mut now)?, before);
                 let w = &mut app.transient.as_mut().unwrap().window;
                 w.discard_renderer();

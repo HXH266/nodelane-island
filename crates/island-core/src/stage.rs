@@ -34,7 +34,8 @@ use crate::{
     arbiter::{Arbiter, Notice, Owner, PluginPolicy, Visibility, WheelSeat},
     content::{Content, ContentPlan, DrawCommand},
     geometry::{
-        DockEdge, DockPosition, MIN_COMPACT, Point, Taskbar, Viewport, contour_gap, smoothstep,
+        BLEED, DockEdge, DockPosition, MIN_COMPACT, Point, Taskbar, Viewport, contour_gap,
+        smoothstep,
     },
     layout::{self, CompactKind, Layout, NodeId, Paint, TextMeasurer, ViewPath},
     motion::BoxMotion,
@@ -1123,9 +1124,12 @@ impl<M: TextMeasurer> Stage<M> {
         let concealed = self.concealed();
         let can_cycle = !concealed && self.preview.is_none();
         let dock_viewport = self.anchor_viewport(Anchor::Dock);
+        let dragging = self.dragging_blob();
         self.content.begin_frame(self.now, self.reduced);
         for c in &mut self.frame.clusters {
             let mut settled = true;
+            let mut morph = false;
+            let mut bounds = c.bounds;
             let mut raster_stable = true;
             let mut dirty = false;
             // 同簇共用液桥遮罩，只检查合成在整簇上方的不透明 Blob。
@@ -1138,6 +1142,8 @@ impl<M: TextMeasurer> Stage<M> {
                     .iter_mut()
                     .find(|b| b.id == id)
                     .expect("frame Blob has a Body");
+                bounds = bounds.union(b.geom.target_rect().outset(BLEED));
+                morph |= matches!(id, BlobId::Expanded(_)) || id.more();
                 if id.dock() {
                     // 随收窄和贴边进度压平两个角。由实际边距决定方向，换边途中自然恢复圆角。
                     let r = b.geom.rect();
@@ -1195,6 +1201,7 @@ impl<M: TextMeasurer> Stage<M> {
                 dirty |= b.dirty;
             }
             c.settled = settled;
+            c.morph_bounds = (morph && !dragging).then_some(bounds);
             c.raster_stable = raster_stable;
             c.dirty = dirty || !settled;
         }
