@@ -3,7 +3,7 @@ use island_core::{
     DockEdge, DockPosition, MinimalThreshold,
     activity::Presentation,
     geometry::Taskbar,
-    stage::{MenuAction, NavigationKey},
+    stage::{HidePolicy, MenuAction, NavigationKey},
 };
 
 fn dock_drop(h: &mut Host) -> DockPosition {
@@ -326,6 +326,80 @@ fn taskbar_folds_then_retreats_and_recovers_on_the_same_side() {
     assert_eq!(h.stage.committed_dock_position(), DockPosition::TaskbarLeft);
     assert!(h.tick());
     assert_eq!(h.ticks(60), 0);
+}
+
+#[test]
+fn maximized_windows_fold_the_dock_only_outside_the_taskbar() {
+    let mut h = Host::new(false);
+    h.stage.set_taskbars(taskbar(184.));
+    h.input(Input::DockPosition(DockPosition::TaskbarLeft));
+    h.upsert(snapshot("timer", 1));
+    let policy = HidePolicy {
+        maximized: true,
+        ..Default::default()
+    };
+    h.input(Input::HidePolicy(policy.clone(), None));
+    h.ticks(180);
+    let compact = h.blob(&DOCK).contour.rect();
+    h.input(Input::Foreground(Foreground::Maximized));
+    assert_eq!(h.stage.next_deadline(), None);
+    assert_eq!(h.ticks(600), 0);
+
+    // 前台已最大化，退回工作区仍给用户完整的 3 秒操作时间。
+    h.stage.set_taskbars(taskbar(183.));
+    let delay = Duration::from_secs(3);
+    let due = h.now + delay;
+    assert_eq!(h.stage.next_deadline(), Some(due));
+    h.stage.expire(due - Duration::from_millis(1));
+    assert!(h.stage.presentation(&id("timer")).is_some());
+    h.now = due;
+    h.stage.expire(h.now);
+    assert!(h.stage.presentation(&id("timer")).is_none());
+    h.ticks(180);
+    near(h.blob(&DOCK).contour.rect().height, 8.);
+    h.stage.set_taskbars(taskbar(184.));
+    assert_eq!(h.blob(&DOCK).contour.rect(), compact);
+    h.ticks(180);
+    assert_eq!(h.stage.next_deadline(), None);
+
+    // 空隙在最大化防抖期内失效，也不能把任务栏内的观测当作工作区新事件。
+    h.input(Input::Foreground(Foreground::Normal));
+    h.ticks(180);
+    h.input(Input::Foreground(Foreground::Maximized));
+    h.now += Duration::from_millis(100);
+    let mut resized = viewport();
+    resized.work.height -= 16.;
+    h.input(Input::Viewport(resized));
+    assert_eq!(h.stage.next_deadline(), Some(h.now + delay));
+    h.input(Input::Move(h.center(Anchor::Dock)));
+    h.ticks(600);
+    assert!(h.stage.presentation(&id("timer")).is_some());
+    h.input(Input::Leave);
+    assert_eq!(h.stage.next_deadline(), Some(h.now + delay));
+    h.input(Input::Viewport(viewport()));
+    assert_eq!(h.blob(&DOCK).contour.rect(), compact);
+    assert_eq!(h.stage.next_deadline(), None);
+
+    // 关闭全屏隐藏时，从全屏切到最大化也没有显隐过渡。
+    let mut visible = policy.clone();
+    visible.fullscreen = false;
+    h.input(Input::HidePolicy(visible, Some(Foreground::Fullscreen)));
+    h.input(Input::Foreground(Foreground::Maximized));
+    h.now += Duration::from_millis(100);
+    h.input(Input::DockPosition(DockPosition::BottomLeft));
+    assert_eq!(h.stage.next_deadline(), Some(h.now + delay));
+    h.input(Input::DockPosition(DockPosition::TaskbarRight));
+    assert_eq!(h.stage.next_deadline(), None);
+    h.input(Input::HidePolicy(policy, None));
+    h.input(Input::AutoHideDock(true));
+    h.ticks(600);
+    near(h.blob(&DOCK).contour.rect().height, 8.);
+    h.input(Input::AutoHideDock(false));
+    h.ticks(180);
+    near(h.blob(&DOCK).contour.rect().height, compact.height);
+    h.input(Input::Foreground(Foreground::Fullscreen));
+    h.ticks(180);
+    assert!(h.stage.concealed());
 }
 
 #[test]

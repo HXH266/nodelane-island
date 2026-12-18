@@ -300,7 +300,7 @@ impl App {
                 self.stage
                     .resize_desktop(d.dock(display), d.monitors(), now);
             }
-            self.sync_taskbars();
+            self.sync_taskbars(now);
         } else if rebase {
             self.stage.move_to_monitor(display.viewport(), now);
         } else {
@@ -328,8 +328,10 @@ impl App {
             })
     }
 
-    fn sync_taskbars(&mut self) {
+    fn sync_taskbars(&mut self, now: Duration) {
         if let Some(d) = &self.desktop {
+            // 静止时 Stage 的时钟停在上次输入，退回工作区的 3 秒应从本次空隙变化算起。
+            self.stage.expire(now);
             self.stage
                 .set_taskbars(self.gaps.iter().filter_map(|bar| d.taskbar(bar)).collect());
         }
@@ -574,7 +576,7 @@ impl App {
                     && let Some(gaps) = self.taskbar.as_ref().and_then(taskbar::Watcher::take)
                 {
                     self.gaps = gaps;
-                    self.sync_taskbars();
+                    self.sync_taskbars(now);
                 }
                 if msg.message == ENVIRONMENT
                     && let Err(error) = self.environment(&msg, now)

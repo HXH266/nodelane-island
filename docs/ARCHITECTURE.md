@@ -119,7 +119,7 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
 - 用户激活[正文编辑框](plugin-api/views/content.md#正文编辑框)后，输入窗临时挂载[分层编辑子窗口](adr/0006-split-render-and-input-windows.md)，仅对它翻译字符消息。此时卸载岛外输入钩子，以实际失焦区分切走和点击候选窗。`EN_CHANGE` 回到消息泵后采样草稿和选区，修复异常换行和残缺的代理对，只投递已订阅的事件。结束时补读最终值。
 - `TextEditor` 按 Activity、Key 和文档代次投递。`set` 按实际发布顺序续接同 Key 的代次，包括 `view` 重入更新；切换文档、撤回重建或重载后重新分配。编辑通知独立排队，与普通动作共享序号。通常仅合并相邻的同文档、同类草稿、选区或提交。历史达到 256 条后优先淘汰选区和聚焦通知，再按组淘汰已有更新值的正文通知及依赖它们的动作。每篇在场文档保留草稿、提交、确认、取消和失焦各自的最新值及其前置通知。
 - Per-Monitor-V2 DPI；处理 `WM_DPICHANGED`、`WM_DISPLAYCHANGE`、显示器热插拔、`TaskbarCreated`（Explorer 重启）、睡眠唤醒。
-- **事件驱动前台检测**（零轮询）：复用 `SetWinEventHook` 与 AppBar 通知 `ABN_FULLSCREENAPP`。先核对前台窗口覆盖范围及 `SHQueryUserNotificationState`，未全屏再看 `WS_MAXIMIZE` 和所属显示器。仅在对应开关开启且名单非空时查询进程映像名，无法识别按未匹配处理。策略修改时重采样；Stage 统一防抖。命中白名单按普通窗口处理，否则全屏进入 Hidden，最大化只收起 Dock。
+- **事件驱动前台检测**（零轮询）：复用 `SetWinEventHook` 与 AppBar 通知 `ABN_FULLSCREENAPP`。先核对前台窗口覆盖范围及 `SHQueryUserNotificationState`，未全屏再看 `WS_MAXIMIZE` 和所属显示器。仅在对应开关开启且名单非空时查询进程映像名，无法识别按未匹配处理。策略修改时重采样；Stage 统一防抖。命中白名单按普通窗口处理，否则全屏进入 Hidden，最大化只收起工作区内的 Dock。
 
 ## 发布与仲裁
 

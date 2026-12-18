@@ -54,14 +54,6 @@ impl HidePolicy {
         (name.encode_utf16().count() <= 255).then_some(name)
     }
 
-    pub(super) fn effect(&self, foreground: Foreground) -> Foreground {
-        match foreground {
-            Foreground::Fullscreen if !self.fullscreen => Foreground::Normal,
-            Foreground::Maximized if !self.maximized => Foreground::Normal,
-            _ => foreground,
-        }
-    }
-
     pub fn hides_island(&self, foreground: Foreground) -> bool {
         self.fullscreen && foreground == Foreground::Fullscreen
     }
@@ -72,18 +64,37 @@ impl<M: TextMeasurer> Stage<M> {
         &self.hide_policy
     }
 
+    pub(super) fn foreground_effect(&self, foreground: Foreground) -> Foreground {
+        let policy = &self.hide_policy;
+        match foreground {
+            Foreground::Fullscreen if !policy.fullscreen => Foreground::Normal,
+            // 最大化窗口不占任务栏。空隙失效退回工作区后沿用鼠标移出计时。
+            Foreground::Maximized if !policy.maximized || self.taskbar_slot().is_some() => {
+                Foreground::Normal
+            }
+            _ => foreground,
+        }
+    }
+
     pub(super) fn can_hide_dock(&self) -> bool {
-        self.auto_hide_dock || self.hide_policy.effect(self.foreground) == Foreground::Maximized
+        self.auto_hide_dock || self.foreground_effect(self.foreground) == Foreground::Maximized
     }
 
     pub(super) fn observe_foreground(&mut self, next: Foreground) {
-        // 位置通知可能连续到达。相同目标不延期，返回已确认状态则撤销切换。
-        if next == self.foreground {
+        // 任务栏内只有实际进入或退出全屏隐藏才需要防抖。
+        // 其余状态直接记下，避免防抖到期时误收起刚退回工作区的 Dock。
+        if next == self.foreground
+            || self.taskbar_slot().is_some()
+                && !self.hide_policy.hides_island(next)
+                && !self.hide_policy.hides_island(self.foreground)
+        {
+            self.foreground = next;
             self.foreground_edge = None;
         } else if self
             .foreground_edge
             .is_none_or(|(pending, _)| pending != next)
         {
+            // 位置通知可能连续到达，相同目标不延期。
             self.foreground_edge =
                 Some((next, self.now.saturating_add(Duration::from_millis(150))));
         }
@@ -118,9 +129,9 @@ impl<M: TextMeasurer> Stage<M> {
                 self.update_parking();
             }
         }
-        // 非白名单窗口最大化时直接收成黑条，唤出后沿用移出计时。
+        // 前台应用切入最大化时直接收成黑条，唤出后沿用移出计时。
         let bar = self.dock_bar && self.can_hide_dock()
-            || self.hide_policy.effect(self.foreground) == Foreground::Maximized
+            || self.foreground_effect(self.foreground) == Foreground::Maximized
                 && self.dock_can_switch();
         if bar != self.dock_bar {
             self.dock_bar = bar;

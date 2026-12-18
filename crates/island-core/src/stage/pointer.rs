@@ -37,16 +37,17 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn schedule_dock(&mut self) {
+        let can_hide = !self.dock_bar && self.can_hide_dock();
         let over_dock = self
             .hover
             .as_ref()
             .is_some_and(|h| h.blob.moves_with(Anchor::Dock));
         // 恢复边距后，停在屏幕边缘的指针会落在轮廓外。保留该点跨过系统离开消息，
         // 防止黑条再次扫到同一像素时循环唤出；移动到黑条内其他位置即可恢复。
-        if self.can_hide_dock() && !self.dock_bar && self.cursor.is_some() {
+        if can_hide && self.cursor.is_some() {
             self.dock_exit_point = self.cursor.filter(|_| !over_dock);
         }
-        if !self.can_hide_dock() || self.dock_bar || over_dock || !self.dock_can_switch() {
+        if !can_hide || over_dock || !self.dock_can_switch() {
             self.dock_hide_at = None;
             return;
         }

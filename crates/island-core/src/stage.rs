@@ -758,13 +758,13 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Input::Foreground(next) => self.observe_foreground(next),
             Input::HidePolicy(policy, refreshed) => {
-                let previous = self.hide_policy.effect(self.foreground);
+                let previous = self.foreground_effect(self.foreground);
                 self.hide_policy = policy;
                 // 配置和匹配结果一起切换，避免按旧名单短暂隐藏、清空正在显示的提醒。
                 if let Some(next) = refreshed {
                     self.foreground = next;
                 }
-                if self.hide_policy.effect(self.foreground) != previous {
+                if self.foreground_effect(self.foreground) != previous {
                     self.update_visibility();
                 }
             }
@@ -977,7 +977,7 @@ impl<M: TextMeasurer> Stage<M> {
             // 禁用的策略仍记住观测时刻，重新启用时无需等下一次窗口事件。
             self.foreground_edge
                 .filter(|(next, _)| {
-                    self.hide_policy.effect(*next) != self.hide_policy.effect(self.foreground)
+                    self.foreground_effect(*next) != self.foreground_effect(self.foreground)
                 })
                 .map(|(_, at)| at),
         ]

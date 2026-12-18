@@ -201,22 +201,37 @@ fn taskbar_on_mixed_dpi_secondary_releases_hits_as_soon_as_the_gap_closes() -> R
         now,
     );
     app.stage.handle(activity("timer", 1), now);
+    let policy = HidePolicy {
+        maximized: true,
+        ..Default::default()
+    };
+    app.stage.handle(Input::HidePolicy(policy, None), now);
     settle(&mut app.stage, &mut now);
     let center = POINT { x: -438, y: 729 };
     // 托盘左侧刚好容纳 184 DIP，随后被窗口列表挤掉一个物理像素。
     for width in [276, 275, 276] {
+        if width == 275 {
+            // 最大化在任务栏内不唤醒宿主，下一条消息才是空隙失效。
+            app.stage
+                .handle(Input::Foreground(Foreground::Maximized), now);
+            now += Duration::from_secs(10);
+        }
         app.gaps = vec![taskbar::Gaps {
             bounds: secondary.taskbar_bounds(),
             left: -1200..-800,
             right: (-300 - width)..-300,
         }];
-        app.sync_taskbars();
+        app.sync_taskbars(now);
         app.advance(0., now)?;
         app.draw(false, now)?;
         if width == 276 {
             check_widths(&app, &[(center, 252)])?;
         } else {
             assert!(app.stage.taskbar_slot().is_none());
+            assert_eq!(
+                app.stage.next_deadline(),
+                Some(now + Duration::from_secs(3))
+            );
             let region = OwnedRegion::from_window(app.input_window.0);
             let input = Display {
                 work: app.window_bounds().1,

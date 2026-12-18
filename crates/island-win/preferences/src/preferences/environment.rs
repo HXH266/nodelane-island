@@ -495,7 +495,7 @@ impl Panel {
             ),
             WindowMode::Maximized => (
                 "最大化时隐藏 NodeLane Island",
-                "白名单应用最大化时正常显示，其他应用最大化时停靠区缩成小黑条，停稳后恢复。",
+                "非白名单应用最大化时，工作区内的停靠区缩成小黑条，悬停即可恢复。任务栏内照常显示。",
                 policy.maximized,
                 &policy.maximized_allowlist,
             ),
