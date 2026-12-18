@@ -155,14 +155,12 @@ if ($? -and $LASTEXITCODE -eq 0) { & "$target\island.exe" }
 
 ```powershell
 $notes = @'
-截图和录屏时可隐藏岛，在「岛与环境」中开启。
-减少展开动画的闪烁和抖动，鼠标划过时不易误展开。
-切换窗口或点击岛外时，提醒不再提前消失。
-插件可接收所有应用的系统通知，自动跳过已有专属适配或指定接收方的应用。可在插件设置里开关。
-适配的插件支持在岛上编辑文字、恢复上次浏览的页面，还可显示滚动文字、进度高亮和模糊背景。
-首次安装默认创建桌面快捷方式，可取消。
+修复灵动岛展开、收起和快速切换时的动画抖动
+修复窗口最大化时任务栏里的灵动岛意外收起的问题
+新增插件更新提醒，侧栏显示可更新的插件数量
+插件联网默认跟随 Windows 代理设置
 '@
-python .\scripts\update-manifest.py --setup .\dist\Island-0.4.7-windows-x64-setup.exe --zip .\dist\Island-0.4.7-windows-x64.zip --key $key --notes $notes
+python .\scripts\update-manifest.py --setup .\dist\Island-0.4.8-windows-x64-setup.exe --zip .\dist\Island-0.4.8-windows-x64.zip --key $key --notes $notes
 ```
 
 版本随 workspace 替换。脚本核对文件名、安装包 PE 的 `FileVersion` / `ProductVersion`、大小和[内置公钥](../crates/island/update-key.hex)。ZIP 须通过应用发行签名或 Windows 签名目录校验；脚本在临时目录复用 `switch-package.ps1` 核验版本和逐文件摘要。每份产物分别计算 SHA-256 并用 Ed25519 签名，生成安装包同目录的 `latest.json`。仅发布安装版时可省略 `--zip`，ZIP 客户端不会收到安装包。
