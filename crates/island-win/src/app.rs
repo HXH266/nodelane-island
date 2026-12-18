@@ -11,7 +11,7 @@ use crate::{
     native::*,
     region::InputRegion,
     render::{Renderer, TextLayouts, device_loss},
-    taskbar,
+    taskbar, top_bar,
 };
 use island_core::{
     HotkeyConfig, IslandScale, MonitorPolicy, Stage,
@@ -293,7 +293,7 @@ impl App {
         }
         *self.monitor_point.lock().unwrap_or_else(|e| e.into_inner()) =
             (display.work.left, display.work.top);
-        if let Some(d) = &self.desktop {
+        let bars = if let Some(d) = &self.desktop {
             if rebase {
                 self.stage.set_desktop(d.dock(display), d.monitors(), now);
             } else {
@@ -301,11 +301,15 @@ impl App {
                     .resize_desktop(d.dock(display), d.monitors(), now);
             }
             self.sync_taskbars(now);
-        } else if rebase {
-            self.stage.move_to_monitor(display.viewport(), now);
+            Some(self.sync_top_bars(now))
         } else {
-            self.stage.handle(Input::Viewport(display.viewport()), now);
-        }
+            if rebase {
+                self.stage.move_to_monitor(display.viewport(), now);
+            } else {
+                self.stage.handle(Input::Viewport(display.viewport()), now);
+            }
+            None
+        };
         self.burst = None;
         self.displayed = None;
         if layout_changed || rebase || old.rect != display.rect || old.work != display.work {
@@ -313,7 +317,7 @@ impl App {
             self.redraw = true;
         }
         if moved || layout_changed {
-            self.sample_foreground(now, None);
+            self.sample_foreground_with(now, None, bars.as_deref());
             self.update_region()?;
             self.sync_cursor(now)?;
         }
@@ -337,6 +341,18 @@ impl App {
         }
     }
 
+    fn sync_top_bars(&mut self, now: Duration) -> Vec<(HWND, RECT)> {
+        let (Some(d), Some(watcher)) = (&self.desktop, &self.foreground) else {
+            return Vec::new();
+        };
+        let bars = top_bar::windows(d);
+        watcher.record_top_bar(bars.first().map(|&(hwnd, _)| hwnd));
+        self.stage.expire(now);
+        self.stage
+            .set_top_bars(d.top_bars(bars.iter().map(|&(_, r)| r)));
+        bars
+    }
+
     fn point(&self, screen: POINT) -> Point {
         self.desktop
             .as_ref()
@@ -356,8 +372,17 @@ impl App {
     }
 
     fn sample_foreground(&mut self, now: Duration, update: Option<HidePolicy>) {
+        self.sample_foreground_with(now, update, None);
+    }
+
+    fn sample_foreground_with(
+        &mut self,
+        now: Duration,
+        update: Option<HidePolicy>,
+        bars: Option<&[(HWND, RECT)]>,
+    ) {
         let policy = update.as_ref().unwrap_or_else(|| self.stage.hide_policy());
-        let (changed, ordinary) = self
+        let (changed, ordinary, check_bars) = self
             .foreground
             .as_mut()
             .map(|watcher| watcher.sample(self.display.rect, policy, update.is_some()))
@@ -372,9 +397,12 @@ impl App {
         if let Some(hwnd) = ordinary {
             self.restore_topmost(hwnd);
         }
+        if check_bars {
+            self.raise_above_top_bars(bars);
+        }
     }
 
-    fn restore_topmost(&self, foreground: HWND) {
+    fn raise_if_below(&self, below: impl Fn(&Window) -> bool, confirm: impl FnOnce() -> bool) {
         // 按绘制窗、输入窗、临时岛的顺序一起恢复，避免能看到却点不到或遮住临时岛。
         let windows = || {
             self.surfaces()
@@ -383,13 +411,41 @@ impl App {
                 // SAFETY: 临时岛退场时输入窗已隐藏，两个 HWND 仍由 UI 线程持有。
                 .filter(|w| unsafe { IsWindowVisible(w.0) }.as_bool())
         };
-        if windows().any(|w| w.below(foreground)) && keyboard::foreground_window() == foreground {
+        if windows().any(below) && confirm() {
             for window in windows() {
-                if let Err(error) = window.raise(Default::default()) {
+                if let Err(error) = window.raise(SWP_NOREDRAW | SWP_NOSENDCHANGING) {
                     tracing::warn!(%error, "restoring Island window order failed");
                 }
             }
         }
+    }
+
+    fn raise_above_top_bars(&self, prefetched: Option<&[(HWND, RECT)]>) {
+        // 单元测试（App::new(true)）不挂载前台监听，隔离宿主桌面上的真实顶栏进程。
+        let (Some(d), Some(_)) = (&self.desktop, &self.foreground) else {
+            return;
+        };
+        let owned;
+        let bars = match prefetched {
+            Some(bars) => bars,
+            None => {
+                owned = top_bar::windows(d);
+                &owned
+            }
+        };
+        if !bars.is_empty() {
+            self.raise_if_below(
+                |w| bars.iter().any(|&(bar, _)| w.below(bar)),
+                || !top_bar::is_interacting(bars),
+            );
+        }
+    }
+
+    fn restore_topmost(&self, foreground: HWND) {
+        self.raise_if_below(
+            |w| w.below(foreground),
+            || keyboard::foreground_window() == foreground,
+        );
     }
 
     fn requested_monitor(&mut self, current: Option<HMONITOR>) -> Option<HMONITOR> {
@@ -465,9 +521,11 @@ impl App {
             None => (previous, current?),
         };
         self.apply_display(target, display, now)?;
+        let bars = self.sync_top_bars(now);
         if previous == target {
-            self.sample_foreground(now, None);
+            self.sample_foreground_with(now, None, Some(&bars));
         }
+        self.raise_above_top_bars(Some(&bars));
         self.restore_positions(reason)
     }
 
@@ -496,6 +554,7 @@ impl App {
         if rx.quitting() {
             return Ok(false);
         }
+        let was_concealed = self.stage.concealed();
         let mut inputs = std::mem::take(&mut self.inputs);
         rx.batch(&mut inputs)?;
         for input in inputs.drain(..) {
@@ -564,7 +623,8 @@ impl App {
             let now = input_time(&msg, start);
             self.check_cursor_deadline(now)?;
             if let Some(refresh) = self.foreground.as_mut().and_then(|w| w.message(&msg)) {
-                self.sample_foreground(now, None);
+                let bars = refresh.then(|| self.sync_top_bars(now));
+                self.sample_foreground_with(now, None, bars.as_deref());
                 // Explorer 重启和窗口切换时复核旧订阅，弥补任务栏没有发出 UIA 事件的情况。
                 if refresh && let Some(w) = self.taskbar.as_ref().filter(|w| w.active()) {
                     w.refresh();
@@ -645,6 +705,9 @@ impl App {
         }
         self.check_cursor_deadline(now)?;
         self.stage.expire(now);
+        if was_concealed && !self.stage.concealed() && self.windows_visible {
+            self.raise_above_top_bars(None);
+        }
         if let Some(t) = self.transient.as_mut() {
             t.window.stage.expire(now);
         }
@@ -1240,6 +1303,7 @@ impl App {
             self.stage.frame(),
             self.stage.menu().map(|m| m.hit_contour()),
             self.stage.taskbar_slot(),
+            self.stage.top_bar_slot(),
         )?)
     }
 
@@ -1285,6 +1349,9 @@ impl App {
             self.track_leave(false)?;
         }
         self.windows_visible = visible;
+        if visible {
+            self.raise_above_top_bars(None);
+        }
         Ok(())
     }
 
@@ -1470,7 +1537,8 @@ pub fn run<F: FnMut(StageEvent)>(
             })
             .ok();
         app.foreground = Some(foreground::Watcher::start()?);
-        app.sample_foreground(Duration::ZERO, None);
+        let bars = app.sync_top_bars(Duration::ZERO);
+        app.sample_foreground_with(Duration::ZERO, None, Some(&bars));
     }
     run_app(app, options, connect)
 }

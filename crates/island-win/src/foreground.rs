@@ -6,7 +6,7 @@ use std::{
     ffi::c_void,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicPtr, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -34,6 +34,7 @@ struct HookState {
     check_order: AtomicBool,
     // Only compare HWND identity; a hide or destroy callback can arrive after it is gone.
     sampled_foreground: AtomicPtr<c_void>,
+    top_bar_owner: AtomicU64,
 }
 
 thread_local! {
@@ -228,13 +229,41 @@ fn window_event(
     }
 }
 
+fn window_owner(hwnd: HWND) -> (u32, u32) {
+    let mut pid = 0;
+    // SAFETY: GetWindowThreadProcessId reads USER32's handle table into our stack u32.
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if tid == 0 { (0, 0) } else { (tid, pid) }
+}
+
+fn top_bar_event(
+    event: u32,
+    object: i32,
+    child: i32,
+    hwnd: HWND,
+    event_thread: u32,
+    owner: u64,
+) -> bool {
+    if object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 || hwnd.is_invalid() {
+        return false;
+    }
+    match event {
+        EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED => crate::top_bar::is_show_candidate(hwnd),
+        EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED | EVENT_OBJECT_DESTROY => {
+            let (tid, pid) = ((owner >> 32) as u32, owner as u32);
+            pid != 0 && (tid != 0 && event_thread == tid || window_owner(hwnd).1 == pid)
+        }
+        _ => false,
+    }
+}
+
 unsafe extern "system" fn win_event(
     _: HWINEVENTHOOK,
     event: u32,
     hwnd: HWND,
     object: i32,
     child: i32,
-    _: u32,
+    event_thread: u32,
     _: u32,
 ) {
     DESTINATION.with(|destination| {
@@ -242,20 +271,26 @@ unsafe extern "system" fn win_event(
             return;
         };
         let sampled = HWND(state.sampled_foreground.load(Ordering::Acquire));
-        if !window_event(event, object, child, hwnd, sampled, || {
-            // SAFETY: Both queries read USER32 handles without sending to the source window.
-            unsafe { GetForegroundWindow() == hwnd && GetAncestor(hwnd, GA_ROOT) == hwnd }
-        }) {
+        let owner = state.top_bar_owner.load(Ordering::Acquire);
+        let top_bar = top_bar_event(event, object, child, hwnd, event_thread, owner);
+        if !top_bar
+            && !window_event(event, object, child, hwnd, sampled, || {
+                // SAFETY: Both queries read USER32 handles without sending to the source window.
+                unsafe { GetForegroundWindow() == hwnd && GetAncestor(hwnd, GA_ROOT) == hwnd }
+            })
+        {
             return;
         }
         // 前台切换可能与位置通知合并，甚至切走又切回同一 HWND。拖动外窗时不逐次查 Z 序。
-        if matches!(
-            event,
-            EVENT_SYSTEM_FOREGROUND
-                | EVENT_SYSTEM_MINIMIZEEND
-                | EVENT_OBJECT_SHOW
-                | EVENT_OBJECT_UNCLOAKED
-        ) {
+        if top_bar
+            || matches!(
+                event,
+                EVENT_SYSTEM_FOREGROUND
+                    | EVENT_SYSTEM_MINIMIZEEND
+                    | EVENT_OBJECT_SHOW
+                    | EVENT_OBJECT_UNCLOAKED
+            )
+        {
             state.check_order.store(true, Ordering::Release);
         }
         if !state.pending.swap(true, Ordering::AcqRel) {
@@ -431,12 +466,19 @@ impl Watcher {
         }
     }
 
+    pub fn record_top_bar(&self, hwnd: Option<HWND>) {
+        let (tid, pid) = hwnd.map_or((0, 0), window_owner);
+        self.hooks
+            .top_bar_owner
+            .store((u64::from(tid) << 32) | u64::from(pid), Ordering::Release);
+    }
+
     pub fn sample(
         &mut self,
         bounds: RECT,
         policy: &HidePolicy,
         refresh: bool,
-    ) -> (Option<Context>, Option<HWND>) {
+    ) -> (Option<Context>, Option<HWND>, bool) {
         #[cfg(test)]
         {
             self.sampled_bounds = Some(bounds);
@@ -451,8 +493,13 @@ impl Watcher {
         let (context, ordinary) = observe(hwnd, bounds, policy);
         let changed = std::mem::replace(&mut self.context, context) != context || refresh;
         // 隐藏有防抖，进入时不抬高岛；同一窗口还原时可能没有前台切换通知。
-        let restore = (check_order || changed) && !policy.hides_island(context) && ordinary;
-        (changed.then_some(context), restore.then_some(hwnd))
+        let check_topmost = (check_order || changed) && !policy.hides_island(context);
+        let restore = check_topmost && ordinary;
+        (
+            changed.then_some(context),
+            restore.then_some(hwnd),
+            check_topmost,
+        )
     }
 }
 
@@ -887,5 +934,82 @@ mod tests {
         })
         .join()
         .unwrap()
+    }
+
+    #[test]
+    fn top_bar_lifecycle_and_popup_close_events_request_order_checks() -> Result<(), Error> {
+        let _desktop = crate::native::init_desktop()?;
+        let popup = Window::new(w!("Top bar popup"), WINDOW_EX_STYLE(0), RECT::default())?;
+        let (tid, pid) = window_owner(popup.0);
+        assert!(tid != 0 && pid != 0);
+        let owner = (u64::from(tid) << 32) | u64::from(pid);
+        let destroyed = HWND(std::ptr::without_provenance_mut(42));
+        for event in [
+            EVENT_OBJECT_HIDE,
+            EVENT_OBJECT_CLOAKED,
+            EVENT_OBJECT_DESTROY,
+        ] {
+            assert!(!top_bar_event(event, OBJID_WINDOW.0, 0, popup.0, tid, 0));
+            assert!(top_bar_event(event, OBJID_WINDOW.0, 0, popup.0, 0, owner));
+            assert!(top_bar_event(
+                event,
+                OBJID_WINDOW.0,
+                0,
+                destroyed,
+                tid,
+                owner
+            ));
+            assert!(!top_bar_event(
+                event,
+                OBJID_WINDOW.0,
+                0,
+                destroyed,
+                tid.wrapping_add(1),
+                owner
+            ));
+            assert!(!top_bar_event(
+                event,
+                OBJID_CLIENT.0,
+                0,
+                popup.0,
+                tid,
+                owner
+            ));
+            assert!(!top_bar_event(
+                event,
+                OBJID_WINDOW.0,
+                0,
+                HWND::default(),
+                tid,
+                owner
+            ));
+        }
+        assert!(!top_bar_event(
+            EVENT_OBJECT_SHOW,
+            OBJID_WINDOW.0,
+            0,
+            popup.0,
+            tid,
+            owner
+        ));
+        let bar_like = Window::new(
+            w!("Generic framework bar"),
+            WINDOW_EX_STYLE(0),
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1200,
+                bottom: 36,
+            },
+        )?;
+        assert!(top_bar_event(
+            EVENT_OBJECT_SHOW,
+            OBJID_WINDOW.0,
+            0,
+            bar_like.0,
+            tid,
+            0
+        ));
+        Ok(())
     }
 }

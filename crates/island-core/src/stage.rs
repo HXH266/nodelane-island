@@ -369,6 +369,7 @@ pub struct Stage<M> {
     viewport: Viewport,
     dock_position: DockPosition,
     taskbars: Vec<Taskbar>,
+    top_bars: Vec<Rect>,
     minimal_threshold: MinimalThreshold,
     /// 主屏在首位。只有 Dock 使用 viewport；各工作区共享互不重叠的桌面 DIP 坐标。
     monitors: Vec<(u32, Viewport)>,
@@ -444,6 +445,7 @@ impl<M: TextMeasurer> Stage<M> {
             viewport,
             dock_position: DockPosition::default(),
             taskbars: Vec::new(),
+            top_bars: Vec::new(),
             minimal_threshold: MinimalThreshold::default(),
             monitors: Vec::new(),
             arbiter: Arbiter::default(),
@@ -722,6 +724,7 @@ impl<M: TextMeasurer> Stage<M> {
             | Input::Hotkey(_) => {}
             Input::Viewport(viewport) => {
                 let slot = self.taskbar_slot();
+                let top_bar = self.has_top_bar(self.viewport);
                 if self.viewport.monitor.y != viewport.monitor.y {
                     // The top bleed can change even when every target stays in place.
                     for body in &mut self.bodies {
@@ -738,7 +741,7 @@ impl<M: TextMeasurer> Stage<M> {
                 self.cache.clear();
                 self.sync_parking();
                 // 工作区变化可能先于 UIA 通知到达，此时旧空隙已失效。
-                if self.taskbar_slot() != slot {
+                if self.taskbar_slot() != slot || self.has_top_bar(self.viewport) != top_bar {
                     self.snap_to_viewport(Some(Anchor::Dock));
                 }
             }
@@ -1124,6 +1127,7 @@ impl<M: TextMeasurer> Stage<M> {
         let concealed = self.concealed();
         let can_cycle = !concealed && self.preview.is_none();
         let dock_viewport = self.anchor_viewport(Anchor::Dock);
+        let dock_top = self.dock_top(dock_viewport);
         let dragging = self.dragging_blob();
         self.content.begin_frame(self.now, self.reduced);
         for c in &mut self.frame.clusters {
@@ -1161,7 +1165,7 @@ impl<M: TextMeasurer> Stage<M> {
                         * if r.width < r.height {
                             flat(work.right() - r.right()) - flat(r.x - work.x)
                         } else {
-                            flat(work.bottom() - r.bottom()) - flat(r.y - work.y)
+                            flat(work.bottom() - r.bottom()) - flat(r.y - dock_top)
                         };
                 }
                 // 只看决定光栅原点的轴，正文滚动或按钮悬停不能让整个簇切回亚像素。

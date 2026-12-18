@@ -45,9 +45,73 @@ impl<M: TextMeasurer> Stage<M> {
         }
     }
 
+    pub(super) fn has_top_bar(&self, v: Viewport) -> bool {
+        self.top_bars.iter().any(|bar| {
+            let center = bar.midpoint();
+            (bar.y - v.monitor.y).abs() < 1. && v.monitor.contains(center.x, center.y)
+        })
+    }
+
+    pub(super) fn dock_top(&self, v: Viewport) -> f32 {
+        if self.dock_position.edge() == DockEdge::Top && self.has_top_bar(v) {
+            v.monitor.y
+        } else {
+            v.work.y
+        }
+    }
+
+    pub fn top_bar_slot(&self) -> Option<Rect> {
+        if self.dock_position.edge() != DockEdge::Top {
+            return None;
+        }
+        let v = self.anchor_viewport(Anchor::Dock);
+        (self.has_top_bar(v) && v.work.y > v.monitor.y).then(|| {
+            Rect::new(
+                v.monitor.x,
+                v.monitor.y,
+                v.monitor.width,
+                v.work.y - v.monitor.y,
+            )
+        })
+    }
+
+    pub fn set_top_bars(&mut self, bars: Vec<Rect>) {
+        if self.top_bars == bars {
+            return;
+        }
+        let was_active = self.dock_position.edge() == DockEdge::Top
+            && self.has_top_bar(self.anchor_viewport(Anchor::Dock));
+        self.top_bars = bars;
+        if self.dock_drag.is_some()
+            && let Some(p) = self.cursor
+        {
+            self.move_dock(p);
+        }
+        let active = self.dock_position.edge() == DockEdge::Top
+            && self.has_top_bar(self.anchor_viewport(Anchor::Dock));
+        if active != was_active {
+            self.retry_displaced();
+            self.sync_parking();
+            self.snap_to_viewport(Some(Anchor::Dock));
+        }
+    }
+
+    pub(super) fn dock_position_rect(
+        &self,
+        position: DockPosition,
+        viewport: Viewport,
+        size: Size,
+    ) -> Rect {
+        let mut rect = position.rect(viewport, size);
+        if position.edge() == DockEdge::Top && self.has_top_bar(viewport) {
+            rect.y = viewport.monitor.y;
+        }
+        rect
+    }
+
     pub(super) fn dock_rect(&self, viewport: Viewport, size: Size) -> Rect {
         let Some(slot) = self.taskbar_slot().filter(|r| size.width <= r.width) else {
-            return self.dock_position.rect(viewport, size);
+            return self.dock_position_rect(self.dock_position, viewport, size);
         };
         let x = if self.dock_position == DockPosition::TaskbarLeft {
             slot.x

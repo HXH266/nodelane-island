@@ -269,6 +269,7 @@ pub(crate) struct InputRegion {
     installed: Option<Vec<RECT>>,
     menu: Option<Contour>,
     slot: Option<Rect>,
+    top_slot: Option<Rect>,
 }
 
 impl InputRegion {
@@ -277,9 +278,10 @@ impl InputRegion {
     }
 
     pub fn update(&mut self, window: &Window, d: Display, frame: &Frame) -> Result<bool> {
-        self.update_with_menu(window, d, None, frame, None, None)
+        self.update_with_menu(window, d, None, frame, None, None, None)
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn update_with_menu(
         &mut self,
         window: &Window,
@@ -288,12 +290,14 @@ impl InputRegion {
         frame: &Frame,
         menu: Option<Contour>,
         slot: Option<Rect>,
+        top_slot: Option<Rect>,
     ) -> Result<bool> {
         let project =
             |x| desktop.map_or_else(|| Projection::input(d), |desk| desk.project(x, true));
         let mut changed = self.installed.is_none()
             || self.menu != menu
             || self.slot != slot
+            || self.top_slot != top_slot
             || self.parts.len() != frame.clusters.len();
         self.parts
             .resize_with(frame.clusters.len(), Default::default);
@@ -310,6 +314,7 @@ impl InputRegion {
         }
         self.menu = menu;
         self.slot = slot;
+        self.top_slot = top_slot;
         self.rows.clear();
         for (_, part) in &self.parts {
             self.rows.extend_from_slice(part);
@@ -327,6 +332,15 @@ impl InputRegion {
             let mut d = project(slot.midpoint().x);
             d.clip = Some(client_rect(d, slot));
             contour_rows(d, b.contour, &mut self.rows);
+        }
+        if let Some(top) = top_slot {
+            let mut d = project(top.midpoint().x);
+            d.clip = Some(client_rect(d, top));
+            for b in &frame.blobs {
+                if b.interactive && *b.id.anchor() == Anchor::Dock {
+                    contour_rows(d, b.contour, &mut self.rows);
+                }
+            }
         }
         merge_rows(&mut self.rows);
         // 亚像素变化、重叠或簇重排都可能不改变最终像素；避免 USER32 重算鼠标归属。

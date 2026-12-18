@@ -286,7 +286,7 @@ impl<M: TextMeasurer> Stage<M> {
             } else if !moving && bar {
                 // 小黑条贴所在区域外缘，落入任务栏后仍留在原空隙内。
                 match self.dock_position.edge() {
-                    DockEdge::Top => rect.y = viewport.work.y,
+                    DockEdge::Top => rect.y = self.dock_top(viewport),
                     DockEdge::Bottom => {
                         rect.y =
                             self.taskbar_slot().unwrap_or(viewport.work).bottom() - size.height;
@@ -523,7 +523,8 @@ impl<M: TextMeasurer> Stage<M> {
             BlobId::Anchor(Anchor::More(_)) if !self.reduced => {
                 target.origin.expect("更多行从三点长出")
             }
-            BlobId::Anchor(a @ Anchor::Detached(_)) => self.dock_position.rect(
+            BlobId::Anchor(a @ Anchor::Detached(_)) => self.dock_position_rect(
+                self.dock_position,
                 self.anchor_viewport(a),
                 Size::new(target.rect.width, target.rect.height),
             ),

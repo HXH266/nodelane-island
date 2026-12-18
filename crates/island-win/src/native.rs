@@ -362,6 +362,18 @@ impl Display {
         }
     }
 
+    pub(crate) fn matches_top_bar(self, bar: RECT) -> bool {
+        let monitor_height = self.rect.bottom - self.rect.top;
+        let max_top = (16. * self.scale).round() as i32;
+        let max_side = (32. * self.scale).round() as i32;
+        bar.top >= self.rect.top - 2
+            && bar.top <= self.rect.top + max_top
+            && bar.bottom - bar.top >= 16
+            && (bar.bottom - self.rect.top).saturating_mul(8) <= monitor_height
+            && bar.left <= self.rect.left + max_side
+            && bar.right >= self.rect.right - max_side
+    }
+
     #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     pub fn extent(self) -> (u32, u32) {
         (

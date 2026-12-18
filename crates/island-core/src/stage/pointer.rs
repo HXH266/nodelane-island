@@ -541,8 +541,7 @@ impl<M: TextMeasurer> Stage<M> {
         let p = self.cursor.unwrap_or(d.viewport.work.midpoint());
         let center = dragged_center(d.viewport, p, d.grab, size, d.edge);
         if let Some(edge) = d.edge {
-            edge.position(d.viewport.work, center)
-                .rect(d.viewport, size)
+            self.dock_position_rect(edge.position(d.viewport.work, center), d.viewport, size)
         } else {
             Rect::around(center, size)
         }
@@ -617,7 +616,8 @@ impl<M: TextMeasurer> Stage<M> {
             let actual = self.dragged_dock(size).midpoint();
             self.dock_position = if original.taskbar()
                 || edge != original.edge()
-                || actual.distance(original.rect(viewport, size).midpoint()) > 0.5
+                || actual.distance(self.dock_position_rect(original, viewport, size).midpoint())
+                    > 0.5
             {
                 edge.position(viewport.work, actual)
             } else {
@@ -793,7 +793,7 @@ impl<M: TextMeasurer> Stage<M> {
                 .is_some_and(Body::accepts_drop)
         };
         // 脱离胶囊被钳在工作区内，无法用自身中心够到任务栏。按真实抓取点优先归位。
-        let target = if self.taskbar_slot().is_some()
+        let target = if (self.taskbar_slot().is_some() || self.top_bar_slot().is_some())
             && zone.contains(pointer.x, pointer.y)
             && accepts(Anchor::Dock)
         {

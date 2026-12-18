@@ -623,3 +623,72 @@ fn visible_monitor_move_retires_old_composition_before_presenting_the_new_frame(
     assert_eq!(app.renderer.as_ref().unwrap().presents, presents + 1);
     Ok(())
 }
+
+#[test]
+fn top_bar_extends_input_region_to_monitor_top_and_leaves_bar_sides_passthrough()
+-> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let mut app = App::new(true)?;
+    let mut now = Duration::ZERO;
+    let rect = RECT {
+        left: 0,
+        top: 0,
+        right: 1200,
+        bottom: 900,
+    };
+    let bar = RECT { bottom: 36, ..rect };
+    let primary = Display {
+        rect,
+        work: RECT { top: 36, ..rect },
+        scale: 1.5,
+        hz: 60,
+    };
+    let desktop = Desktop::new(vec![(1, primary)]);
+    let top_bars = desktop.top_bars([bar]);
+    assert_eq!(desktop.input, rect);
+    app.apply_layout(app.target, primary, Some(desktop), now)?;
+    app.stage.set_top_bars(top_bars);
+    app.stage.handle(activity("timer", 2), now);
+    settle(&mut app.stage, &mut now);
+    app.draw(false, now)?;
+
+    // Compact (168 x 34 DIP at 150% = 252 x 51 px) sits flush at y = 0..51 px.
+    // Verify both the capsule centerline (y = 25 px -> 252 px) and a scanline inside
+    // the 0..36 px top bar (y = 18 px -> 250 px along the rounded endcap).
+    check_widths(
+        &app,
+        &[
+            (POINT { x: 600, y: 25 }, 252),
+            (POINT { x: 600, y: 18 }, 250),
+        ],
+    )?;
+
+    // Dragging a Detached Blob against the top edge must never leak HRGN pixels into 0..36 px.
+    app.stage.handle(activity("detached", 1), now);
+    settle(&mut app.stage, &mut now);
+    let grab = primary.screen(
+        app.stage
+            .segments(&BlobId::Anchor(island_core::scene::Anchor::Dock))
+            .last()
+            .unwrap()
+            .rect
+            .midpoint(),
+    );
+    let near_top = POINT { x: 200, y: 10 };
+    app.pointer_message(&mouse_screen(&app, WM_LBUTTONDOWN, grab), now)?;
+    app.pointer_message(&mouse_screen(&app, WM_MOUSEMOVE, near_top), now)?;
+    app.pointer_message(&mouse_screen(&app, WM_LBUTTONUP, near_top), now)?;
+    settle(&mut app.stage, &mut now);
+    app.draw(false, now)?;
+    assert_eq!(app.stage.frame().blobs.len(), 2);
+
+    let region = OwnedRegion::from_window(app.input_window.0);
+    let input = Display {
+        work: app.window_bounds().1,
+        ..primary
+    };
+    assert!(!region.contains(POINT { x: 200, y: 35 }, input));
+    assert!(!region.contains(POINT { x: 100, y: 18 }, input));
+    assert!(!region.contains(POINT { x: 1100, y: 18 }, input));
+    Ok(())
+}

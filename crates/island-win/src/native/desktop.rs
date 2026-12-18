@@ -124,13 +124,30 @@ impl Desktop {
                 Screen { id, display, view }
             })
             .collect();
-        // HWND 只往下延伸；真正可点击的部分仍由工作区和停靠区轮廓裁切。
+        // HWND 只往可停靠边缘延伸；真正可点击的部分仍由工作区和胶囊轮廓裁切。
+        work.top = rect.top;
         work.bottom = rect.bottom;
         Self {
             screens,
             rect,
             input: work,
         }
+    }
+
+    pub fn matches_top_bar(&self, bar: RECT) -> bool {
+        self.screens.iter().any(|s| s.display.matches_top_bar(bar))
+    }
+
+    pub fn top_bars(&self, bars: impl IntoIterator<Item = RECT> + Clone) -> Vec<Rect> {
+        self.screens
+            .iter()
+            .filter(|s| {
+                bars.clone()
+                    .into_iter()
+                    .any(|r| s.display.matches_top_bar(r))
+            })
+            .map(|s| s.view.monitor)
+            .collect()
     }
 
     pub fn monitors(&self) -> impl Iterator<Item = (u32, Viewport)> + '_ {

@@ -408,7 +408,11 @@ impl Viewport {
         } else {
             below
         };
-        self.fit_rect(x, y, size)
+        let mut rect = self.fit_rect(x, y, size);
+        if anchor.y < self.work.y + TOP_MARGIN && y + size.height <= self.work.bottom() - 8. {
+            rect.y = y.max(self.monitor.y);
+        }
+        rect
     }
 
     pub(crate) fn fit_rect(self, x: f32, y: f32, size: Size) -> Rect {

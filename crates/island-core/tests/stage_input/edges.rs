@@ -667,3 +667,87 @@ fn height_budget_and_vertical_navigation_are_independent_of_horizontal_width() {
     h.ticks(180);
     assert_eq!(h.stage.presentation(&id("b")), Some(Presentation::Expanded));
 }
+
+#[test]
+fn top_bar_pins_dock_flush_to_monitor_top_and_preserves_work_area_parking() {
+    let mut h = Host::new(false);
+    let monitor = Rect::new(0., 0., 1707., 960.);
+    let work = Rect::new(0., 24., 1707., 888.);
+    h.input(Input::Viewport(Viewport { monitor, work }));
+    h.stage.set_top_bars(vec![monitor]);
+    h.ticks(180);
+    assert_eq!(h.stage.top_bar_slot(), Some(Rect::new(0., 0., 1707., 24.)));
+
+    // Idle (96 x 24) aligns flush with y = 0 and matches the 24 DIP top bar height.
+    let idle = h.blob(&DOCK).contour.rect();
+    near(idle.y, 0.);
+    near(idle.height, 24.);
+
+    // Auto-hide small black bar flattens against y = 0 instead of work.y = 24.
+    h.input(Input::AutoHideDock(true));
+    h.now += Duration::from_secs(3);
+    h.stage.expire(h.now);
+    h.ticks(180);
+    let bar = h.blob(&DOCK).contour;
+    near(bar.rect().y, 0.);
+    near(bar.rect().height, 8.);
+    near(bar.flat_edge, -1.);
+    h.input(Input::AutoHideDock(false));
+    h.ticks(180);
+
+    // Single-segment Compact sits at y = 0..34, and absorbed expansion stays anchored at y = 0.
+    let mut first = snapshot("first", 2);
+    first.views.compact_leading = Some(View::text("timer", TextStyle::Label).key("title"));
+    first.views.expanded.center = Some(View::text("timer", TextStyle::Title).key("title"));
+    h.upsert(first);
+    h.ticks(180);
+    near(h.blob(&DOCK).contour.rect().y, 0.);
+    near(h.blob(&DOCK).contour.rect().height, 34.);
+    h.click(h.segment_center("first"));
+    h.ticks(180);
+    near(h.blob(&BlobId::Expanded(Anchor::Dock)).contour.rect().y, 0.);
+    h.input(Input::OutsideDown);
+    h.ticks(180);
+
+    // Multi-segment expansion keeps the anchor at y = 0..34 and attaches 6 DIP below at y = 40.
+    h.upsert(snapshot("second", 1));
+    h.ticks(180);
+    h.click(h.segment_center("first"));
+    h.ticks(180);
+    near(h.blob(&DOCK).contour.rect().y, 0.);
+    near(
+        h.blob(&BlobId::Expanded(Anchor::Dock)).contour.rect().y,
+        40.,
+    );
+    h.input(Input::OutsideDown);
+    h.ticks(180);
+
+    // Tearing off an Activity still clamps its parked Placement inside work (y >= 24 + 8 = 32),
+    // and removing the top bar returns the Dock to work.y + 8 = 32.
+    h.input(left_down(h.segment_center("second")));
+    h.input(Input::Move(Point::new(300., 120.)));
+    h.input(Input::Up(Point::new(300., 30.)));
+    h.ticks(180);
+    assert!(h.detached().next().unwrap().contour.rect().y >= work.y + 8. - 0.05);
+
+    // Even on a 36 DIP top bar (100% DPI) where the clamped Detached Blob center cannot
+    // enter the Dock zone, dropping with the pointer over the flush-top Dock merges back.
+    let work_100 = Rect::new(0., 36., 1707., 876.);
+    h.input(Input::Viewport(Viewport {
+        monitor,
+        work: work_100,
+    }));
+    h.ticks(180);
+    let detached = h.detached().next().unwrap().contour.center;
+    let dock_center = h.blob(&DOCK).contour.center;
+    h.input(left_down(detached));
+    h.input(Input::Move(dock_center));
+    h.input(Input::Up(dock_center));
+    h.ticks(180);
+    assert_eq!(h.detached().count(), 0);
+
+    h.stage.set_top_bars(vec![]);
+    h.ticks(180);
+    assert_eq!(h.stage.top_bar_slot(), None);
+    near(h.blob(&DOCK).contour.rect().y, work_100.y + 8.);
+}

@@ -54,6 +54,7 @@ fn sharp_edges_match_input(d: &Desktop, image: &Pixels) -> Result<()> {
         d.stage.frame(),
         Some(contour),
         None,
+        None,
     )?;
     // SAFETY: USER32 copies the window region into our temporary HRGN. All
     // membership queries are in client pixels and the copy is released here.
