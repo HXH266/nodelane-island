@@ -616,7 +616,7 @@ impl Panel {
         } else {
             "完整动效"
         };
-        let display = group(c)
+        let dock = group(c)
             .child(setting(
                 c,
                 "目标显示器",
@@ -643,15 +643,9 @@ impl Panel {
                 "精简触发长度",
                 Some("横排按工作区宽度、竖排按高度计算。超出时逐个精简低优先级活动。"),
                 threshold,
-            ))
-            .child(divider(c))
-            .child(switch(
-                "自动隐藏停靠区",
-                Some(AUTO_HIDE_HINT),
-                env.auto_hide_dock,
-                Command::AutoHideDock,
-            ))
-            .child(divider(c))
+            ));
+
+        let behavior = group(c)
             .child(switch(
                 "避让关闭按钮",
                 Some("停靠在顶部时，自动让开窗口和标签页的关闭按钮。贴在桌面顶栏时保持原位。"),
@@ -666,6 +660,24 @@ impl Panel {
                 Command::ExpandOnHover,
             ))
             .child(divider(c))
+            .child(setting(
+                c,
+                "降低动态效果",
+                Some(&format!("系统动画：{system} · 当前：{effective}")),
+                row()
+                    .flex_wrap()
+                    .child(self.action("accessibility", "系统设置", Command::Accessibility, cx))
+                    .child(motion),
+            ));
+
+        let hiding = group(c)
+            .child(switch(
+                "自动隐藏停靠区",
+                Some(AUTO_HIDE_HINT),
+                env.auto_hide_dock,
+                Command::AutoHideDock,
+            ))
+            .child(divider(c))
             .child(self.window_hide(WindowMode::Fullscreen, cx))
             .child(divider(c))
             .child(self.window_hide(WindowMode::Maximized, cx))
@@ -675,16 +687,6 @@ impl Panel {
                 Some("开启后，截图和录屏中不显示岛。"),
                 env.hide_policy.screenshot,
                 Command::ScreenshotHide,
-            ))
-            .child(divider(c))
-            .child(setting(
-                c,
-                "降低动态效果",
-                Some(&format!("系统动画：{system} · 当前：{effective}")),
-                row()
-                    .flex_wrap()
-                    .child(self.action("accessibility", "系统设置", Command::Accessibility, cx))
-                    .child(motion),
             ));
 
         // 改绑冲突时 Windows 可能仍保留旧键，实际生效值只取注册结果。
@@ -736,7 +738,9 @@ impl Panel {
         column()
             .gap(space::SECTION)
             .child(title("岛与环境"))
-            .child(section("显示", display))
+            .child(section("停靠与外观", dock))
+            .child(section("行为与动效", behavior))
+            .child(section("隐藏与捕获", hiding))
             .child(shortcuts)
     }
 

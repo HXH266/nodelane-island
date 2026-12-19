@@ -283,7 +283,7 @@ pub(crate) fn discover_watching(
     let found = Discovery {
         plugins: plugins.into_values().collect(),
         auto_hide_dock: config.auto_hide_dock,
-        avoid_close_buttons: config.avoid_close_buttons,
+        avoid_close_buttons: config.avoid_close_buttons.unwrap_or(true),
         expand_on_hover: config.expand_on_hover,
         monitor_policy: config.monitor_policy,
         dock_position: config.dock_position,

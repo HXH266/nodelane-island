@@ -73,7 +73,7 @@ impl From<&crate::DiscoveryError> for ConfigDiagnostic {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlobalPreferences {
     pub auto_hide_dock: bool,
     pub avoid_close_buttons: bool,
@@ -88,6 +88,25 @@ pub struct GlobalPreferences {
     pub hotkey_error: Option<ConfigDiagnostic>,
     /// 路由错误不代表插件加载失败，不应阻止清理失效的 Placement。
     pub notification_error_line: Option<usize>,
+}
+
+impl Default for GlobalPreferences {
+    fn default() -> Self {
+        Self {
+            auto_hide_dock: false,
+            avoid_close_buttons: true,
+            expand_on_hover: false,
+            monitor_policy: MonitorPolicy::default(),
+            dock_position: DockPosition::default(),
+            scale: IslandScale::default(),
+            minimal_threshold: MinimalThreshold::default(),
+            reduced_motion: ReducedMotionPolicy::default(),
+            hide_policy: island_core::stage::HidePolicy::default(),
+            hotkey: HotkeyConfig::default(),
+            hotkey_error: None,
+            notification_error_line: None,
+        }
+    }
 }
 
 /// 只传撤销条所需的显示信息，凭据及回滚内容留在写入线程。

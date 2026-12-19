@@ -504,13 +504,21 @@ impl Coordinator {
                 )
                 .map_err(|error| (&error).into())
             });
-        // 冷启动时即使配置损坏也要订阅默认的光标跟随；后续读取失败则保留上次有效选择。
-        let monitor = match &result {
-            Ok((found, _)) => found.monitor_policy,
-            Err(_) => self.monitor_policy.unwrap_or_default(),
+        // 冷启动时即使配置损坏也要应用默认的光标跟随与关闭按钮避让；后续读取失败则保留上次有效选择。
+        let (monitor, avoid_close) = match &result {
+            Ok((found, _)) => (found.monitor_policy, None),
+            Err(_) => (
+                self.monitor_policy.unwrap_or_default(),
+                Some(self.avoid_close_buttons.unwrap_or(true)),
+            ),
         };
         if self.monitor_policy.replace(monitor) != Some(monitor) {
             self.host.out.control(Input::MonitorPolicy(monitor));
+        }
+        if let Some(enabled) = avoid_close
+            && self.avoid_close_buttons.replace(enabled) != Some(enabled)
+        {
+            self.host.out.control(Input::AvoidCloseButtons(enabled));
         }
         let (mut found, removed) = match result {
             Ok(found) => found,

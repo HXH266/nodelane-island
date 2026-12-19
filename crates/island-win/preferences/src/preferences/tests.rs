@@ -1307,13 +1307,19 @@ fn environment() {
     }
     keypress(&prefs, "enter");
     assert!(matches!(next(), Ok(Command::MinimalThreshold(t)) if t.percent() == Some(30)));
-    click(&prefs, 1030., 450.);
-    assert!(matches!(next(), Ok(Command::AutoHideDock(true))));
-    click(&prefs, 1030., 512.);
-    assert!(matches!(next(), Ok(Command::AvoidCloseButtons(true))));
-    click(&prefs, 1030., 577.);
+    click(&prefs, 1030., 500.);
+    assert!(matches!(next(), Ok(Command::AvoidCloseButtons(false))));
+    click(&prefs, 1030., 565.);
     assert!(matches!(next(), Ok(Command::ExpandOnHover(true))));
-    click(&prefs, 1030., 710.);
+    shot(&prefs, "environment-avoidance");
+    drive(&prefs, |p, _, cx| {
+        p.scroll.set_offset(point(px(0.), px(-355.)));
+        cx.notify();
+    });
+    settle(&prefs);
+    click(&prefs, 1030., 391.);
+    assert!(matches!(next(), Ok(Command::AutoHideDock(true))));
+    click(&prefs, 1030., 521.);
     assert!(matches!(
         next(),
         Ok(Command::WindowHide(WindowMode::Maximized, true))
@@ -1328,17 +1334,12 @@ fn environment() {
         });
         assert!(matches!(next(), Ok(Command::AllowApp(m, app, true)) if m == mode && app == name));
     }
-    shot(&prefs, "environment-avoidance");
-    drive(&prefs, |p, _, cx| {
-        p.scroll.set_offset(point(px(0.), px(-255.)));
-        cx.notify();
-    });
     shot(&prefs, "environment-allowlists");
-    click(&prefs, 469., 547.);
+    click(&prefs, 469., 618.);
     assert!(
         matches!(next(), Ok(Command::AllowApp(WindowMode::Maximized, name, false)) if name == "editor.exe")
     );
-    click(&prefs, 1030., 391.);
+    click(&prefs, 1030., 461.);
     assert!(matches!(
         next(),
         Ok(Command::WindowHide(WindowMode::Fullscreen, false))

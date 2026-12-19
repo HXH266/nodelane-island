@@ -102,22 +102,23 @@ fn dock_preferences_survive_unrelated_edits_until_reset() {
     let config = root.0.join("config");
     write_entry(&config.join("plugins"), "p.lua", "p", "");
     let rt = Runtime::open(&root.0);
-    let applied = |enabled| {
-        let inputs = rt.until(|i| matches!(i, Input::AvoidCloseButtons(v) if *v == enabled));
+    let applied = |overridden: bool| {
+        let avoid = !overridden;
+        let inputs = rt.until(|i| matches!(i, Input::AvoidCloseButtons(v) if *v == avoid));
         assert!(
             inputs
                 .iter()
-                .any(|i| matches!(i, Input::AutoHideDock(v) if *v == enabled))
+                .any(|i| matches!(i, Input::AutoHideDock(v) if *v == overridden))
         );
         assert!(
             inputs
                 .iter()
-                .any(|i| matches!(i, Input::ExpandOnHover(v) if *v == enabled))
+                .any(|i| matches!(i, Input::ExpandOnHover(v) if *v == overridden))
         );
     };
     applied(false);
     let file = config.join("config.toml");
-    let overrides = "auto_hide_dock=true\navoid_close_buttons=true\nexpand_on_hover=true";
+    let overrides = "auto_hide_dock=true\navoid_close_buttons=false\nexpand_on_hover=true";
     fs::write(&file, overrides).unwrap();
     applied(true);
     fs::write(&file, format!("{overrides}\n[plugins.p]\npriority=32")).unwrap();

@@ -175,7 +175,7 @@ pub struct Session {
     pub error: Option<Arc<str>>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Environment {
     pub monitor_policy: MonitorPolicy,
     pub dock_position: DockPosition,
@@ -196,6 +196,31 @@ pub struct Environment {
     pub version: String,
     pub luajit: String,
     pub update: AppUpdate,
+}
+
+impl Default for Environment {
+    fn default() -> Self {
+        Self {
+            monitor_policy: MonitorPolicy::default(),
+            dock_position: DockPosition::default(),
+            scale: IslandScale::default(),
+            minimal_threshold: MinimalThreshold::default(),
+            auto_hide_dock: false,
+            avoid_close_buttons: true,
+            expand_on_hover: false,
+            reduced_motion: ReducedMotionPolicy::default(),
+            hide_policy: HidePolicy::default(),
+            autostart: false,
+            hotkey: HotkeyConfig::default(),
+            active_hotkey: None,
+            hotkey_error: None,
+            notification_error: None,
+            log_failed: false,
+            version: String::new(),
+            luajit: String::new(),
+            update: AppUpdate::default(),
+        }
+    }
 }
 
 /// 只允许下载和运行用户看到的这一份安装包；地址和保存路径由宿主决定。

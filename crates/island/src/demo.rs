@@ -834,6 +834,9 @@ fn run_demo(
 ) -> anyhow::Result<()> {
     use anyhow::Context;
     out.send(Input::Hotkey(Default::default()))?;
+    if !fixture {
+        out.send(Input::AvoidCloseButtons(true))?;
+    }
     let controls = Arc::new(tray::Tray::new(out.clone()));
     let window = demo_preferences(controls.clone());
     // Only the UI owns the sender. Its drop also releases an idle producer and the icon.
