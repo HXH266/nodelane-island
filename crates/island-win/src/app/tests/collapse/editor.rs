@@ -592,3 +592,165 @@ fn editor_autofocus_selection_limits_readonly_and_exit_events() -> Result<(), Er
         Ok(())
     })
 }
+
+#[test]
+fn click_button_while_editing_commits_and_defers_focus_return() -> Result<(), Error> {
+    use island_core::activity::{ActivityViews, ExpandedSize, ExpandedViews};
+    use island_core::layout::{Identity, NodeId, Slot};
+    use island_core::view::Button;
+    fixture(|app, rx, _previous| {
+        let mut now = Duration::ZERO;
+        let activity = |content: &str| {
+            let editor = View::new(ViewKind::TextEditor {
+                content: content.into(),
+                placeholder: "".into(),
+                options: Arc::new(EditorOptions {
+                    autofocus: true,
+                    ..Default::default()
+                }),
+                generation: 3,
+            })
+            .key("body");
+            let send = View::new(ViewKind::Button {
+                child: Box::new(View::text("发送", TextStyle::Label)),
+                options: Button {
+                    accessible_name: Some("发送".into()),
+                    ..Default::default()
+                },
+                generation: 3,
+            })
+            .key("send");
+            ActivitySnapshot {
+                id: ActivityId::new("mail", "inbox"),
+                channel: "default".into(),
+                priority: 50,
+                active: true,
+                accent: None,
+                views: ActivityViews {
+                    compact_leading: Some(View::text("A", TextStyle::Caption)),
+                    compact_trailing: Some(View::text("A", TextStyle::Caption)),
+                    minimal: Some(View::text("A", TextStyle::Caption)),
+                    expanded: ExpandedViews {
+                        size: ExpandedSize::Xl,
+                        center: Some(View::text("回复", TextStyle::Title)),
+                        trailing: Some(send),
+                        bottom: Some(editor),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            }
+        };
+        app.stage.handle(
+            Input::Command(HostCommand::Upsert(Box::new(activity(
+                "收件人: a@b.cn\n\n原",
+            )))),
+            now,
+        );
+        settle(&mut app.stage, &mut now);
+        app.draw(false, now)?;
+        let click = |app: &mut App,
+                     p: Point,
+                     rx: &mailbox::InputReceiver,
+                     now: &mut Duration|
+         -> Result<(), Error> {
+            CURSOR.set(Some(Some(app.display.screen(p))));
+            for kind in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+                let m = mouse(app, kind, p);
+                // SAFETY: 仅向本线程私有的输入窗投递其客户端坐标消息。
+                unsafe { PostMessageW(Some(app.input_window.0), m.message, m.wParam, m.lParam)? };
+            }
+            let start = Instant::now();
+            assert!(app.messages(rx, start, &mut |_| {})?);
+            *now += start.elapsed();
+            settle(&mut app.stage, now);
+            app.draw(false, *now)
+        };
+        let center = app.stage.frame().blobs[0].contour.center;
+        click(app, center, rx, &mut now)?;
+        let mut edit_point = None;
+        let mut btn_point = None;
+        app.stage.draw_commands(|c| {
+            if c.path.slot == Slot::Bottom && matches!(c.paint, Paint::ScrollText(_)) {
+                edit_point = Some(c.rect.midpoint());
+            }
+            if matches!(c.paint, Paint::Button(_)) {
+                btn_point = Some(c.rect.midpoint());
+            }
+        });
+        let edit_point = edit_point.expect("editor slot");
+        let btn_point = btn_point.expect("button");
+        click(app, edit_point, rx, &mut now)?;
+        let child = app.editor.as_ref().unwrap().hwnd();
+        // 在原生编辑框末尾输入，再由另一份同 Key 快照刷新来覆盖编辑中的布局更新。
+        // SAFETY: 目标是本线程新建且当前持有焦点的编辑子窗口。
+        unsafe {
+            let end = GetWindowTextLengthW(child);
+            SendMessageW(
+                child,
+                EM_SETSEL,
+                Some(WPARAM(end as usize)),
+                Some(LPARAM(end as isize)),
+            );
+            for unit in "改".encode_utf16() {
+                SendMessageW(child, WM_CHAR, Some(WPARAM(unit as usize)), Some(LPARAM(1)));
+            }
+        }
+        app.stage.handle(
+            Input::Command(HostCommand::Upsert(Box::new(activity(
+                "收件人: a@b.cn\n\n原改",
+            )))),
+            now,
+        );
+        settle(&mut app.stage, &mut now);
+        app.draw(false, now)?;
+        // 只按下按钮：结束编辑后不能在同一次按住期间归还前台或焦点。
+        CURSOR.set(Some(Some(app.display.screen(btn_point))));
+        let down = mouse(app, WM_LBUTTONDOWN, btn_point);
+        // SAFETY: 消息只送达本线程私有的输入窗。
+        unsafe {
+            PostMessageW(
+                Some(app.input_window.0),
+                down.message,
+                down.wParam,
+                down.lParam,
+            )?;
+        }
+        let start = Instant::now();
+        assert!(app.messages(rx, start, &mut |_| {})?);
+        now += start.elapsed();
+        assert!(app.editor.is_none(), "按下已结束编辑");
+        assert!(app.stage.pointer_captured(), "按钮保持按下");
+        assert!(app.captured.is_some(), "捕获留在本次手势");
+        assert!(
+            app.keyboard_focus.is_some(),
+            "松手前提前归还前台会被 WM_CANCELMODE 当成取消并丢掉点击"
+        );
+        // 松手后交付 Click，然后才归还键盘焦点。
+        let up = mouse(app, WM_LBUTTONUP, btn_point);
+        // SAFETY: 消息只送达本线程私有的输入窗。
+        unsafe {
+            PostMessageW(Some(app.input_window.0), up.message, up.wParam, up.lParam)?;
+        }
+        let start = Instant::now();
+        assert!(app.messages(rx, start, &mut |_| {})?);
+        now += start.elapsed();
+        settle(&mut app.stage, &mut now);
+        app.draw(false, now)?;
+        let events: Vec<_> = app.stage.drain_events().collect();
+        assert!(
+            matches!(
+                &events[..],
+                [
+                    StageEvent::TextEditor(commit),
+                    StageEvent::Click { node, .. }
+                ] if commit.kind == EditorEvent::Commit
+                    && commit.text.as_ref() == "收件人: a@b.cn\n\n原改"
+                    && *node == NodeId::Stable(Identity::Key("send".into()))
+            ),
+            "{events:?}"
+        );
+        assert!(app.captured.is_none() && app.keyboard_focus.is_none());
+        Ok(())
+    })
+}

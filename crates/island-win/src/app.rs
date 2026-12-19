@@ -88,6 +88,9 @@ struct App {
     hotkeys: Option<Hotkeys<Registration>>,
     editor: Option<editor::Editor>,
     keyboard_focus: Option<KeyboardFocus>,
+    /// 同一次指针按下结束编辑时，等松手后再归还前台与焦点；提前归还会让
+    /// 系统发送 WM_CANCELMODE，撤销这次刚按下的按钮手势。
+    return_focus_after_press: bool,
     tracker: monitor::Tracker,
     renderer: Option<Renderer>,
     _power: Option<DisplayPower>,
@@ -166,6 +169,7 @@ impl App {
             hotkeys: None,
             editor: None,
             keyboard_focus: None,
+            return_focus_after_press: false,
             tracker: monitor::Tracker::default(),
             renderer: None,
             _power: None,
@@ -874,6 +878,7 @@ impl App {
         self.sync_transient(now);
         self.sync_editor(now);
         self.keyboard_focus = None;
+        self.return_focus_after_press = false;
         // 菜单或更多关闭后可退回普通钩子，普通钩子失败后不再为同一展开体逐帧重试。
         if !pointer_popup {
             self.unobserved_expansion = self.stage.reading_owner().cloned();
@@ -897,17 +902,29 @@ impl App {
         self.sync_editor(now);
         let menu = self.stage.menu_open();
         let navigating = self.stage.navigating();
-        if let Some(focus) = &mut self.keyboard_focus {
+        if self.captured.is_none() {
+            self.return_focus_after_press = false;
+        }
+        let defer_focus = self.return_focus_after_press || was_editing && self.captured.is_some();
+        if !defer_focus && let Some(focus) = &mut self.keyboard_focus {
             focus.describe_button(self.stage.focused_button());
         }
         if !navigating && let Some(focus) = self.keyboard_focus.take() {
-            // 点击编辑框外的控件时，新手势已捕获，归还编辑焦点不能取消这次点击。
-            if self.captured.is_some() && !was_editing {
-                self.release_capture()?;
-                self.stage.handle(Input::CaptureLost, now);
-            }
-            if self.stage.preferences_pending() {
-                focus.allow_preferences();
+            if self.captured.is_some() && (was_editing || self.return_focus_after_press) {
+                // 编辑框外的按钮按下结束后再归还焦点。在按下期间切换前台会收到
+                // WM_CANCELMODE，宿主的 CANCEL_PRESS 会把它当成取消并丢掉本次点击。
+                self.keyboard_focus = Some(focus);
+                self.return_focus_after_press = true;
+            } else {
+                self.return_focus_after_press = false;
+                // 点击编辑框外的控件时，新手势已捕获，归还编辑焦点不能取消这次点击。
+                if self.captured.is_some() && !was_editing {
+                    self.release_capture()?;
+                    self.stage.handle(Input::CaptureLost, now);
+                }
+                if self.stage.preferences_pending() {
+                    focus.allow_preferences();
+                }
             }
         }
         let escape_only = self.escape_only();
