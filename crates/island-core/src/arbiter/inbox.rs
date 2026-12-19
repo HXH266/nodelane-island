@@ -107,6 +107,7 @@ impl Alert {
                 Paint::Slider(v) => p.paint = Paint::Progress(*v),
                 Paint::Toggle(t) => t.interactive = false,
                 Paint::Choice(c) => c.disabled = true,
+                Paint::Canvas(c) => c.hover = false,
                 _ => {}
             }
             let data = size_of::<Primitive>()

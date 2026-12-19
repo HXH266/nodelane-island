@@ -64,29 +64,39 @@ impl<M: TextMeasurer> Stage<M> {
 
     /// 用同一帧的轮廓与可见控件命中，后绘制的控件优先。
     pub fn hit_test(&self, p: Point) -> Option<Hit> {
-        let b = self.frame.hit(p)?;
+        self.hit_test_at(p, false).0
+    }
+
+    fn hit_test_at(&self, p: Point, with_canvas: bool) -> (Option<Hit>, Option<HoveredCanvas>) {
+        let Some(b) = self.frame.hit(p) else {
+            return (None, None);
+        };
         // prominent 的锚点仍属于 Island，不能把它当成外部点击，也不能命中普通单元或按钮。
         if !self.allows_input(b.id)
             || b.id.more() && (!self.more_ready(b.id) || b.contour.sdf(p) > 0.)
         {
-            return Some(Hit {
-                blob: b.id,
-                owner: None,
-                button: None,
-                toggle: None,
-                slider: None,
-                blocked: false,
-            });
+            return (
+                Some(Hit {
+                    blob: b.id,
+                    owner: None,
+                    button: None,
+                    toggle: None,
+                    slider: None,
+                    blocked: false,
+                }),
+                None,
+            );
         }
         let mut button = None;
         let mut toggle = None;
         let mut slider = None;
         let mut blocked = false;
+        let mut canvas = None;
         let mut owner = b.owner.clone();
-        if matches!(b.id, BlobId::Anchor(_))
-            && let Some(body) = self.body(&b.id)
-            && body.segments.len() > 1
-        {
+        let body = self.body(&b.id);
+        let multi_segment =
+            matches!(b.id, BlobId::Anchor(_)) && body.is_some_and(|body| body.segments.len() > 1);
+        if multi_segment {
             let slot = self
                 .segments(&b.id)
                 .filter(|s| {
@@ -109,10 +119,11 @@ impl<M: TextMeasurer> Stage<M> {
                 });
             owner = slot.map(|s| s.owner.clone());
         }
+        let slot_owner = owner.clone();
         // 重排时正文的按钮可能经过三点入口，入口内始终由宿主接管。
         if !matches!(owner, Some(Owner::Overflow(_)))
             && !(b.id.dock() && (self.is_transient() || owner == Some(Owner::Inbox)))
-            && let Some(body) = self.body(&b.id)
+            && let Some(body) = body
         {
             self.content.visit(body, self.reduced, true, |cmd| {
                 if (cmd.blocks_input || cmd.interactive && cmd.paint.interactive())
@@ -127,17 +138,104 @@ impl<M: TextMeasurer> Stage<M> {
                     } else {
                         (action, None)
                     };
+                    canvas = None;
+                }
+                if with_canvas
+                    && cmd.interactive
+                    && (!multi_segment || slot_owner.as_ref() == Some(cmd.owner))
+                    && let Paint::Canvas(c) = cmd.paint
+                    && c.hover
+                    && c.scale_to(cmd.rect).is_some()
+                    && cmd.page_clip.is_none_or(|clip| clip.contains(p.x, p.y))
+                    && cmd.rect.contains(p.x, p.y)
+                    && match cmd.owner {
+                        Owner::Activity(id) => self.arbiter.activity_live(id),
+                        Owner::Alert(_) => true,
+                        Owner::Overflow(_) | Owner::Inbox => false,
+                    }
+                {
+                    let x = ((p.x - cmd.rect.x) / cmd.rect.width).clamp(0., 1.) + 0.;
+                    let y = ((p.y - cmd.rect.y) / cmd.rect.height).clamp(0., 1.) + 0.;
+                    canvas = Some(HoveredCanvas {
+                        blob: b.id,
+                        owner: cmd.owner.clone(),
+                        node: cmd.node.clone(),
+                        path: cmd.path.clone(),
+                        point: (x, y),
+                    });
                 }
             });
         }
-        Some(Hit {
-            blob: b.id,
-            owner,
-            button,
-            toggle,
-            slider,
-            blocked,
-        })
+        (
+            Some(Hit {
+                blob: b.id,
+                owner,
+                button,
+                toggle,
+                slider,
+                blocked,
+            }),
+            canvas,
+        )
+    }
+
+    fn can_hover_canvas(&self) -> bool {
+        !self.concealed() && self.preview.is_none() && !self.menu_open() && !self.capturing()
+    }
+
+    fn canvas_hit(&self, p: Point) -> Option<HoveredCanvas> {
+        self.can_hover_canvas()
+            .then(|| self.hit_test_at(p, true).1)
+            .flatten()
+    }
+
+    pub(super) fn sync_canvas_hover(&mut self) {
+        self.canvas_hover = self.cursor.and_then(|p| self.canvas_hit(p));
+    }
+
+    pub(super) fn forget_canvas_owner(&mut self, owner: &Owner) {
+        self.canvas_hover.take_if(|h| &h.owner == owner);
+        self.emitted_canvas_hover.take_if(|h| &h.owner == owner);
+    }
+
+    pub(super) fn forget_canvas_plugin(&mut self, plugin: &str, unload: bool) {
+        self.canvas_hover.take_if(|h| h.belongs_to(plugin));
+        self.emitted_canvas_hover.take_if(|h| h.belongs_to(plugin));
+        if unload {
+            self.events.retain(|event| {
+                !matches!(event, StageEvent::CanvasHover(h)
+                    if matches!(&h.owner, Owner::Activity(id) | Owner::Alert(id)
+                        if id.plugin.as_ref() == plugin))
+            });
+        }
+    }
+
+    pub(super) fn flush_canvas_hover(&mut self) {
+        if !std::mem::take(&mut self.canvas_synced) {
+            self.sync_canvas_hover();
+        }
+        if !self.has_pending_hover() {
+            return;
+        }
+        match (self.emitted_canvas_hover.take(), self.canvas_hover.clone()) {
+            (None, None) => {}
+            (Some(old), None) => self.events.push(old.into_leave()),
+            (None, Some(next)) => {
+                self.events.push(next.event(Some(next.point)));
+                self.emitted_canvas_hover = Some(next);
+            }
+            (Some(old), Some(next)) => {
+                if old.same_target(&next) {
+                    if old.point != next.point {
+                        self.events.push(next.event(Some(next.point)));
+                    }
+                } else {
+                    self.events.push(old.into_leave());
+                    self.events.push(next.event(Some(next.point)));
+                }
+                self.emitted_canvas_hover = Some(next);
+            }
+        }
     }
 
     pub(super) fn feedback(&mut self) {
@@ -345,12 +443,18 @@ impl<M: TextMeasurer> Stage<M> {
     /// 用当前帧复核指针，返回命中目标是否改变。
     pub(super) fn track_pointer(&mut self) -> bool {
         if self.menu_open() || self.slider.is_some() || self.turning_page() {
+            self.canvas_hover = None;
+            self.canvas_synced = true;
             return false;
         }
         let Some(p) = self.cursor else {
+            self.canvas_hover = None;
+            self.canvas_synced = true;
             return false;
         };
-        let hit = self.hit_test(p);
+        let (hit, canvas) = self.hit_test_at(p, self.can_hover_canvas());
+        self.canvas_hover = canvas;
+        self.canvas_synced = true;
         if let Some(press) = &mut self.pressed
             && Some(&press.hit) != hit.as_ref()
             && press.gesture != Gesture::Right

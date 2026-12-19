@@ -259,15 +259,17 @@ fn scroll(t: Table) -> Result<CanvasScroll> {
 pub(super) fn canvas(
     lua: &Lua,
     (w, h, draw, opts): (Finite, Finite, Function, Options),
+    generation: u64,
 ) -> Result<AnyUserData> {
     if w.0 < 0. || h.0 < 0. {
         return Err(Error::runtime("canvas dimensions must be nonnegative"));
     }
     let scroll = opts.get("scroll")?.map(scroll).transpose()?;
     let instant = opts.instant_chart()?;
+    let on_hover: Option<Function> = opts.get("on_hover")?;
     let mut g = Graphics::default();
     lua.scope(|scope| draw.call::<()>(scope.create_userdata_ref_mut(&mut g)?))?;
-    leaf(
+    let element = leaf(
         lua,
         &opts,
         ViewKind::Canvas(Canvas {
@@ -276,6 +278,12 @@ pub(super) fn canvas(
             ops: g.ops.into(),
             scroll,
             instant,
+            hover: on_hover.is_some(),
+            generation,
         }),
-    )
+    )?;
+    if let Some(on_hover) = on_hover {
+        element.set_nth_user_value(2, on_hover)?;
+    }
+    Ok(element)
 }

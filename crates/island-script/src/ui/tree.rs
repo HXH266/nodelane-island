@@ -355,6 +355,7 @@ pub(crate) enum Action {
     Button,
     Choice,
     PageChanged,
+    CanvasHover,
     Editor(EditorEvent),
     Hold(ButtonHold),
     /// 当前快照允许请求的目标值。
@@ -517,6 +518,15 @@ impl Snapshot {
             }
             Kind::Built(ViewKind::Slider { generation, .. }) if room.is_some() => {
                 register(*generation, Action::Slider, 2)?;
+            }
+            Kind::Built(ViewKind::Canvas(c))
+                if visible
+                    && slot != Slot::Background
+                    && c.hover
+                    && c.width > 0.
+                    && c.height > 0. =>
+            {
+                register(c.generation, Action::CanvasHover, 2)?;
             }
             // 编辑通知来自已激活的文档，不是新命中。提交时隐藏同 Key 编辑框仍须交付确认和失焦。
             Kind::Built(ViewKind::TextEditor {

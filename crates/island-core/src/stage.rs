@@ -216,10 +216,60 @@ pub enum StageEvent {
         path: ViewPath,
         value: f32,
     },
+    CanvasHover(CanvasHover),
     TextEditor(TextEdit),
     PageChanged(PageChange),
     Placements(Vec<DetachedGroup>),
     Menu(MenuAction),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CanvasHover {
+    pub owner: Owner,
+    pub node: NodeId,
+    pub path: ViewPath,
+    /// 归一化画布坐标 `0..=1`，移出或失活时为 `None`。
+    pub point: Option<(f32, f32)>,
+}
+
+#[derive(Clone, Debug)]
+struct HoveredCanvas {
+    blob: BlobId,
+    owner: Owner,
+    node: NodeId,
+    path: ViewPath,
+    point: (f32, f32),
+}
+
+impl HoveredCanvas {
+    fn same_target(&self, other: &Self) -> bool {
+        self.blob == other.blob
+            && self.owner == other.owner
+            && self.node == other.node
+            && self.path.same_scope(&other.path)
+    }
+
+    fn belongs_to(&self, plugin: &str) -> bool {
+        matches!(&self.owner, Owner::Activity(id) | Owner::Alert(id) if id.plugin.as_ref() == plugin)
+    }
+
+    fn event(&self, point: Option<(f32, f32)>) -> StageEvent {
+        StageEvent::CanvasHover(CanvasHover {
+            owner: self.owner.clone(),
+            node: self.node.clone(),
+            path: self.path.clone(),
+            point,
+        })
+    }
+
+    fn into_leave(self) -> StageEvent {
+        StageEvent::CanvasHover(CanvasHover {
+            owner: self.owner,
+            node: self.node,
+            path: self.path,
+            point: None,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -399,6 +449,9 @@ pub struct Stage<M> {
     frame: Frame,
     events: Vec<StageEvent>,
     presentations: Presentations,
+    canvas_hover: Option<HoveredCanvas>,
+    emitted_canvas_hover: Option<HoveredCanvas>,
+    canvas_synced: bool,
     cursor: Option<Point>,
     /// 阅读保护采样可能先于同坐标的窗口消息到达，单独记住最后一次直接输入。
     last_pointer_input: Option<Point>,
@@ -470,9 +523,12 @@ impl<M: TextMeasurer> Stage<M> {
             bodies: Vec::new(),
             content: Content::default(),
             frame: Frame::default(),
-            // 首次呈现使用已有槽位，动画帧不为回执分配内存。
-            events: Vec::with_capacity(1),
+            // 首次命中与跨画布切换复用预留容量，动画帧不为悬停事件分配内存。
+            events: Vec::with_capacity(2),
             presentations: Presentations::default(),
+            canvas_hover: None,
+            emitted_canvas_hover: None,
+            canvas_synced: false,
             cursor: None,
             last_pointer_input: None,
             hover: None,
@@ -607,9 +663,15 @@ impl<M: TextMeasurer> Stage<M> {
             }
             _ => false,
         };
+        let is_move = matches!(input, Input::Move(_));
+        self.canvas_synced = false;
         self.handle_input(input, at, free_move);
         // 菜单、捕获和键盘导航可能提前消费输入，退出时也要重新计时。
         self.schedule_dock();
+        let synced = std::mem::take(&mut self.canvas_synced);
+        if !is_move || !synced {
+            self.sync_canvas_hover();
+        }
     }
 
     fn handle_input(&mut self, input: Input, at: Duration, free_move: bool) {
@@ -668,6 +730,9 @@ impl<M: TextMeasurer> Stage<M> {
                 if self.concealed() {
                     self.content.forget_owner(&owner);
                 }
+                if matches!(command, HostCommand::End(_) | HostCommand::Dismiss(_)) {
+                    self.forget_canvas_owner(&owner);
+                }
                 if let HostCommand::Upsert(snapshot) = command {
                     self.arbiter.upsert(snapshot);
                 } else {
@@ -681,11 +746,13 @@ impl<M: TextMeasurer> Stage<M> {
                 self.sync_parking();
             }
             Input::Unload(plugin) => {
+                self.forget_canvas_plugin(&plugin, true);
                 self.presentations.forget(&plugin);
                 self.arbiter.unload(&plugin, now);
                 self.sync_parking();
             }
             Input::Reload(plugin) => {
+                self.forget_canvas_plugin(&plugin, false);
                 self.arbiter.reload(&plugin, now);
                 self.sync(None);
             }
@@ -910,14 +977,26 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     fn collect_notices(&mut self) {
-        self.events
-            .extend(self.arbiter.drain_notices().map(|n| match n {
+        let mut forget = |owner: &Owner| {
+            self.canvas_hover.take_if(|h| &h.owner == owner);
+            self.emitted_canvas_hover.take_if(|h| &h.owner == owner);
+        };
+        for notice in self.arbiter.drain_notices() {
+            match notice {
                 Notice::AlertEnded(id, revision, reason) => {
-                    StageEvent::AlertEnded(id, revision, reason)
+                    forget(&Owner::Alert(id.clone()));
+                    self.events
+                        .push(StageEvent::AlertEnded(id, revision, reason));
                 }
-                Notice::TransientEnded(id) => StageEvent::TransientEnded(id),
-                Notice::UndeclaredChannel(c) => StageEvent::UndeclaredChannel(c),
-            }));
+                Notice::TransientEnded(id) => {
+                    forget(&Owner::Activity(id.clone()));
+                    self.events.push(StageEvent::TransientEnded(id));
+                }
+                Notice::UndeclaredChannel(c) => {
+                    self.events.push(StageEvent::UndeclaredChannel(c));
+                }
+            }
+        }
     }
     fn set_reduced_motion(&mut self, reduced: bool, now: Duration) {
         if self.reduced == reduced {
@@ -1024,8 +1103,14 @@ impl<M: TextMeasurer> Stage<M> {
                 self.collapse_at = None;
             }
             // 重采样和全局钩子没有按键状态，只校正命中、取消旧计时，不能代替自由移动。
+            let is_move = point.is_some();
+            self.canvas_synced = false;
             self.handle_input(point.map_or(Input::Leave, Input::Move), now, false);
             self.schedule_dock();
+            let synced = std::mem::take(&mut self.canvas_synced);
+            if !is_move || !synced {
+                self.sync_canvas_hover();
+            }
         }
     }
 
@@ -1040,10 +1125,14 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub fn expire(&mut self, now: Duration) {
+        self.canvas_synced = false;
         self.expire_input(now);
         // 远跳只在消息泵有工作时补一段，不能让帧采样触发排版。
         if let Some(pending) = self.pending_scroll.take() {
             self.position_scroll(pending.target, false);
+        }
+        if !std::mem::take(&mut self.canvas_synced) {
+            self.sync_canvas_hover();
         }
     }
 
@@ -1099,7 +1188,18 @@ impl<M: TextMeasurer> Stage<M> {
 
     /// 合成器不可见时撤销绘制唤醒，业务期限仍由消息泵处理。
     pub fn suspend_sampling(&mut self) {
+        self.canvas_synced = false;
         self.dirty |= self.content.suspend_sampling(self.now);
+        self.flush_canvas_hover();
+    }
+
+    /// 指针在画布上的未派发悬停变化按帧节拍合并，静止后归零。
+    pub fn has_pending_hover(&self) -> bool {
+        match (&self.emitted_canvas_hover, &self.canvas_hover) {
+            (None, None) => false,
+            (Some(a), Some(b)) => !a.same_target(b) || a.point != b.point,
+            _ => true,
+        }
     }
 
     /// Finish a Hidden transition when the compositor cannot present its remaining
@@ -1245,8 +1345,10 @@ impl<M: TextMeasurer> Stage<M> {
     /// Returns true exactly when the host has a frame to present. No allocation or
     /// text measurement is needed to sample a frame of an established animation.
     pub fn advance(&mut self, dt: f32, now: Duration) -> bool {
+        self.canvas_synced = false;
         self.expire_input(now);
         if !self.dirty && self.is_settled() {
+            self.flush_canvas_hover();
             return false;
         }
         if let Some(menu) = &mut self.menu {
@@ -1327,6 +1429,7 @@ impl<M: TextMeasurer> Stage<M> {
         }
         self.dirty = false;
         // 重排中的轨道仍会经过静止指针；用本帧几何续接预览，松手时不会跳位。
+        self.canvas_synced = false;
         if self.slider.is_some()
             && let Some(p) = self.cursor
         {
@@ -1334,6 +1437,7 @@ impl<M: TextMeasurer> Stage<M> {
         } else if self.track_pointer() {
             self.schedule_dock();
         }
+        self.flush_canvas_hover();
         true
     }
 }

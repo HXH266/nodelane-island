@@ -1381,6 +1381,8 @@ fn canvas_scroll_wraps_and_clips_both_axes() -> std::result::Result<(), crate::E
                 period_ms: 2000_u16.try_into().unwrap(),
             }),
             instant: false,
+            hover: false,
+            generation: 0,
         }))
     };
     for scale in SCALES {
@@ -1457,6 +1459,8 @@ fn dead_image_and_path_sources_are_collected_without_uploading_another_asset() -
                 height: 4.,
                 scroll: None,
                 instant: false,
+                hover: false,
+                generation: 0,
                 ops: Arc::from([CanvasOp::Path {
                     points,
                     width: 1.,

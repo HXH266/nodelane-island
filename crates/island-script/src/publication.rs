@@ -354,27 +354,60 @@ impl Publications {
         action: Action,
         args: impl mlua::IntoLuaMulti,
     ) -> Result<()> {
+        self.dispatch_action(owner, node, path, action, false, args)
+    }
+
+    pub(crate) fn canvas_hover(&self, hover: &island_core::stage::CanvasHover) -> Result<()> {
+        self.dispatch_action(
+            &hover.owner,
+            &hover.node,
+            &hover.path,
+            Action::CanvasHover,
+            hover.point.is_none(),
+            hover.point.unzip(),
+        )
+    }
+
+    fn dispatch_action(
+        &self,
+        owner: &Owner,
+        node: &NodeId,
+        path: &ViewPath,
+        action: Action,
+        leaving: bool,
+        args: impl mlua::IntoLuaMulti,
+    ) -> Result<()> {
         let callback = match owner {
             Owner::Activity(id) if id.id.starts_with(TRANSIENT_PREFIX) => self
                 .transients
                 .live
                 .borrow()
                 .get(id)
-                .and_then(|t| t.borrow().actions.get(node, path, action, false)),
+                .and_then(|t| t.borrow().actions.get(node, path, action, leaving)),
             Owner::Activity(id) => self
                 .activities
                 .live
                 .borrow()
                 .get(id)
-                .and_then(|a| a.borrow().actions.get(node, path, action, false)),
+                .and_then(|a| a.borrow().actions.get(node, path, action, leaving)),
             Owner::Alert(id) => self.alerts.live.borrow().get(id).and_then(|a| {
                 let alert = a.borrow();
                 // 渠道覆盖可热更而不重发 View；调整请求送达时再解析当前 Alert 的生效等级。
-                let prominent = if matches!(action, Action::Button | Action::Hold(_)) {
+                // 热降级收起原画布后的离开通知仍须送达，以便插件清理悬停状态。
+                let prominent = if leaving {
+                    true
+                } else if matches!(action, Action::Button | Action::Hold(_)) {
                     false
                 } else {
                     let spec = self.alerts.out.state.diagnostics.plugin_spec(&id.plugin)?;
                     match spec.policy.alert_level(id, &alert.spec.channel)? {
+                        InterruptionLevel::Peek
+                            if action == Action::CanvasHover
+                                && path.slot.presentation()
+                                    == island_core::activity::Presentation::Compact =>
+                        {
+                            false
+                        }
                         InterruptionLevel::Peek => return None,
                         InterruptionLevel::Banner => false,
                         InterruptionLevel::Prominent => true,
@@ -387,8 +420,11 @@ impl Publications {
         let Some(callback) = callback else {
             return Ok(());
         };
-        // 翻页和编辑通知都不授予打开设置或激活系统通知的权限。
-        if matches!(action, Action::PageChanged | Action::Editor(_)) {
+        // 翻页、画布悬停和编辑通知都不授予打开设置或激活系统通知的权限。
+        if matches!(
+            action,
+            Action::PageChanged | Action::CanvasHover | Action::Editor(_)
+        ) {
             return callback.call(args);
         }
         self.invoke(callback, args)

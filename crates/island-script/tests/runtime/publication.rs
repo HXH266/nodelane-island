@@ -2312,3 +2312,214 @@ fn a_failed_view_reports_one_host_alert_and_the_next_click_can_publish() {
     assert_eq!(text(&recovered.views.expanded.center), "42");
     assert!(host.try_recv().is_none());
 }
+
+#[test]
+fn canvas_hover_coalesces_slow_plugin_backpressure_recovers_from_errors_and_denies_settings() {
+    use island_core::stage::CanvasHover;
+
+    let entered = Gate::new();
+    let release = Gate::new();
+    let f = Fixture::new();
+    f.plugin_with_header(
+        "hover",
+        "==Channels==\npeek={kind='alert', level='peek'}\nurgent={kind='alert', level='prominent'}\nnormal={kind='alert'}\n==/Channels==\n",
+        &format!(
+            r#"
+        local ffi = require "ffi"
+        ffi.cdef [[
+            int SetEvent(void*);
+            unsigned long WaitForSingleObject(void*, unsigned long);
+        ]]
+        local entered = ffi.cast("void*", {entered}ULL)
+        local release = ffi.cast("void*", {release}ULL)
+        local ui = island.ui
+        local log, fail = {{}}, true
+        local act
+        local function record(tag)
+            return function(...)
+                assert(select('#', ...) == 2)
+                local x, y = ...
+                island.open_settings()
+                local entry = x and string.format("%s:%.2f,%.2f", tag, x, y) or (tag .. ":nil")
+                log[#log + 1] = entry
+                if tag == "a" and fail then
+                    fail = false
+                    error("hover boom")
+                end
+                if tag == "a" then
+                    act:set {{cursor = x or false, off = not x}}
+                end
+            end
+        end
+        local function bar(key, cb)
+            return ui.canvas(40, 16, function(g) g:rect(0, 0, 40, 16) end, {{
+                key = key, transition = "none", on_hover = cb,
+            }})
+        end
+        act = island.activity {{
+            state = {{cursor = false, off = false}},
+            view = function(s)
+                return {{
+                    compact = {{leading = bar("compact", record("c"))}},
+                    expanded = {{
+                        center = ui.text(s.cursor and string.format("%.2f", s.cursor) or "idle"),
+                        bottom = ui.hstack {{
+                            bar("a", not s.off and record("a") or nil),
+                            bar("b", record("b")),
+                        }},
+                    }},
+                }}
+            end,
+        }}
+        island.alert {{
+            id = "peek",
+            channel = "peek",
+            view = {{
+                compact = {{leading = bar("peek", record("p"))}},
+                expanded = {{center = ui.text("alert")}},
+            }},
+        }}
+        local urgent = island.alert {{
+            id = "urgent",
+            channel = "urgent",
+            view = {{
+                compact = {{leading = ui.text("urgent")}},
+                expanded = {{size = "s", center = ui.text("urgent"), bottom = bar("urgent", record("u"))}},
+            }},
+        }}
+        island.on("downgrade_normal", function() urgent:update {{channel = "normal"}} end)
+        island.on("downgrade_peek", function() urgent:update {{channel = "peek"}} end)
+        assert(not pcall(island.transient, {{
+            view = {{
+                compact = {{leading = bar("trans", record("t"))}},
+                expanded = {{center = ui.text("trans")}},
+            }},
+        }}))
+        island.transient {{
+            view = {{
+                compact = {{leading = ui.text("trans")}},
+                expanded = {{bottom = bar("trans", record("t"))}},
+            }},
+        }}
+        island.on("block", function()
+            assert(ffi.C.SetEvent(entered) ~= 0)
+            assert(ffi.C.WaitForSingleObject(release, 5000) == 0)
+        end)
+        island.on("report", function()
+            island.activity {{id = "report", view = function()
+                return {{expanded = {{center = ui.text(table.concat(log, "|"))}}}}
+            end}}
+        end)
+        "#,
+            entered = entered.raw(),
+            release = release.raw(),
+        ),
+    );
+    let mut host = f.start();
+    let rx = host_actions(&host);
+    let act = activity(&host);
+    let peek = alert(&host);
+    let urgent = alert(&host);
+    let trans = transient(&host);
+
+    let expanded = layout::expanded(&act.views, act.views.expanded.size, 1280., &Monospace);
+    let canvases: Vec<_> = expanded
+        .primitives
+        .iter()
+        .filter(|p| p.path.slot == layout::Slot::Bottom)
+        .collect();
+    let (canvas_a, canvas_b) = (canvases[0], canvases[1]);
+    let hover = |owner: &Owner, p: &layout::Primitive, point| {
+        StageEvent::CanvasHover(CanvasHover {
+            owner: owner.clone(),
+            node: p.id.clone(),
+            path: p.path.clone(),
+            point,
+        })
+    };
+    let owner = Owner::Activity(act.id.clone());
+
+    // 阻塞插件线程期间连续灌入多帧悬停坐标，每幅画布只保留最新状态。
+    send_event(&host, "hover", "block");
+    entered.wait();
+    for i in 1..=32 {
+        assert!(host.route(hover(&owner, canvas_a, Some((i as f32 / 32. * 0.75, 0.25)))));
+    }
+    for i in 1..=16 {
+        assert!(host.route(hover(&owner, canvas_b, Some((i as f32 / 16., 0.5)))));
+    }
+    assert!(host.route(hover(&owner, canvas_b, None)));
+    let mut stale = hover(&owner, canvas_a, Some((0.1, 0.1)));
+    if let StageEvent::CanvasHover(h) = &mut stale {
+        h.path.generation += 1;
+    }
+    assert!(host.route(stale));
+    release.open();
+
+    // 首次回调报错只发一条宿主诊断提醒，VM 随后继续消费最新事件并恢复更新。
+    let diag = alert(&host);
+    assert_eq!(diag.channel.as_ref(), HOST_ALERT_CHANNEL);
+    assert!(text(&diag.views.expanded.center).contains("hover boom"));
+
+    assert!(host.route(hover(&owner, canvas_a, Some((0.5, 0.5)))));
+    let hovered = activity(&host);
+    assert_eq!(hovered.id, act.id);
+    assert_eq!(text(&hovered.views.expanded.center), "0.50");
+    assert!(host.route(hover(&owner, canvas_a, None)));
+    let updated = activity(&host);
+    assert_eq!(updated.id, act.id);
+    assert_eq!(text(&updated.views.expanded.center), "idle");
+    // 移除 on_hover 后的迟到坐标不再触发旧闭包。
+    assert!(host.route(hover(&owner, canvas_a, Some((0.9, 0.9)))));
+
+    let peek_layout = layout::compact(
+        &peek.views,
+        500.,
+        layout::CompactKind::Single,
+        None,
+        &Monospace,
+    );
+    assert!(host.route(hover(
+        &Owner::Alert(peek.id),
+        &peek_layout.primitives[0],
+        Some((0.2, 0.8))
+    )));
+    // 强提醒按 XL 展开 bottom 画布；热降级到 S 或 peek 后屏蔽迟到命中，但仍放行 nil 退出清理。
+    let urgent_layout = layout::expanded(
+        &urgent.views,
+        island_core::activity::ExpandedSize::Xl,
+        1280.,
+        &Monospace,
+    );
+    let urgent_canvas = urgent_layout
+        .primitives
+        .iter()
+        .find(|p| p.path.slot == layout::Slot::Bottom)
+        .unwrap();
+    let urgent_owner = Owner::Alert(urgent.id.clone());
+    assert!(host.route(hover(&urgent_owner, urgent_canvas, Some((0.3, 0.7)))));
+    send_event(&host, "hover", "downgrade_normal");
+    assert_eq!(alert(&host).id, urgent.id);
+    assert!(host.route(hover(&urgent_owner, urgent_canvas, Some((0.8, 0.8)))));
+    assert!(host.route(hover(&urgent_owner, urgent_canvas, None)));
+    send_event(&host, "hover", "downgrade_peek");
+    assert_eq!(alert(&host).id, urgent.id);
+    assert!(host.route(hover(&urgent_owner, urgent_canvas, Some((0.6, 0.6)))));
+    assert!(host.route(hover(&urgent_owner, urgent_canvas, None)));
+
+    let trans_layout = layout::expanded(&trans.views, trans.views.expanded.size, 1280., &Monospace);
+    assert!(host.route(hover(
+        &Owner::Activity(trans.id),
+        &trans_layout.primitives[0],
+        Some((0.4, 0.6))
+    )));
+
+    send_event(&host, "hover", "report");
+    let report = activity(&host);
+    assert_eq!(
+        text(&report.views.expanded.center),
+        "a:0.75,0.25|b:nil|a:0.50,0.50|a:nil|p:0.20,0.80|u:0.30,0.70|u:nil|u:nil|t:0.40,0.60"
+    );
+    assert!(rx.try_recv().is_err());
+    assert_eq!(host.unload("hover"), UnloadResult::Exited);
+}

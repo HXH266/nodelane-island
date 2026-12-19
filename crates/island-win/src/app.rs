@@ -1406,6 +1406,7 @@ impl App {
 
     fn needs_clock(&self) -> bool {
         !self.stage.is_settled()
+            || self.stage.has_pending_hover()
             || (self.renderer.is_none() || self.redraw) && !self.stage.frame().blobs.is_empty()
     }
 
@@ -1712,7 +1713,9 @@ fn run_app<F: FnMut(StageEvent)>(
                     app.stage.suspend_sampling();
                     if let Some(t) = &mut app.transient {
                         t.window.stage.suspend_sampling();
+                        app.sync_transient(start.elapsed());
                     }
+                    dispatch(&mut app.stage);
                     wait(
                         rx.event(),
                         app.input_deadline()

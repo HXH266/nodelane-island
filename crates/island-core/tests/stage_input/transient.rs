@@ -212,16 +212,55 @@ fn only_an_explicit_click_expands_and_latest_actions_are_routed_until_close() {
     );
     let mut a = snapshot("a", 1);
     a.views.expanded.trailing = Some(View::button(View::symbol("Play")).key("action"));
+    a.views.expanded.bottom = Some(
+        View::new(island_core::view::ViewKind::Canvas(
+            island_core::view::Canvas {
+                width: 80.,
+                height: 24.,
+                ops: [island_core::view::CanvasOp::Rect {
+                    rect: Rect::new(0., 0., 80., 24.),
+                    corner: 0.,
+                    color: island_core::view::Color::TEXT_PRIMARY.into(),
+                }]
+                .into(),
+                scroll: None,
+                instant: true,
+                hover: true,
+                generation: 1,
+            },
+        ))
+        .key("chart"),
+    );
     let update = Input::Command(HostCommand::UpdateTransient(Box::new(a)));
     h.input(update.clone());
     assert!(sync(&mut h, &mut child, point));
     child.ticks(180);
-    let mut button = None;
+    let (mut button, mut chart) = (None, None);
     child.stage.draw_commands(|cmd| {
         if cmd.interactive && matches!(cmd.paint, Paint::Button(_)) {
             button = Some(cmd.rect.midpoint());
         }
+        if matches!(cmd.paint, Paint::Canvas(_)) {
+            chart = Some(cmd.rect);
+        }
     });
+    let chart = chart.unwrap();
+    child.input(Input::Move(chart.midpoint()));
+    child.tick();
+    assert!(sync(&mut h, &mut child, point));
+    assert!(matches!(
+        h.stage.drain_events().collect::<Vec<_>>().as_slice(),
+        [StageEvent::CanvasHover(h)]
+            if h.owner == Owner::Activity(id("a")) && h.point.is_some()
+    ));
+    child.input(Input::Leave);
+    child.tick();
+    assert!(sync(&mut h, &mut child, point));
+    assert!(matches!(
+        h.stage.drain_events().collect::<Vec<_>>().as_slice(),
+        [StageEvent::CanvasHover(h)]
+            if h.owner == Owner::Activity(id("a")) && h.point.is_none()
+    ));
     child.click(button.unwrap());
     assert!(sync(&mut h, &mut child, point));
     assert!(

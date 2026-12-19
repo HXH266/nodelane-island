@@ -15,7 +15,7 @@ use island_core::{
     arbiter::Owner,
     layout::{Identity, NodeId, ViewPath},
     prefs::{PrefsActionEvent, PreviewRequest},
-    stage::{ButtonRepeat, Input, PageChange, StageEvent, TextEdit},
+    stage::{ButtonRepeat, CanvasHover, Input, PageChange, StageEvent, TextEdit},
     view::ButtonHold,
 };
 use std::{
@@ -72,6 +72,7 @@ pub enum PluginEvent {
         path: ViewPath,
         value: f32,
     },
+    CanvasHover(CanvasHover),
     PageChanged(PageChange),
     TextEditor(TextEdit),
     AlertEnded(AlertId, u64, AlertEndReason),
@@ -618,6 +619,9 @@ impl PluginRouter {
                     value,
                 },
             ),
+            StageEvent::CanvasHover(hover) => {
+                (control(&hover.owner), PluginEvent::CanvasHover(hover))
+            }
             StageEvent::PageChanged(page) => {
                 (self.sender(&page.id.plugin), PluginEvent::PageChanged(page))
             }

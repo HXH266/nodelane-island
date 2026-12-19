@@ -17,6 +17,33 @@ end)
 
 相同绘制指令不会重启过渡。实时柱形图等频繁更新的画布可声明 `@min_host 0.4.0`，用 `ui.canvas(w, h, draw, { key = "bars", transition = "none" })` 原地换图，避免单柱变化引起整图淡换。直切不影响展开、翻页或循环滚动。
 
+## 悬停回调
+
+开发版的 `ui.canvas` 可在 `opts` 中设置 `on_hover = function(x, y) ... end`，供图表读数和准星跟随指针。省略时不监听。
+
+```lua
+local ui, act = island.ui
+act = island.activity {
+  state = { cursor = false },
+  view = function(s)
+    local chart = ui.canvas(160, 48, function(g)
+      g:rect(0, 22, 160, 4, { corner = 2, color = "#FFFFFF29" })
+      if s.cursor then
+        g:line(s.cursor * 160, 4, s.cursor * 160, 44, { color = "#0A84FF" })
+      end
+    end, {
+      key = "chart", transition = "none",
+      on_hover = function(x) act:set { cursor = x or false } end,
+    })
+    return { expanded = { bottom = chart } }
+  end,
+}
+```
+
+- 命中可见画布时，`x`、`y` 为相对画布左上角的归一化坐标，范围 `0..1`（按 View 实际显示框换算，不随 `scroll` 相位偏移）。移出画布、被上层控件遮挡、翻页、收起、进入拖动或菜单打开时回传 `nil, nil`。`act:set` 浅合并表字段，示例用 `false` 清空旧读数。
+- 宿主按帧合并指针移动，坐标未变不重复调用，静止时不产生额外帧；慢插件积压的同一画布通知只保留最新一条。
+- 宿主按同一代次、同一呈现的最新快照查找回调。宽高为零、全透明、外层按钮禁用或移除 `on_hover` 后旧通知失效。全幅背景、临时岛 Compact 与待阅不接收 `on_hover`；悬停回调不能用于打开设置或激活系统通知。
+
 ## 循环滚动
 
 声明 `@min_host 0.2.0` 后，可用 `scroll` 让宿主循环平移整幅图。将下面的画布放在 `expanded.bottom`，收起后它就会停帧。
@@ -45,7 +72,7 @@ local expanded = { background = ui.zstack { sky, stars }, center = ui.text("夜�
 ```
 
 - 声明 `@min_host 0.4.7` 后也可使用单幅 `ui.image` 或[图像和画布混合的栈](content.md#图像资源)。图像按原始宽高比居中裁剪铺满，忽略正文的 `fit` 和圆角；建议省略 `size`，避免用缩略图铺满背景。
-- 每幅画布宽高须为正有限数，至少有一条绘制指令。栈不能为空，子项只能是画布或图像。可设 `key`、`opacity`，每幅画布可单独设 `scroll`。`frame`、`padding`、`layout_priority` 和 `shrink` 须保留默认值。栈保持 `align = "center"`、`spacing = 0`。
+- 每幅画布宽高须为正有限数，至少有一条绘制指令，不能设 `on_hover`。栈不能为空，子项只能是画布或图像。可设 `key`、`opacity`，每幅画布可单独设 `scroll`。`frame`、`padding`、`layout_priority` 和 `shrink` 须保留默认值。栈保持 `align = "center"`、`spacing = 0`。
 - 宿主按顺序由下至上铺满各层，画布沿两轴缩放，按展开体实时轮廓裁剪并保留描边。开始收起时停滚并淡出。预览与降低动态效果沿用[循环滚动规则](#循环滚动)。
 - Activity、Transient 和 Alert 均可使用。背景与正文分别匹配 Key。背景不算内容、不接收动作、不迁移，也不进入待阅。
 

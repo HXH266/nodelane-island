@@ -364,6 +364,23 @@ pub struct Primitive {
     pub page: Option<u8>,
 }
 
+impl Primitive {
+    pub(crate) fn same_ink(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.path.slot == other.path.slot
+            && self.path.children == other.path.children
+            && self.rect == other.rect
+            && self.radius == other.radius
+            && self.opacity == other.opacity
+            && self.parent_button == other.parent_button
+            && self.page == other.page
+            && match (&self.paint, &other.paint) {
+                (Paint::Canvas(a), Paint::Canvas(b)) => a.same_ink(b),
+                (a, b) => a == b,
+            }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PagerLayout {
     pub node: NodeId,
@@ -763,14 +780,15 @@ impl<'a> Measure<'a> {
         let full_path = ViewPath {
             slot,
             children: path.as_slice().into(),
-            generation: match view.kind {
+            generation: match &view.kind {
                 ViewKind::Button { generation, .. }
                 | ViewKind::Slider { generation, .. }
                 | ViewKind::Segmented { generation, .. }
                 | ViewKind::Pager { generation, .. }
                 | ViewKind::ScrollText { generation, .. }
                 | ViewKind::TextEditor { generation, .. }
-                | ViewKind::Toggle { generation, .. } => generation,
+                | ViewKind::Toggle { generation, .. }
+                | ViewKind::Canvas(Canvas { generation, .. }) => *generation,
                 _ => 0,
             },
         };
@@ -1423,6 +1441,10 @@ impl<'a> Measure<'a> {
                             s.badge = None;
                         }
                         Paint::Button(b) => b.disabled = true,
+                        Paint::Canvas(c) => {
+                            c.hover = false;
+                            p.opacity *= f32::from(Color::ICON_DISABLED.a) / 255.;
+                        }
                         _ => p.opacity *= f32::from(Color::ICON_DISABLED.a) / 255.,
                     }
                 }

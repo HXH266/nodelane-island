@@ -204,14 +204,24 @@ impl Track {
         matches!(self.owner, Owner::Alert(_)) && self.item.paint.interactive()
     }
 
-    fn opacity(&self, body: &Body) -> f32 {
+    fn opacity(&self, body: &Body, hit_test: bool) -> f32 {
         // 迁移墨迹跨越液桥，不随被吸收的锚点一起淡出。
         let fill = if self.migrating {
             1.
         } else {
             body.opacity.value
         };
-        (fill * body.hidden.value * self.alpha.value).clamp(0., 1.)
+        // 同节点画布淡换期间旧图尚未退场，悬停命中沿用目标不透明度，不因新轨从零起淡而闪断。
+        let alpha = if hit_test
+            && self.replacing
+            && self.live
+            && matches!(&self.item.paint, Paint::Canvas(c) if c.hover)
+        {
+            self.alpha.target
+        } else {
+            self.alpha.value
+        };
+        (fill * body.hidden.value * alpha).clamp(0., 1.)
     }
 
     fn center(&self, body: &Body, reduced: bool) -> Point {
@@ -613,20 +623,31 @@ impl Content {
         let visible = |p: &&Primitive| {
             p.opacity > 0. && self.pager.as_ref().is_none_or(|pager| !pager.hidden(p))
         };
-        a.size == b.size
-            && a.radius == b.radius
-            && a.pager == b.pager
-            && a.primitives
-                .iter()
-                .filter(visible)
-                .eq(b.primitives.iter().filter(visible))
+        if a.size != b.size || a.radius != b.radius || a.pager != b.pager {
+            return false;
+        }
+        let mut left = a.primitives.iter().filter(visible);
+        let mut right = b.primitives.iter().filter(visible);
+        loop {
+            match (left.next(), right.next()) {
+                (Some(x), Some(y)) if x.same_ink(y) => {}
+                (None, None) => return true,
+                _ => return false,
+            }
+        }
     }
 
     // 绘制、命中和续帧共用实时页坐标；停在两页之间时，另一页的画布不能遮住本页。
-    fn page_sample(&self, t: &Track, body: &Body, reduced: bool) -> Option<PageSample> {
+    fn page_sample(
+        &self,
+        t: &Track,
+        body: &Body,
+        reduced: bool,
+        hit_test: bool,
+    ) -> Option<PageSample> {
         let mut viewport = t.exit_clip;
         let mut offset_y = 0.;
-        let mut opacity = t.opacity(body);
+        let mut opacity = t.opacity(body, hit_test);
         let mut interactive = true;
         if let Some(index) = t.item.page {
             let pager = self.pager.as_ref()?;
@@ -732,7 +753,7 @@ impl Content {
 
     fn exposed(&self, i: usize, body: &Body, above: &[SceneBlob], monitor: Rect) -> bool {
         let t = &self.tracks[i];
-        let Some(page) = self.page_sample(t, body, self.timing.reduced) else {
+        let Some(page) = self.page_sample(t, body, self.timing.reduced, false) else {
             return false;
         };
         if page.opacity <= 0. {
@@ -789,7 +810,7 @@ impl Content {
         if t.blob != body.id
             || t.blur.value > 0.
             || self
-                .page_sample(t, body, self.timing.reduced)
+                .page_sample(t, body, self.timing.reduced, false)
                 .is_none_or(|p| p.opacity != 1. || p.clip.is_some())
         {
             return false;
@@ -1045,7 +1066,9 @@ impl Content {
                 if let Some(index) = index {
                     let t = &mut self.tracks[index];
                     let moved = t.blob != *blob;
-                    let changed = p.paint != t.item.paint;
+                    let same_canvas = matches!((&t.item.paint, &p.paint),
+                        (Paint::Canvas(a), Paint::Canvas(b)) if a.same_ink(b));
+                    let changed = !same_canvas && p.paint != t.item.paint;
                     // 仅同类内容可由新快照指定直切；None 表示不参与，即使同 Key 也保留原过渡。
                     let direct = |old: &Paint| match (old, &p.paint) {
                         (Paint::Text(_), Paint::Text(b)) => {
@@ -1150,7 +1173,9 @@ impl Content {
                         }
                     }
                     if replacement {
-                        let replacing = !minimal_switch && direct(&t.item.paint).is_some();
+                        let replacing = !minimal_switch
+                            && direct(&t.item.paint).is_some()
+                            && (t.replacing || t.alpha.value >= t.item.opacity * 0.5);
                         let fx = Effect::Fade;
                         t.exit(fx, reduced);
                         t.fixed_center = None;
@@ -1694,6 +1719,10 @@ impl Content {
             let scale = t.scale.value;
             return (scaled(rect, rect.midpoint(), scale), scale * sy);
         }
+        if hit_test && matches!(&t.item.paint, Paint::Canvas(c) if c.hover) {
+            let scale = if t.replacing { 1. } else { t.scale.value };
+            return (scaled(rect, rect.midpoint(), scale), scale * sy);
+        }
         let mut ancestor = t.item.parent_button.as_ref();
         let mut inherited_scale = 1.;
         while let Some(parent) = ancestor
@@ -1769,7 +1798,7 @@ impl Content {
             if hit_test && background {
                 continue;
             }
-            let Some(page) = self.page_sample(t, body, reduced) else {
+            let Some(page) = self.page_sample(t, body, reduced, hit_test) else {
                 continue;
             };
             let mut alpha = page.opacity;

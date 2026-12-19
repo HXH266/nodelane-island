@@ -70,6 +70,8 @@ fn instant_charts_interrupt_fades_and_samples_once_then_sleep() {
                 ops: [bar(v)].into(),
                 scroll: None,
                 instant,
+                hover: false,
+                generation: 0,
             })));
             a.views.compact_trailing = Some(View::new(ViewKind::Series(Series {
                 kind,
@@ -1401,4 +1403,240 @@ fn updating_an_already_hidden_detached_blob_keeps_the_host_asleep_until_reveal()
         }
     });
     assert!(latest);
+}
+
+#[test]
+fn canvas_hover_coalesces_per_frame_normalizes_bounds_and_clears_on_occlusion_or_exit() {
+    use island_core::{
+        stage::{CanvasHover, NavigationKey},
+        view::{Canvas, CanvasOp, CanvasScroll, Color, ViewKind},
+    };
+
+    let chart_with = |key: &str, hover: bool, marker: f32, scroll: bool, instant: bool| {
+        View::new(ViewKind::Canvas(Canvas {
+            width: 80.,
+            height: 40.,
+            ops: [CanvasOp::Rect {
+                rect: Rect::new(marker * 40., 0., 4., 40.),
+                corner: 0.,
+                color: Color::TEXT_PRIMARY.into(),
+            }]
+            .into(),
+            scroll: scroll.then(|| CanvasScroll {
+                vertical: false,
+                period_ms: 1000_u16.try_into().unwrap(),
+            }),
+            instant,
+            hover,
+            generation: 1,
+        }))
+        .key(key)
+    };
+    let build_with = |hover: bool,
+                      marker: f32,
+                      overlay_button: bool,
+                      scroll: bool,
+                      instant: bool,
+                      dock_canvas: bool| {
+        let mut layers = vec![
+            chart_with("left", hover, marker, scroll, instant),
+            View::text("72%", TextStyle::Caption),
+        ];
+        if overlay_button {
+            layers.push(
+                View::button(View::symbol("Dismiss"))
+                    .key("close")
+                    .frame(Some(24.), Some(24.)),
+            );
+        }
+        let left = View::zstack(Align::Center, layers);
+        let right = View::button(chart_with("right", hover, marker, false, instant)).key("select");
+        let mut a = snapshot("chart", 1);
+        if dock_canvas {
+            a.views.compact_leading =
+                Some(chart_with("dock_canvas", hover, marker, false, instant));
+        }
+        a.views.expanded.bottom = Some(View::hstack(12., vec![left, right]));
+        a
+    };
+    let build = |hover: bool, marker: f32, overlay_button: bool, scroll: bool| {
+        build_with(hover, marker, overlay_button, scroll, true, false)
+    };
+
+    let mut h = Host::new(false);
+    h.upsert(build(true, 0., false, true));
+    h.ticks(180);
+    h.click(h.center(Anchor::Dock));
+    h.ticks(180);
+    let _ = h.stage.drain_events().count();
+
+    let rect_of = |h: &Host, key: &str| {
+        let mut found = None;
+        h.stage.draw_commands(|c| {
+            if c.node == &NodeId::Stable(Identity::Key(key.into())) {
+                found = Some(c.rect);
+            }
+        });
+        found.unwrap()
+    };
+    let left = rect_of(&h, "left");
+    let right = rect_of(&h, "right");
+
+    // 同一帧内连续移动只产出最后一次归一化坐标，不受循环滚动相位影响。
+    h.ticks(15);
+    let _ = h.stage.drain_events().count();
+    for x in [0., 0.1, 0.35, 0.75] {
+        h.input(Input::Move(Point::new(
+            left.x + left.width * x,
+            left.y + left.height * 0.25,
+        )));
+    }
+    assert!(h.stage.has_pending_hover());
+    assert!(h.stage.drain_events().next().is_none());
+    h.tick();
+    assert!(!h.stage.has_pending_hover());
+    let events: Vec<_> = h.stage.drain_events().collect();
+    let [
+        StageEvent::CanvasHover(CanvasHover {
+            node,
+            point: Some((x, y)),
+            ..
+        }),
+    ] = events.as_slice()
+    else {
+        panic!("expected one coalesced hover event, got {events:?}");
+    };
+    assert_eq!(node, &NodeId::Stable(Identity::Key("left".into())));
+    near(*x, 0.75);
+    near(*y, 0.25);
+
+    // 插件按悬停坐标直切重绘静态画布且指针未动时，只重绘一帧，不能再次触发同坐标回调。
+    h.upsert(build(true, 0.75, false, false));
+    assert_eq!(h.ticks(144), 1);
+    assert!(h.stage.drain_events().next().is_none());
+
+    // 跨越两个画布在同一帧内先向旧画布发 nil，再向新画布发坐标；包在启用按钮内同时支持点击。
+    h.input(Input::Move(Point::new(left.x, left.y)));
+    h.input(Input::Move(Point::new(right.right(), right.bottom())));
+    assert!(h.stage.has_pending_hover());
+    h.tick();
+    let events: Vec<_> = h.stage.drain_events().collect();
+    assert!(matches!(
+        events.as_slice(),
+        [
+            StageEvent::CanvasHover(CanvasHover { node: first, point: None, .. }),
+            StageEvent::CanvasHover(CanvasHover { node: second, point: Some((rx, ry)), .. }),
+        ] if first == &NodeId::Stable(Identity::Key("left".into()))
+            && second == &NodeId::Stable(Identity::Key("right".into()))
+            && (*rx - 1.).abs() < 0.001
+            && (*ry - 1.).abs() < 0.001
+    ));
+    // 等按钮悬停微动效落稳后，静态画布上指针静止零帧零事件；外层按钮边缘按压缩放不挤出静止指针，也不抖动坐标。
+    let right_edge = Point::new(right.x + right.width * 0.98, right.midpoint().y);
+    h.input(Input::Move(right_edge));
+    h.ticks(120);
+    assert_eq!(h.ticks(60), 0);
+    let _ = h.stage.drain_events().count();
+    h.input(left_down(right_edge));
+    h.ticks(4);
+    h.input(Input::Up(right_edge));
+    h.ticks(120);
+    let events: Vec<_> = h.stage.drain_events().collect();
+    assert!(
+        matches!(events.as_slice(), [StageEvent::Click { .. }]),
+        "stationary button-canvas press must not drift or drop hover: {events:?}"
+    );
+
+    let origin = Point::new(left.x, left.y);
+    h.input(Input::Move(origin));
+    h.tick();
+    let events: Vec<_> = h.stage.drain_events().collect();
+    assert!(matches!(
+        events.as_slice(),
+        [
+            StageEvent::CanvasHover(CanvasHover { point: None, .. }),
+            StageEvent::CanvasHover(CanvasHover { point: Some((zx, zy)), .. }),
+        ] if zx.to_bits() == 0.0_f32.to_bits() && zy.to_bits() == 0.0_f32.to_bits()
+    ));
+    h.ticks(120);
+    let left_edge = Point::new(left.x + left.width * 0.96, left.y + left.height * 0.5);
+    h.input(Input::Move(left_edge));
+    assert!(!h.tick());
+    assert!(matches!(
+        h.stage.drain_events().collect::<Vec<_>>().as_slice(),
+        [StageEvent::CanvasHover(CanvasHover { point: Some((x, y)), .. })]
+            if (*x - 0.96).abs() < 0.001 && (*y - 0.5).abs() < 0.001
+    ));
+
+    // 未声明 transition = "none" 的画布原地淡换期间，静止指针不闪断 nil、不漂移坐标，落稳后停帧。
+    h.upsert(build_with(true, 0.25, false, false, false, false));
+    assert!(h.ticks(180) > 1);
+    assert_eq!(h.ticks(60), 0);
+    assert!(
+        h.stage.drain_events().next().is_none(),
+        "non-instant canvas crossfade must not drop hover under stationary pointer"
+    );
+
+    // 上层叠放交互按钮会遮挡底层画布并触发移出 nil；仅移除回调不产生多余绘制帧。
+    h.upsert(build(false, 0.25, false, false));
+    assert_eq!(h.ticks(12), 0);
+    let _ = h.stage.drain_events().count();
+    h.upsert(build(true, 0.25, true, false));
+    h.ticks(180);
+    h.input(Input::Move(Point::new(left.x + 2., left.y + 2.)));
+    h.tick();
+    assert!(matches!(
+        h.stage.drain_events().next(),
+        Some(StageEvent::CanvasHover(CanvasHover { point: Some(_), .. }))
+    ));
+    let close = rect_of(&h, "close").midpoint();
+    h.input(Input::Move(close));
+    h.tick();
+    assert!(matches!(
+        h.stage.drain_events().collect::<Vec<_>>().as_slice(),
+        [StageEvent::CanvasHover(CanvasHover { point: None, .. })]
+    ));
+
+    // 展开收起（如键盘 Esc）自动向仍悬停的画布发送 nil。
+    h.input(Input::Move(Point::new(left.x + 2., left.y + 2.)));
+    h.tick();
+    assert!(matches!(
+        h.stage.drain_events().next(),
+        Some(StageEvent::CanvasHover(CanvasHover { point: Some(_), .. }))
+    ));
+    h.input(Input::BeginNavigation);
+    h.input(Input::Key(NavigationKey::Escape));
+    h.tick();
+    assert!(
+        h.stage
+            .drain_events()
+            .any(|e| matches!(e, StageEvent::CanvasHover(CanvasHover { point: None, .. })))
+    );
+
+    // 多单元胶囊中悬停只命中指针所在单元的画布，跨单元移出立即发送 nil。
+    h.upsert(build_with(true, 0.25, false, false, true, true));
+    h.upsert(snapshot("neighbor", 0));
+    h.ticks(180);
+    let _ = h.stage.drain_events().count();
+    let dock_canvas = rect_of(&h, "dock_canvas").midpoint();
+    h.input(Input::Move(dock_canvas));
+    h.tick();
+    assert!(matches!(
+        h.stage.drain_events().collect::<Vec<_>>().as_slice(),
+        [StageEvent::CanvasHover(CanvasHover {
+            node,
+            point: Some(_),
+            ..
+        })] if node == &NodeId::Stable(Identity::Key("dock_canvas".into()))
+    ));
+    h.input(Input::Move(h.segment_center("neighbor")));
+    h.tick();
+    assert!(matches!(
+        h.stage.drain_events().collect::<Vec<_>>().as_slice(),
+        [StageEvent::CanvasHover(CanvasHover {
+            node,
+            point: None,
+            ..
+        })] if node == &NodeId::Stable(Identity::Key("dock_canvas".into()))
+    ));
 }

@@ -1750,3 +1750,120 @@ fn xl_is_an_activity_size_not_an_alert_level_override() -> Result<()> {
     assert!(super::validate_alert(&v).is_err());
     Ok(())
 }
+
+#[test]
+fn canvas_hover_validates_callbacks_rejects_backgrounds_and_expires_when_inert() -> Result<()> {
+    let lua = vm()?;
+    lua.load(
+        r#"
+        local function draw(g) g:rect(0, 0, 8, 8) end
+        for _, bad in ipairs {false, true, 1, "fn", {}} do
+            assert(not pcall(ui.canvas, 8, 8, draw, {on_hover=bad}))
+        end
+        hover_bg = ui.canvas(8, 8, draw, {on_hover=function() end})
+        plain_bg = ui.canvas(8, 8, draw)
+        "#,
+    )
+    .exec()?;
+    for bad in [
+        "{expanded={background=hover_bg, center=ui.text('x')}}",
+        "{expanded={background=ui.zstack{plain_bg, hover_bg}, center=ui.text('x')}}",
+    ] {
+        assert!(views(lua.load(bad).eval()?).is_err(), "{bad}");
+    }
+
+    let page: Function = lua
+        .load(
+            r#"
+        return function(mode)
+            local function chart(tag, w, h, opts)
+                opts = opts or {}
+                if mode ~= "plain" then
+                    opts.on_hover = function(x, y)
+                        return string.format("%s:%s,%s", tag, tostring(x), tostring(y))
+                    end
+                end
+                return ui.canvas(w, h, function(g) g:rect(0, 0, 4, 4) end, opts)
+            end
+            local w, h = 40, 20
+            local opts = {key="chart"}
+            if mode == "zero_w" then w = 0 end
+            if mode == "zero_h" then h = 0 end
+            if mode == "frame_zero" then opts.frame = {w=0} end
+            local c = chart("exp", w, h, opts)
+            if mode == "disabled" then c = ui.button(c, nil, {disabled=true}) end
+            if mode == "loading" then c = ui.button(c, nil, {loading=true}) end
+            if mode == "button" then c = ui.button(c, function() return "clicked" end) end
+            if mode == "hidden" then c = ui.vstack{opacity=0, c} end
+            if mode == "reordered" then c = ui.hstack{ui.text("lead"), c} end
+            return {
+                compact={
+                    leading=chart("compact", 20, 12, {key="chart"}),
+                    vertical=chart("side", 20, 12, {key="chart"}),
+                },
+                expanded={size=mode == "small" and "s" or "m", bottom=c},
+            }
+        end
+        "#,
+        )
+        .eval()?;
+    let (before, actions) = views(page.call("visible")?)?;
+    let compact = layout::compact(&before, 500., CompactKind::Single, None, &Monospace);
+    let expanded = layout::expanded(&before, ExpandedSize::M, 500., &Monospace);
+    let c_item = &compact.primitives[0];
+    let e_item = &expanded.primitives[0];
+    assert_eq!(
+        actions
+            .get(&c_item.id, &c_item.path, Action::CanvasHover, false)
+            .unwrap()
+            .call::<String>((0.25, 0.75))?,
+        "compact:0.25,0.75"
+    );
+    let mut side = c_item.path.clone();
+    side.slot = Slot::CompactVertical;
+    assert_eq!(
+        actions
+            .get(&c_item.id, &side, Action::CanvasHover, false)
+            .unwrap()
+            .call::<String>((Option::<f32>::None, Option::<f32>::None))?,
+        "side:nil,nil"
+    );
+    assert_eq!(
+        actions
+            .get(&e_item.id, &e_item.path, Action::CanvasHover, false)
+            .unwrap()
+            .call::<String>((0.5, 0.5))?,
+        "exp:0.5,0.5"
+    );
+
+    for mode in [
+        "plain",
+        "zero_w",
+        "zero_h",
+        "frame_zero",
+        "disabled",
+        "loading",
+        "hidden",
+        "small",
+        "button",
+        "reordered",
+    ] {
+        let (_, current) = views(page.call(mode)?)?;
+        let active = matches!(mode, "button" | "reordered");
+        assert_eq!(
+            current
+                .get(&e_item.id, &e_item.path, Action::CanvasHover, false)
+                .is_some(),
+            active,
+            "{mode}"
+        );
+        if mode == "small" {
+            assert!(
+                current
+                    .get(&e_item.id, &e_item.path, Action::CanvasHover, true)
+                    .is_some()
+            );
+        }
+    }
+    Ok(())
+}

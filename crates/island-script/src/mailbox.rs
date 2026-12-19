@@ -497,6 +497,16 @@ impl Inbox {
                 matches!(e, PluginEvent::PageChanged(old)
                     if old.id == page.id && old.node == page.node && old.path == page.path)
             }),
+            // 慢插件只保留同一画布的最新悬停坐标（含移出 nil）。
+            PluginEvent::CanvasHover(hover) => queue.iter().position(|(_, e)| {
+                matches!(e, PluginEvent::CanvasHover(old)
+                    if old.owner == hover.owner
+                        && old.node == hover.node
+                        && match &hover.node {
+                            NodeId::Path(_) => old.path == hover.path,
+                            NodeId::Stable(_) => old.path.same_scope(&hover.path),
+                        })
+            }),
             PluginEvent::Presentation(id, _) => queue
                 .iter()
                 .position(|(_, e)| matches!(e, PluginEvent::Presentation(other, _) if other == id)),

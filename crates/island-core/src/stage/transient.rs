@@ -69,6 +69,7 @@ impl<M: TextMeasurer> Stage<M> {
         if moved {
             child.snap_to_viewport(None);
         }
+        child.sync_canvas_hover();
         if !active.expanded && child.arbiter.decision().expanded.is_some() {
             active.expanded = true;
             self.events
@@ -84,6 +85,7 @@ impl<M: TextMeasurer> Stage<M> {
                     | StageEvent::ButtonHold { .. }
                     | StageEvent::SliderCommit { .. }
                     | StageEvent::PageChanged(_)
+                    | StageEvent::CanvasHover(_)
             )
         }));
         true

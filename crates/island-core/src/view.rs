@@ -810,9 +810,20 @@ pub struct Canvas {
     pub scroll: Option<CanvasScroll>,
     /// 只直切绘制指令，循环滚动仍由宿主驱动。
     pub instant: bool,
+    /// 是否向插件回传归一化悬停坐标。
+    pub hover: bool,
+    /// 回调所属代次，宿主画布为 0。
+    pub generation: u64,
 }
 
 impl Canvas {
+    pub fn same_ink(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.ops == other.ops
+            && self.scroll == other.scroll
+    }
+
     /// 有限尺寸相除也可能溢出。绘制、遮挡和续帧只认同一份可逆变换。
     pub fn scale_to(&self, rect: Rect) -> Option<(f32, f32)> {
         let (x, y) = (rect.width / self.width, rect.height / self.height);
@@ -928,6 +939,7 @@ impl View {
                             && c.height.is_finite()
                             && c.height > 0.
                             && !c.ops.is_empty()
+                            && !c.hover
                     }
                     _ => false,
                 }
@@ -1105,6 +1117,8 @@ impl View {
             ops: ops.into(),
             scroll: None,
             instant: false,
+            hover: false,
+            generation: 0,
         }))
     }
 

@@ -216,6 +216,8 @@ impl<M: TextMeasurer> Stage<M> {
         scene::bridges(&mut self.bodies, self.reduced, 0.);
         self.dirty = true;
         self.rebuild_frame(0.);
+        self.canvas_synced = false;
+        self.sync_canvas_hover();
     }
 
     fn targets(&mut self) -> Vec<Target> {

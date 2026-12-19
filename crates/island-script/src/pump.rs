@@ -556,6 +556,9 @@ impl Pump<'_> {
                 self.publications
                     .action(&owner, &node, &path, ui::Action::Slider, value)
             }),
+            PluginEvent::CanvasHover(hover) => {
+                self.worker.call(|| self.publications.canvas_hover(&hover))
+            }
             PluginEvent::TextEditor(edit) => self.worker.call(|| {
                 let selection = self.lua.create_table_from([
                     ("start", edit.selection.start),

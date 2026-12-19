@@ -1774,3 +1774,91 @@ fn advancing_a_collapse_deadline_synchronizes_the_expanded_hook() -> Result<(), 
     );
     Ok(())
 }
+
+#[test]
+fn canvas_hover_requests_one_frame_beat_without_extra_presents_then_sleeps() -> Result<(), Error> {
+    use island_core::{
+        stage::CanvasHover,
+        view::{Canvas, CanvasOp, Color, Rect, ViewKind},
+    };
+
+    let _com = init_desktop()?;
+    let mut app = App::new(true)?;
+    let mut now = Duration::ZERO;
+    let chart = View::new(ViewKind::Canvas(Canvas {
+        width: 60.,
+        height: 18.,
+        ops: [CanvasOp::Rect {
+            rect: Rect::new(0., 0., 60., 18.),
+            corner: 0.,
+            color: Color::TEXT_PRIMARY.into(),
+        }]
+        .into(),
+        scroll: None,
+        instant: true,
+        hover: true,
+        generation: 1,
+    }))
+    .key("chart");
+    app.stage.handle(
+        Input::Command(HostCommand::Upsert(Box::new(ActivitySnapshot {
+            id: ActivityId::new("region", "hover"),
+            channel: "default".into(),
+            priority: 1,
+            active: false,
+            accent: None,
+            views: ActivityViews {
+                compact_leading: Some(chart),
+                ..Default::default()
+            },
+        }))),
+        now,
+    );
+    settle(&mut app.stage, &mut now);
+    app.draw(false, now)?;
+    let _ = app.stage.drain_events().count();
+    let frames_before = app.stats.frame;
+    assert!(!app.needs_clock());
+
+    let mut bounds = None;
+    app.stage.draw_commands(|c| {
+        if matches!(c.paint, island_core::layout::Paint::Canvas(_)) {
+            bounds = Some(c.rect);
+        }
+    });
+    let r = bounds.unwrap();
+    for t in [0.2, 0.5, 0.8] {
+        let p = Point::new(r.x + r.width * t, r.midpoint().y);
+        app.pointer_message(&mouse(&app, WM_MOUSEMOVE, p), now)?;
+    }
+    assert!(app.needs_clock());
+    assert!(app.stage.drain_events().next().is_none());
+
+    now += Duration::from_millis(7);
+    let mut retry = DeviceRetry::default();
+    let changed = app.advance(0.007, now)?;
+    app.present(changed, false, now, &mut retry)?;
+    assert!(!changed);
+    assert_eq!(app.stats.frame, frames_before);
+    assert!(!app.needs_clock());
+    let events: Vec<_> = app.stage.drain_events().collect();
+    assert!(matches!(
+        events.as_slice(),
+        [StageEvent::CanvasHover(CanvasHover { point: Some((x, _)), .. })]
+            if (*x - 0.8).abs() < 0.05
+    ));
+
+    app.pointer_message(&mouse(&app, WM_MOUSELEAVE, r.midpoint()), now)?;
+    assert!(app.needs_clock());
+    now += Duration::from_millis(7);
+    let changed = app.advance(0.007, now)?;
+    app.present(changed, false, now, &mut retry)?;
+    assert!(!changed);
+    assert_eq!(app.stats.frame, frames_before);
+    assert!(!app.needs_clock());
+    assert!(matches!(
+        app.stage.drain_events().collect::<Vec<_>>().as_slice(),
+        [StageEvent::CanvasHover(CanvasHover { point: None, .. })]
+    ));
+    Ok(())
+}

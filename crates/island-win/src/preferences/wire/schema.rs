@@ -906,7 +906,9 @@ variants!(
     Clip { rect, ops }
 );
 record!(CanvasScroll, vertical, period_ms);
-record!(Canvas, width, height, ops, scroll, instant);
+record!(
+    Canvas, width, height, ops, scroll, instant, hover, generation
+);
 
 impl Wire for Key {
     fn put(&self, out: &mut Output) {
