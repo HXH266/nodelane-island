@@ -11,7 +11,6 @@ use crate::{
     trusted_vm, ui,
 };
 use island_core::{
-    activity::AlertId,
     arbiter::Owner,
     layout::{Identity, NodeId},
 };
@@ -439,19 +438,11 @@ impl Pump<'_> {
             if let Some(f) = self.subs.callback(id)
                 && let Some((batch, next)) = state.notifications.pending((state.handle, id))
             {
-                let removed = batch.removed().to_vec();
-                let on_open = self
-                    .publications
-                    .notification_dismisser(state.plugin.clone());
                 // 插件可能用通知正文抛错；原生异常仍走停代路径。
                 self.worker.call(|| {
-                    let table = batch.table(self.lua, &self.publications.user_action, on_open)?;
+                    let table = batch.table(self.lua, &self.publications.user_action)?;
                     if !state.notifications.accept((state.handle, id), next) {
                         return Ok(());
-                    }
-                    for raw in &removed {
-                        self.publications
-                            .dismiss_alert(&AlertId::new(&state.plugin, raw));
                     }
                     match f.call(table) {
                         Err(e) if !native_exception(&e) => {

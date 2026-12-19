@@ -118,7 +118,7 @@ fn all_discovers_first_messages_and_only_rebaselines_handed_over_sources() {
     assert_eq!(batch.added.len(), 2);
     let lua = Lua::new();
     let added = batch
-        .table(&lua, &Rc::default(), Rc::new(|_| {}))
+        .table(&lua, &Rc::default())
         .unwrap()
         .get::<Table>("added")
         .unwrap();
@@ -314,7 +314,7 @@ fn avatar_replacement_uses_the_local_logo_and_keeps_the_notification_id() {
     assert_eq!(batch.updated[0].0, id);
     let lua = Lua::new();
     let item = batch
-        .table(&lua, &Rc::default(), Rc::new(|_| {}))
+        .table(&lua, &Rc::default())
         .unwrap()
         .get::<Table>("updated")
         .unwrap()
@@ -377,7 +377,7 @@ fn only_the_matching_subscription_gets_requested_protocol_markers() {
     let batch = hub
         .take(EXACT)
         .unwrap()
-        .table(&lua, &Rc::default(), Rc::new(|_| {}))
+        .table(&lua, &Rc::default())
         .unwrap();
     let item = batch
         .get::<Table>("updated")
@@ -445,7 +445,7 @@ fn activation_is_bound_to_the_current_root_protocol_and_user_action() {
     let lua = Lua::new();
     let allowed = Rc::new(Cell::new(false));
     let item = batch
-        .table(&lua, &allowed, Rc::new(|_| {}))
+        .table(&lua, &allowed)
         .unwrap()
         .get::<Table>("updated")
         .unwrap()
@@ -569,102 +569,4 @@ fn unrelated_edits_keep_inflight_reads_but_revocation_stops_the_scan() {
     assert!(closed.sources.is_empty() && closed.removed.len() == 1 && closed.updated.is_empty());
     assert!(!hub.scan(|_, _| unreachable!()));
     assert!(hub.0.lock().unwrap().wake.is_none());
-}
-
-#[test]
-fn removed_subscription_messages_dismiss_matching_published_alerts() {
-    use crate::{PluginEvent, PluginHost};
-    use island_core::activity::HostCommand;
-    let dir = std::env::temp_dir().join(format!(
-        "Island notification dismiss {}",
-        std::process::id()
-    ));
-    let plugins = dir.join("plugins");
-    std::fs::create_dir_all(&plugins).unwrap();
-    std::fs::write(
-        plugins.join("probe.lua"),
-        r#"--[[
-==IslandPlugin==
-@id          probe
-@name        probe
-@version     1
-@api         1
-==/IslandPlugin==
-]]
-local label = island.ui.text("notice")
-island.notifications.watch({source = "App"}, function(batch)
-    for _, item in ipairs(batch.added) do
-        local text = island.ui.text("notice alert")
-        island.alert {id = item.id, channel = "notice",
-            view = function() return {compact = {leading = text}, expanded = {center = text}} end}
-    end
-    if #batch.removed > 0 then
-        local text = island.ui.text("closed")
-        island.activity {id = "closed", channel = "closed",
-            view = function() return {minimal = text} end}
-    end
-end)
-island.activity {id = "ready", channel = "ready", view = function() return {minimal = label} end}
-"#,
-    )
-    .unwrap();
-    let mut host = unsafe { PluginHost::open(&dir) }.unwrap();
-    host.notifications.0.lock().unwrap().wake = Some(mpsc::sync_channel(1).0);
-    loop {
-        let command = host
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
-        match command {
-            HostCommand::Upsert(activity) if activity.id.id.as_ref() == "ready" => break,
-            HostCommand::Alert(alert) => {
-                panic!("unexpected alert {:?}", alert.views.expanded.center)
-            }
-            _ => continue,
-        }
-    }
-    let key = host.plugins()[0].notification_key();
-    host.notifications
-        .configure(Some([(key, BTreeSet::from(["App".to_string()]))].into()));
-    let app_name = || {
-        Ok::<_, &'static str>(BTreeMap::from([(
-            "App".to_string(),
-            Some("App Name".to_string()),
-        )]))
-    };
-    host.notifications
-        .scan_with(app_name, |_, _| Ok(Items::new()));
-    host.notifications
-        .scan_with(app_name, |_, _| Ok(message("App", "first")));
-    let id = loop {
-        match host
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap()
-        {
-            HostCommand::Alert(alert) => break alert.id.id.clone(),
-            _ => continue,
-        }
-    };
-    host.notifications
-        .scan_with(app_name, |_, _| Ok(Items::new()));
-    let mut dismissed = false;
-    let mut closed = false;
-    for _ in 0..8 {
-        match host
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap()
-        {
-            HostCommand::Dismiss(alert) if alert.id == id => dismissed = true,
-            HostCommand::Upsert(activity) if activity.id.id.as_ref() == "closed" => closed = true,
-            _ => {}
-        }
-        if dismissed && closed {
-            break;
-        }
-    }
-    assert!(dismissed, "removed subscription id must dismiss the alert");
-    assert!(closed, "plugin callback still runs after removal");
-    assert!(host.send("probe", PluginEvent::Unload));
-    assert_eq!(host.unload("probe"), crate::UnloadResult::Exited);
-    drop(host);
-    let _ = std::fs::remove_dir_all(&dir);
 }

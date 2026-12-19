@@ -47,7 +47,7 @@ a:update { view = warning(10) }
 
 `view` 可传表或返回表的函数。发布、更新和预览都必须同时提供有内容的 Compact 和 Expanded，用户可以更改打扰等级。空字符串、空容器、空白占位和无绘制指令的画布不算内容。[全幅背景](views/canvas.md#全幅背景)仅作装饰，不计入内容。
 
-`id` 默认自动生成。同 ID 原地更新。`a:update` 只改提供的字段，其中 `view` 整份替换。更新失败保留原快照；按钮与 `on_end` 以最新有效快照为准。`a:dismiss()` 主动撤回。`island.dismiss_alert(id)` 关闭本插件指定 `id` 的提醒；提醒已超时进入待阅时，同步移除对应待阅记录。
+`id` 默认自动生成。同 ID 原地更新。`a:update` 只改提供的字段，其中 `view` 整份替换。更新失败保留原快照；按钮与 `on_end` 以最新有效快照为准。`a:dismiss()` 主动撤回。
 
 `@min_host 0.4.2` 起，可在 `island.alert` 顶层传 `on_click = function() ... end`。点击整条提醒，或聚焦提醒本体后按 Enter / 空格，会执行一次主操作，随后回传 `on_end("user")`。点击子控件、点外部、按 Esc 或超时不会执行主操作。无需另放按钮。见[原通知点击](notifications.md#点击原通知min_host-042)。
 

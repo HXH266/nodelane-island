@@ -674,10 +674,6 @@ function island.activity(spec) end
 ---@return IslandAlert
 function island.alert(spec) end
 
----关闭本插件指定 id 的提醒；该提醒已超时进入待阅时，同步移除对应待阅记录。
----@param id string
-function island.dismiss_alert(id) end
-
 ---宿主 0.2.0 起，在触发时的指针附近显示临时岛。同一插件再次发布会替换原临时岛。
 ---@param spec IslandTransientSpec
 ---@return IslandTransient

@@ -589,16 +589,7 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
-    pub(crate) fn removed(&self) -> &[String] {
-        &self.removed
-    }
-
-    pub fn table(
-        self,
-        lua: &Lua,
-        user_action: &Rc<Cell<bool>>,
-        on_open: Rc<dyn Fn(&str)>,
-    ) -> mlua::Result<Table> {
+    pub fn table(self, lua: &Lua, user_action: &Rc<Cell<bool>>) -> mlua::Result<Table> {
         let batch = lua.create_table()?;
         batch.set("sources", self.sources)?;
         batch.set("removed", self.removed)?;
@@ -606,8 +597,7 @@ impl Batch {
             let list = lua.create_table_with_capacity(rows.len(), 0)?;
             for (id, row, app_name) in rows {
                 let item = lua.create_table()?;
-                let opened = id.clone();
-                item.set("id", id.as_str())?;
+                item.set("id", id)?;
                 item.set("source", row.source.as_str())?;
                 item.set("app_name", app_name)?;
                 item.set("tag", row.tag.as_str())?;
@@ -621,7 +611,6 @@ impl Batch {
                     // 闭包不延长通知的寿命；失去来源、替换或撤回后无法取得原 URI。
                     let target = Arc::downgrade(&row);
                     let allowed = user_action.clone();
-                    let notify_open = on_open.clone();
                     item.set(
                         "activate",
                         lua.create_function(move |_, ()| {
@@ -630,7 +619,6 @@ impl Batch {
                                 && let Some(uri) = &row.launch
                                 && windows::activate(uri)
                             {
-                                notify_open(&opened);
                                 return Ok(Some(true));
                             }
                             Ok(None)

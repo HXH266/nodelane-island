@@ -417,10 +417,7 @@ impl Arbiter {
                 self.activities.remove(&id);
             }
             HostCommand::Alert(snapshot) => self.receive_alert(snapshot, now),
-            HostCommand::Dismiss(id) => {
-                self.alerts.retain(|a| a.snapshot.id != id);
-                self.inbox.retain(|item| item.id != id);
-            }
+            HostCommand::Dismiss(id) => self.alerts.retain(|a| a.snapshot.id != id),
         }
         self.reconcile(now);
     }
