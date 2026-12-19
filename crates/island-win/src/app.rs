@@ -783,13 +783,16 @@ impl App {
                 .map_or(self.input_window.0, editor::Editor::hwnd);
             // SAFETY: 只读取本线程焦点，失效的异步通知不能结束后续交互。
             if self.keyboard_focus.is_some() && unsafe { GetFocus() } != expected {
+                self.return_focus_after_press = false;
                 self.stage.handle(Input::EndNavigation, now);
                 self.sync_hook(now)?;
             }
             return Ok(true);
         }
         let escape_only = self.escape_only();
-        if !self.stage.navigating() && !self.stage.menu_open() && !escape_only {
+        let navigating = self.stage.navigating();
+        if !navigating && !self.return_focus_after_press && !self.stage.menu_open() && !escape_only
+        {
             return Ok(false);
         }
         let (key, up, modifiers) = if msg.message == hook::MENU_KEY {
@@ -822,13 +825,24 @@ impl App {
         } else {
             return Ok(false);
         };
-        if self.stage.navigating() && key == VK_F4 && modifiers == MOD_ALT && !up {
-            // 即使同时捕获滑块也要先拦截 Alt+F4，DefWindowProc 会关闭常驻输入窗。
-            self.stage.handle(Input::EndNavigation, now);
+        if (navigating || self.return_focus_after_press)
+            && key == VK_F4
+            && modifiers == MOD_ALT
+            && !up
+        {
+            // 即使同时捕获滑块或延后归还编辑焦点，也要先拦截 Alt+F4，DefWindowProc 会关闭常驻输入窗。
+            let end = if navigating {
+                Input::EndNavigation
+            } else {
+                Input::OutsideDown
+            };
+            self.return_focus_after_press = false;
+            self.stage.handle(end, now);
             self.sync_hook(now)?;
             return Ok(true);
         }
-        if escape_only && key != VK_ESCAPE {
+        if escape_only && key != VK_ESCAPE || !navigating && !self.stage.menu_open() && !escape_only
+        {
             return Ok(false);
         }
         // 抬起前按下修饰键不能让菜单或长按按钮卡在按下态。
@@ -902,29 +916,28 @@ impl App {
         self.sync_editor(now);
         let menu = self.stage.menu_open();
         let navigating = self.stage.navigating();
-        if self.captured.is_none() {
+        if self.captured.is_none() || navigating {
             self.return_focus_after_press = false;
+        } else if was_editing && self.keyboard_focus.is_some() {
+            // 编辑框外的按钮按下结束后再归还焦点。在按下期间切换前台会收到
+            // WM_CANCELMODE，宿主的 CANCEL_PRESS 会把它当成取消并丢掉本次点击。
+            self.return_focus_after_press = true;
         }
-        let defer_focus = self.return_focus_after_press || was_editing && self.captured.is_some();
-        if !defer_focus && let Some(focus) = &mut self.keyboard_focus {
+        if !self.return_focus_after_press
+            && let Some(focus) = &mut self.keyboard_focus
+        {
             focus.describe_button(self.stage.focused_button());
         }
-        if !navigating && let Some(focus) = self.keyboard_focus.take() {
-            if self.captured.is_some() && (was_editing || self.return_focus_after_press) {
-                // 编辑框外的按钮按下结束后再归还焦点。在按下期间切换前台会收到
-                // WM_CANCELMODE，宿主的 CANCEL_PRESS 会把它当成取消并丢掉本次点击。
-                self.keyboard_focus = Some(focus);
-                self.return_focus_after_press = true;
-            } else {
-                self.return_focus_after_press = false;
-                // 点击编辑框外的控件时，新手势已捕获，归还编辑焦点不能取消这次点击。
-                if self.captured.is_some() && !was_editing {
-                    self.release_capture()?;
-                    self.stage.handle(Input::CaptureLost, now);
-                }
-                if self.stage.preferences_pending() {
-                    focus.allow_preferences();
-                }
+        if !navigating
+            && !self.return_focus_after_press
+            && let Some(focus) = self.keyboard_focus.take()
+        {
+            if self.captured.is_some() {
+                self.release_capture()?;
+                self.stage.handle(Input::CaptureLost, now);
+            }
+            if self.stage.preferences_pending() {
+                focus.allow_preferences();
             }
         }
         let escape_only = self.escape_only();
@@ -939,9 +952,12 @@ impl App {
         };
         let interacting = menu || navigating || escape_only;
         let expanded = self.stage.reading_owner();
-        // 编辑时以系统失焦为准，岛外的输入法候选窗和系统编辑菜单都不应被当成外点。
+        // 编辑时以系统失焦为准，岛外的输入法候选窗和系统编辑菜单都不应被当成外点；
+        // 结束编辑的按压期间仍占前台，等松手归还焦点后再启动岛外监听。
         // 单独显示 Alert 时，输入窗的移动和离开消息足以维护悬停。
-        if self.stage.editing() || !interacting && matches!(expanded, None | Some(Owner::Alert(_)))
+        if self.stage.editing()
+            || self.return_focus_after_press
+            || !interacting && matches!(expanded, None | Some(Owner::Alert(_)))
         {
             self.hook = None;
             self.unobserved_expansion = None;

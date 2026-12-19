@@ -597,10 +597,10 @@ fn editor_autofocus_selection_limits_readonly_and_exit_events() -> Result<(), Er
 fn click_button_while_editing_commits_and_defers_focus_return() -> Result<(), Error> {
     use island_core::activity::{ActivityViews, ExpandedSize, ExpandedViews};
     use island_core::layout::{Identity, NodeId, Slot};
-    use island_core::view::Button;
-    fixture(|app, rx, _previous| {
+    use island_core::view::{Button, ButtonHold};
+    fixture(|app, rx, previous| {
         let mut now = Duration::ZERO;
-        let activity = |content: &str| {
+        let activity = |content: &str, hold: Option<ButtonHold>| {
             let editor = View::new(ViewKind::TextEditor {
                 content: content.into(),
                 placeholder: "".into(),
@@ -615,6 +615,7 @@ fn click_button_while_editing_commits_and_defers_focus_return() -> Result<(), Er
                 child: Box::new(View::text("发送", TextStyle::Label)),
                 options: Button {
                     accessible_name: Some("发送".into()),
+                    hold,
                     ..Default::default()
                 },
                 generation: 3,
@@ -644,6 +645,7 @@ fn click_button_while_editing_commits_and_defers_focus_return() -> Result<(), Er
         app.stage.handle(
             Input::Command(HostCommand::Upsert(Box::new(activity(
                 "收件人: a@b.cn\n\n原",
+                None,
             )))),
             now,
         );
@@ -699,12 +701,13 @@ fn click_button_while_editing_commits_and_defers_focus_return() -> Result<(), Er
         app.stage.handle(
             Input::Command(HostCommand::Upsert(Box::new(activity(
                 "收件人: a@b.cn\n\n原改",
+                None,
             )))),
             now,
         );
         settle(&mut app.stage, &mut now);
         app.draw(false, now)?;
-        // 只按下按钮：结束编辑后不能在同一次按住期间归还前台或焦点。
+        // 只按下按钮：结束编辑后不能在同一次按住期间归还前台、焦点或提前挂上岛外监听。
         CURSOR.set(Some(Some(app.display.screen(btn_point))));
         let down = mouse(app, WM_LBUTTONDOWN, btn_point);
         // SAFETY: 消息只送达本线程私有的输入窗。
@@ -723,10 +726,14 @@ fn click_button_while_editing_commits_and_defers_focus_return() -> Result<(), Er
         assert!(app.stage.pointer_captured(), "按钮保持按下");
         assert!(app.captured.is_some(), "捕获留在本次手势");
         assert!(
-            app.keyboard_focus.is_some(),
+            app.keyboard_focus.is_some() && keyboard::foreground_window() == app.input_window.0,
             "松手前提前归还前台会被 WM_CANCELMODE 当成取消并丢掉点击"
         );
-        // 松手后交付 Click，然后才归还键盘焦点。
+        assert!(
+            app.hook.is_none(),
+            "松手归还前台前不能提前启动岛外监听，否则归还前台会误报外部窗口交互"
+        );
+        // 松手后交付 Click，归还键盘焦点后再启动岛外监听。
         let up = mouse(app, WM_LBUTTONUP, btn_point);
         // SAFETY: 消息只送达本线程私有的输入窗。
         unsafe {
@@ -751,6 +758,98 @@ fn click_button_while_editing_commits_and_defers_focus_return() -> Result<(), Er
             "{events:?}"
         );
         assert!(app.captured.is_none() && app.keyboard_focus.is_none());
+        assert_eq!(keyboard::foreground_window(), previous);
+        assert!(app.hook.is_some() && app.hook.as_ref().unwrap().key_scope().is_none());
+        let changed = app.advance(0., now)?;
+        assert!(!app.needs_clock() && !app.needs_draw(changed));
+        eprintln!(
+            "deferred_focus_frames={} missed_periods={} settled_idle={}",
+            app.stats.frame,
+            app.stats.dropped,
+            !app.needs_clock()
+        );
+
+        // 编辑中按住需 Esc 取消的长按按钮时，仍由当前输入窗直接处理 Esc 并在取消后归还焦点。
+        app.stage.handle(
+            Input::Command(HostCommand::Upsert(Box::new(activity(
+                "收件人: a@b.cn\n\n原改",
+                Some(ButtonHold {
+                    long_press: true,
+                    repeat_ms: None,
+                }),
+            )))),
+            now,
+        );
+        settle(&mut app.stage, &mut now);
+        app.draw(false, now)?;
+        click(app, edit_point, rx, &mut now)?;
+        assert!(app.editor.is_some());
+        let down = mouse(app, WM_LBUTTONDOWN, btn_point);
+        // SAFETY: 消息只送达本线程私有的输入窗。
+        unsafe {
+            PostMessageW(
+                Some(app.input_window.0),
+                down.message,
+                down.wParam,
+                down.lParam,
+            )?;
+        }
+        let start = Instant::now();
+        assert!(app.messages(rx, start, &mut |_| {})?);
+        now += start.elapsed();
+        assert!(app.escape_only() && app.keyboard_focus.is_some() && app.hook.is_none());
+        // SAFETY: 输入窗仍持有焦点，直接投递 Esc 应取消长按并归还先前前台。
+        unsafe {
+            PostMessageW(
+                Some(app.input_window.0),
+                WM_KEYDOWN,
+                WPARAM(VK_ESCAPE.0.into()),
+                LPARAM(1),
+            )?;
+        }
+        let start = Instant::now();
+        assert!(app.messages(rx, start, &mut |_| {})?);
+        now += start.elapsed();
+        assert!(app.captured.is_none() && app.keyboard_focus.is_none() && app.user_expanded());
+        assert_eq!(keyboard::foreground_window(), previous);
+        assert!(app.hook.is_some() && app.hook.as_ref().unwrap().key_scope().is_none());
+        assert!(app.stage.drain_events().next().is_none());
+
+        // 普通按钮按压延后归还焦点期间按 Alt+F4 不能落入 DefWindowProc 关闭常驻输入窗。
+        app.stage.handle(
+            Input::Command(HostCommand::Upsert(Box::new(activity(
+                "收件人: a@b.cn\n\n原改",
+                None,
+            )))),
+            now,
+        );
+        settle(&mut app.stage, &mut now);
+        app.draw(false, now)?;
+        click(app, edit_point, rx, &mut now)?;
+        let down = mouse(app, WM_LBUTTONDOWN, btn_point);
+        // SAFETY: 消息只送达本线程私有的输入窗，位 29 标记 Alt+F4 系统键。
+        unsafe {
+            PostMessageW(
+                Some(app.input_window.0),
+                down.message,
+                down.wParam,
+                down.lParam,
+            )?;
+            PostMessageW(
+                Some(app.input_window.0),
+                WM_SYSKEYDOWN,
+                WPARAM(VK_F4.0.into()),
+                LPARAM(1 << 29),
+            )?;
+        }
+        let start = Instant::now();
+        assert!(
+            app.messages(rx, start, &mut |_| {})?,
+            "Alt+F4 不能关闭常驻输入窗或退出消息泵"
+        );
+        assert!(app.captured.is_none() && app.keyboard_focus.is_none() && !app.user_expanded());
+        assert_eq!(keyboard::foreground_window(), previous);
+        assert!(app.stage.drain_events().next().is_none());
         Ok(())
     })
 }
