@@ -1,4 +1,5 @@
 mod app;
+mod close_buttons;
 #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
 mod cluster_spike;
 mod foreground;

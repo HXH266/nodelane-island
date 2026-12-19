@@ -35,6 +35,7 @@ struct HookState {
     // Only compare HWND identity; a hide or destroy callback can arrive after it is gone.
     sampled_foreground: AtomicPtr<c_void>,
     top_bar_owner: AtomicU64,
+    button_owners: std::sync::Mutex<Vec<usize>>,
 }
 
 thread_local! {
@@ -187,7 +188,8 @@ pub(super) fn observe(hwnd: HWND, bounds: RECT, policy: &HidePolicy) -> (Context
     (context, !window.dwExStyle.contains(WS_EX_TOPMOST))
 }
 
-const EVENTS: [u32; 10] = [
+const EVENTS: [u32; 11] = [
+    EVENT_OBJECT_NAMECHANGE,
     EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZESTART,
     EVENT_SYSTEM_MINIMIZEEND,
@@ -216,7 +218,7 @@ fn window_event(
         // or has already lost activation by the time this callback runs.
         EVENT_SYSTEM_FOREGROUND => true,
         _ if hwnd.is_invalid() => false,
-        EVENT_OBJECT_LOCATIONCHANGE => foreground_root(),
+        EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_NAMECHANGE => foreground_root(),
         EVENT_OBJECT_DESTROY => hwnd == sampled_foreground,
         EVENT_OBJECT_HIDE
         | EVENT_OBJECT_SHOW
@@ -273,7 +275,16 @@ unsafe extern "system" fn win_event(
         let sampled = HWND(state.sampled_foreground.load(Ordering::Acquire));
         let owner = state.top_bar_owner.load(Ordering::Acquire);
         let top_bar = top_bar_event(event, object, child, hwnd, event_thread, owner);
+        let tracked = object == OBJID_WINDOW.0
+            && child == CHILDID_SELF as i32
+            && !hwnd.is_invalid()
+            && state
+                .button_owners
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&(hwnd.0 as usize));
         if !top_bar
+            && !tracked
             && !window_event(event, object, child, hwnd, sampled, || {
                 // SAFETY: Both queries read USER32 handles without sending to the source window.
                 unsafe { GetForegroundWindow() == hwnd && GetAncestor(hwnd, GA_ROOT) == hwnd }
@@ -471,6 +482,16 @@ impl Watcher {
         self.hooks
             .top_bar_owner
             .store((u64::from(tid) << 32) | u64::from(pid), Ordering::Release);
+    }
+
+    pub fn track_buttons(&self, handles: impl Iterator<Item = usize>) {
+        let mut owners = self
+            .hooks
+            .button_owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        owners.clear();
+        owners.extend(handles);
     }
 
     pub fn sample(
@@ -817,6 +838,25 @@ mod tests {
             hwnd,
             || true
         ));
+    }
+
+    #[test]
+    fn title_changes_refresh_only_the_current_foreground_root() {
+        assert!(EVENTS.contains(&EVENT_OBJECT_NAMECHANGE));
+        let hwnd = HWND(std::ptr::without_provenance_mut(1));
+        for current in [true, false] {
+            assert_eq!(
+                window_event(
+                    EVENT_OBJECT_NAMECHANGE,
+                    OBJID_WINDOW.0,
+                    0,
+                    hwnd,
+                    hwnd,
+                    || current
+                ),
+                current
+            );
+        }
     }
 
     #[test]

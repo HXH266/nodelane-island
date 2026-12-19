@@ -90,6 +90,7 @@ impl<M: TextMeasurer> Stage<M> {
         let active = self.dock_position.edge() == DockEdge::Top
             && self.has_top_bar(self.anchor_viewport(Anchor::Dock));
         if active != was_active {
+            self.avoidance.reset_position();
             self.retry_displaced();
             self.sync_parking();
             self.snap_to_viewport(Some(Anchor::Dock));
@@ -111,7 +112,15 @@ impl<M: TextMeasurer> Stage<M> {
 
     pub(super) fn dock_rect(&self, viewport: Viewport, size: Size) -> Rect {
         let Some(slot) = self.taskbar_slot().filter(|r| size.width <= r.width) else {
-            return self.dock_position_rect(self.dock_position, viewport, size);
+            let home = self.dock_position_rect(self.dock_position, viewport, size);
+            return if self.dock_position.edge() == DockEdge::Top
+                && self.dock_drag.is_none()
+                && !self.dock_bar
+            {
+                self.avoidance.place(home, viewport)
+            } else {
+                home
+            };
         };
         let x = if self.dock_position == DockPosition::TaskbarLeft {
             slot.x

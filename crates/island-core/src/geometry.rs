@@ -1,9 +1,7 @@
 //! SDF geometry in screen DIP. A level set of the specified rounded rectangle is the
 //! Minkowski sum of its inner rectangle and an L-n ball (or an inset rectangle below -r).
-use crate::{
-    activity::Placement,
-    view::{Rect, Size},
-};
+pub use crate::view::Rect;
+use crate::{activity::Placement, view::Size};
 
 pub const TOP_MARGIN: f32 = 8.0;
 pub(crate) const MIN_COMPACT: Size = Size::new(168., 34.);

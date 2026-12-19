@@ -1,0 +1,235 @@
+use super::*;
+use island_core::DockPosition;
+
+fn compact(reduced: bool) -> (Host, Rect) {
+    let mut h = Host::new(reduced);
+    h.upsert(snapshot("lyrics", 1));
+    h.ticks(180);
+    let home = h.blob(&DOCK).contour.rect();
+    (h, home)
+}
+
+fn button(r: Rect) -> Rect {
+    Rect::new(r.midpoint().x, r.y, 46., 32.)
+}
+
+#[test]
+fn skips_unsorted_chain_without_pointer_input_and_moves_hit_targets() {
+    let (mut h, home) = compact(false);
+    let first = button(home);
+    let next = Rect::new(first.right() + 60., home.y, 46., 32.);
+    let far = Rect::new(next.right() + home.width + 20., home.y, 46., 32.);
+    let buttons = vec![far, next, first];
+    h.input(Input::CloseButtons(buttons.clone()));
+    h.tick();
+    assert!(h.center(Anchor::Dock).x > home.midpoint().x);
+    assert!(h.center(Anchor::Dock).x < next.right());
+    h.ticks(180);
+    let moved = h.blob(&DOCK).contour.rect();
+    near(moved.x, next.right() + 6.);
+    near(moved.y, home.y);
+    assert!(h.stage.hit_test(home.midpoint()).is_none());
+    assert_eq!(
+        h.stage.hit_test(moved.midpoint()).unwrap().owner,
+        Some(Owner::Activity(id("lyrics")))
+    );
+    assert_eq!(h.stage.committed_dock_position(), DockPosition::TopCenter);
+    assert!(
+        !h.stage
+            .drain_events()
+            .any(|e| matches!(e, StageEvent::Menu(_) | StageEvent::Placements(_)))
+    );
+    h.input(Input::CloseButtons(buttons));
+    assert_eq!(h.ticks(10), 0);
+    assert_eq!(h.stage.next_deadline(), None);
+}
+
+#[test]
+fn moves_down_past_stacked_buttons_only_when_right_is_full() {
+    let (mut h, _) = compact(true);
+    h.input(Input::DockPosition(DockPosition::TopRight));
+    h.ticks(100);
+    let home = h.blob(&DOCK).contour.rect();
+    let first = Rect::new(home.right() - 10., home.y, 46., 32.);
+    let lower = Rect::new(
+        viewport().work.right() - 55.,
+        first.bottom() + 12.,
+        46.,
+        32.,
+    );
+    h.input(Input::CloseButtons(vec![lower, first]));
+    h.ticks(100);
+    let moved = h.blob(&DOCK).contour.rect();
+    near(moved.y, lower.bottom() + 6.);
+    near(
+        moved.right(),
+        viewport().work.right() - island_core::TOP_MARGIN,
+    );
+    assert!(moved.bottom() <= viewport().work.bottom());
+}
+
+#[test]
+fn clearance_is_strict_and_restore_is_one_shot_and_interruptible() {
+    let (mut h, home) = compact(true);
+    let mut edge = Rect::new(home.right() + 6., home.y, 46., 32.);
+    h.input(Input::CloseButtons(vec![
+        edge,
+        Rect::new(home.x, home.bottom() + 6., 30., 30.),
+    ]));
+    assert_eq!(h.ticks(10), 0);
+    edge.x -= 1.;
+    h.input(Input::CloseButtons(vec![edge]));
+    h.ticks(100);
+    near(h.blob(&DOCK).contour.rect().x, edge.right() + 6.);
+    h.input(Input::CloseButtons(vec![]));
+    let deadline = h.now + Duration::from_secs(1);
+    assert_eq!(h.stage.next_deadline(), Some(deadline));
+    assert_eq!(h.ticks(100), 0);
+    h.input(Input::CloseButtons(vec![edge]));
+    assert_eq!(h.ticks(100), 0);
+    assert_eq!(h.stage.next_deadline(), None);
+    h.input(Input::CloseButtons(vec![]));
+    h.ticks(180);
+    assert_eq!(h.blob(&DOCK).contour.rect(), home);
+    assert_eq!(h.stage.next_deadline(), None);
+    assert_eq!(h.ticks(10), 0);
+}
+
+#[test]
+fn defers_while_hovered_and_drops_stale_monitor_snapshot() {
+    let (mut h, home) = compact(true);
+    h.input(Input::Move(home.midpoint()));
+    h.input(Input::CloseButtons(vec![button(home)]));
+    h.ticks(60);
+    near(h.center(Anchor::Dock).x, home.midpoint().x);
+    h.input(Input::Leave);
+    h.ticks(60);
+    assert!(h.center(Anchor::Dock).x > home.midpoint().x);
+    h.stage.move_to_monitor(small_monitor(), h.now);
+    h.stage.move_to_monitor(viewport(), h.now);
+    h.ticks(60);
+    assert_eq!(h.blob(&DOCK).contour.rect(), home);
+    assert_eq!(h.stage.next_deadline(), None);
+}
+
+#[test]
+fn ignores_bottom_and_rechecks_cached_geometry_when_compact_grows() {
+    let (mut h, home) = compact(true);
+    h.input(Input::DockPosition(DockPosition::BottomCenter));
+    h.ticks(100);
+    let bottom = h.blob(&DOCK).contour.rect();
+    let obstacle = Rect::new(home.right() + 12., home.y, 46., 32.);
+    h.input(Input::CloseButtons(vec![button(bottom), obstacle]));
+    assert_eq!(h.ticks(10), 0);
+    h.input(Input::DockPosition(DockPosition::TopCenter));
+    h.ticks(100);
+    assert_eq!(h.blob(&DOCK).contour.rect(), home);
+    let mut lyrics = snapshot("lyrics", 1);
+    lyrics.views.compact_trailing = Some(View::text("W".repeat(24).as_str(), TextStyle::Label));
+    let mut previous_width = home.width;
+    for len in [16, 4, 18] {
+        lyrics.views.compact_leading = Some(View::text(&"W".repeat(len), TextStyle::Label));
+        h.upsert(lyrics.clone());
+        h.ticks(100);
+        let moved = h.blob(&DOCK).contour.rect();
+        assert_ne!(moved.width, previous_width);
+        previous_width = moved.width;
+        near(moved.x, obstacle.right() + 6.);
+    }
+}
+
+#[test]
+fn idle_snapshot_waits_for_compact_and_does_not_interrupt_expansion() {
+    let mut h = Host::new(false);
+    h.ticks(180);
+    let idle = h.blob(&DOCK).contour.rect();
+    let first = button(idle);
+    h.input(Input::CloseButtons(vec![first]));
+    assert_eq!(h.ticks(10), 0);
+    h.upsert(snapshot("lyrics", 1));
+    h.ticks(180);
+    let moved = h.blob(&DOCK).contour.rect();
+    near(moved.x, first.right() + 6.);
+    h.click(moved.midpoint());
+    h.ticks(180);
+    let card = h.blob(&CARD).contour.rect();
+    h.input(Input::CloseButtons(vec![]));
+    h.ticks(180);
+    assert_eq!(h.blob(&CARD).contour.rect(), card);
+    h.input(Input::OutsideDown);
+    h.ticks(360);
+    near(h.center(Anchor::Dock).x, idle.midpoint().x);
+    assert!(h.stage.next_deadline().is_none());
+}
+
+#[test]
+fn manual_drag_supersedes_pending_return_and_commits_only_the_drop() {
+    use island_core::stage::MenuAction;
+    let (mut h, home) = compact(false);
+    h.input(Input::CloseButtons(vec![button(home)]));
+    h.ticks(180);
+    h.input(Input::CloseButtons(vec![]));
+    let moved = h.center(Anchor::Dock);
+    let drop = Point::new(home.x - 300., moved.y);
+    h.input(Input::Down(moved, Gesture::Right));
+    h.input(Input::Move(drop));
+    h.ticks(180);
+    assert!(h.stage.capturing());
+    near(h.center(Anchor::Dock).x, drop.x);
+    h.input(Input::Up(drop));
+    h.input(Input::Leave);
+    h.ticks(360);
+    let committed = h.stage.committed_dock_position();
+    assert!(matches!(
+        committed,
+        DockPosition::Custom {
+            edge: island_core::DockEdge::Top,
+            ..
+        }
+    ));
+    assert!((h.center(Anchor::Dock).x - drop.x).abs() < 0.2);
+    let events: Vec<_> = h.stage.drain_events().collect();
+    assert_eq!(
+        events,
+        vec![StageEvent::Menu(MenuAction::DockPosition(committed))]
+    );
+    assert_eq!(h.stage.next_deadline(), None);
+}
+
+#[test]
+fn no_available_space_or_invalid_snapshot_keeps_home_and_sleeps() {
+    let (mut h, home) = compact(false);
+    for obstacle in [
+        viewport().work,
+        Rect::new(home.x, home.y, f32::INFINITY, 32.),
+        Rect::new(home.x, home.y, 0., 2.),
+    ] {
+        h.input(Input::CloseButtons(vec![obstacle]));
+        assert_eq!(h.ticks(10), 0);
+        assert_eq!(h.blob(&DOCK).contour.rect(), home);
+        assert_eq!(h.stage.next_deadline(), None);
+    }
+}
+
+#[test]
+fn focus_changes_keep_home_blocked_and_new_obstacles_extend_the_route() {
+    let (mut h, home) = compact(true);
+    let original = button(home);
+    let elsewhere = Rect::new(40., home.bottom() + 80., 32., 30.);
+    h.input(Input::CloseButtons(vec![original]));
+    h.ticks(150);
+    let first = h.blob(&DOCK).contour.rect();
+    for items in [vec![elsewhere, original], vec![original]] {
+        h.input(Input::CloseButtons(items));
+        h.ticks(180);
+        near(h.blob(&DOCK).contour.rect().x, first.x);
+        assert_eq!(h.stage.next_deadline(), None);
+    }
+    let second = button(first);
+    h.input(Input::CloseButtons(vec![second, original]));
+    h.ticks(180);
+    near(h.blob(&DOCK).contour.rect().x, second.right() + 6.);
+    h.input(Input::CloseButtons(vec![elsewhere]));
+    h.ticks(360);
+    near(h.blob(&DOCK).contour.rect().x, home.x);
+}

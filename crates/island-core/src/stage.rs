@@ -1,5 +1,6 @@
 //! UI-thread entry point. Commands, pointer input and deadlines use one monotonic
 //! clock. After handling input, call advance; present only when it returns true.
+mod avoidance;
 mod button;
 mod composition;
 mod inbox;
@@ -156,6 +157,8 @@ pub enum Input {
     /// Registration is owned by the window host.
     Hotkey(crate::hotkey::HotkeyConfig),
     Viewport(Viewport),
+    /// 当前 Dock 屏幕的关闭按钮完整快照，与 Viewport.work 同坐标系的 DIP；空列表清除。
+    CloseButtons(Vec<Rect>),
     /// The current Windows animation setting, retained under either override.
     ReducedMotion(bool),
     ReducedMotionPolicy(ReducedMotionPolicy),
@@ -370,6 +373,7 @@ pub struct Stage<M> {
     dock_position: DockPosition,
     taskbars: Vec<Taskbar>,
     top_bars: Vec<Rect>,
+    avoidance: avoidance::Avoidance,
     minimal_threshold: MinimalThreshold,
     /// 主屏在首位。只有 Dock 使用 viewport；各工作区共享互不重叠的桌面 DIP 坐标。
     monitors: Vec<(u32, Viewport)>,
@@ -446,6 +450,7 @@ impl<M: TextMeasurer> Stage<M> {
             dock_position: DockPosition::default(),
             taskbars: Vec::new(),
             top_bars: Vec::new(),
+            avoidance: avoidance::Avoidance::default(),
             minimal_threshold: MinimalThreshold::default(),
             monitors: Vec::new(),
             arbiter: Arbiter::default(),
@@ -697,6 +702,7 @@ impl<M: TextMeasurer> Stage<M> {
                 self.dock_drag = None;
                 self.density_hover = None;
                 self.peek_origin = None;
+                self.avoidance.reset_position();
                 self.dock_position = position;
                 self.retry_displaced();
                 self.sync_parking();
@@ -722,7 +728,11 @@ impl<M: TextMeasurer> Stage<M> {
             | Input::MonitorPolicy(_)
             | Input::Scale(_)
             | Input::Hotkey(_) => {}
+            Input::CloseButtons(buttons) => self.avoidance.observe(buttons),
             Input::Viewport(viewport) => {
+                if self.viewport != viewport {
+                    self.avoidance = Default::default();
+                }
                 let slot = self.taskbar_slot();
                 let top_bar = self.has_top_bar(self.viewport);
                 if self.viewport.monitor.y != viewport.monitor.y {
@@ -977,6 +987,7 @@ impl<M: TextMeasurer> Stage<M> {
             self.dwell.map(|(_, at)| at),
             self.collapse_at,
             self.dock_hide_at,
+            self.avoidance.return_at,
             // 禁用的策略仍记住观测时刻，重新启用时无需等下一次窗口事件。
             self.foreground_edge
                 .filter(|(next, _)| {
@@ -1042,6 +1053,9 @@ impl<M: TextMeasurer> Stage<M> {
         let through = self.now.min(self.input_through);
         if self.dwell.take_if(|(_, at)| *at <= through).is_some() {
             self.finish_dwell();
+        }
+        if self.avoidance.return_at.is_some_and(|at| at <= through) {
+            self.review_avoidance(true);
         }
         if self.dock_hide_at.take_if(|at| *at <= through).is_some() {
             self.dock_bar = true;

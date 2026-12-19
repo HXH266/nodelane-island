@@ -162,6 +162,8 @@ impl<M: TextMeasurer> Stage<M> {
         if self.viewport != viewport {
             self.retry_displaced();
         }
+        // 换屏或改变 DPI 后，即使工作区数值相同也不能沿用旧坐标。
+        self.avoidance = Default::default();
         self.resize_desktop(viewport, monitors, now);
         self.snap_to_viewport(None);
     }

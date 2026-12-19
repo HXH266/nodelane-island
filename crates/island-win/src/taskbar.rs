@@ -153,7 +153,7 @@ unsafe trait BorrowedPropertyHandler: windows::core::IUnknown {
 }
 
 #[implement(IUIAutomationStructureChangedEventHandler, BorrowedPropertyHandler)]
-struct Changed(Weak<SyncSender<()>>);
+pub(super) struct Changed(pub(super) Weak<SyncSender<()>>);
 
 impl Changed {
     fn wake(&self) -> Result<()> {
