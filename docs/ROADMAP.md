@@ -49,7 +49,7 @@
 ## Phase 4 — 打磨
 
 - 托盘菜单、开机自启、单实例（二次启动前置 `NodeLane Island 插件与偏好`）、事件驱动全屏隐藏、降低动态效果（三态策略：默认跟随系统 / 始终降低动态 / 始终完整动效，复用快响应临界阻尼弹簧）。
-- 延后交互与可访问性：多显示器策略（主屏 / 跟随光标 / 跟随前台窗口）、自绘右键紧凑菜单、全局快捷键（默认 `Win+Alt+I`，支持可选改绑与冲突检测）与键盘焦点环导航。
+- 延后交互与可访问性：多显示器策略（跟随光标 / 跟随前台窗口 / 主屏 / 指定显示器）、自绘右键紧凑菜单、全局快捷键（默认 `Win+Alt+I`，支持可选改绑与冲突检测）与键盘焦点环导航。
 - [NodeLane Island 插件与偏好](design/preferences.md)：按需打开 [GPUI 窗口](adr/0013-gpui-preferences-window.md)，五页共用 WinUI 3 风格组件。支持停靠与渠道管理、真实预览和手动试发；商店详情保留列表上下文，已安装插件可离线配置、诊断和解除 Safe Mode 隔离。凭据、差分写回与撤销遵循[两层契约](adr/0011-plugin-preferences-two-tier-contract.md)。
 
 退出条件：[qa-checklist.md](qa-checklist.md) 全部通过；通过 `NodeLane Island 插件与偏好` 与直接编辑 `config.toml` 均能热生效且保持一致；关窗后 Island 空闲仍满足 0 帧与内存预算。

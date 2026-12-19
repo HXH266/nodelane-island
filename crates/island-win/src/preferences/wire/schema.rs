@@ -155,9 +155,11 @@ record!(
     undo
 );
 record!(Session, plugin, id, page, error);
+record!(MonitorInfo, id, name, primary);
 record!(
     Environment,
     monitor_policy,
+    monitors,
     dock_position,
     scale,
     minimal_threshold,
@@ -209,7 +211,7 @@ variants!(
     Ready,
     OnExit
 );
-variants!(MonitorPolicy, Primary, Cursor, Foreground);
+variants!(MonitorPolicy, Primary, Cursor, Foreground, Monitor(id));
 variants!(
     DockPosition,
     TopLeft,

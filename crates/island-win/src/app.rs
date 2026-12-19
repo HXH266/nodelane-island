@@ -546,12 +546,13 @@ impl App {
         let current = Display::on(previous);
         // A temporarily unavailable mode or DPI does not retire a live HMONITOR.
         let attached = current.is_ok() || monitor_attached(previous);
-        if self.tracker.policy() == MonitorPolicy::Primary
-            || matches!(
-                reason,
-                WM_DISPLAYCHANGE | WM_WTSSESSION_CHANGE | WM_POWERBROADCAST
-            )
-        {
+        if !matches!(
+            self.tracker.policy(),
+            MonitorPolicy::Cursor | MonitorPolicy::Foreground
+        ) || matches!(
+            reason,
+            WM_DISPLAYCHANGE | WM_WTSSESSION_CHANGE | WM_POWERBROADCAST
+        ) {
             self.tracker.request();
         }
         let next = self
@@ -688,10 +689,13 @@ impl App {
                     self.gaps = gaps;
                     self.sync_taskbars(now);
                 }
-                if msg.message == ENVIRONMENT
-                    && let Err(error) = self.environment(&msg, now)
-                {
-                    tracing::warn!(%error, "display transition deferred");
+                if msg.message == ENVIRONMENT {
+                    if let Err(error) = self.environment(&msg, now) {
+                        tracing::warn!(%error, "display transition deferred");
+                    }
+                    if matches!(msg.wParam.0 as u32, WM_DISPLAYCHANGE | WM_WTSSESSION_CHANGE) {
+                        rx.notify_displays();
+                    }
                 }
             }
             if msg.message == CHECK_DEVICE

@@ -2,6 +2,7 @@ mod compat;
 mod desktop;
 pub use compat::FONTS;
 pub(crate) use compat::{CLOCK, wait_for_frame};
+pub use desktop::attached_monitors;
 pub(crate) use desktop::{Desktop, Projection};
 use island_core::{
     IslandScale,
