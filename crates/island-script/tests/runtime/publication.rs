@@ -412,6 +412,32 @@ fn alert_view_tables_publish_and_update_in_place_and_replacement_retires_old_han
     assert!(host.try_recv().is_none());
 }
 
+#[test]
+fn dismiss_alert_reports_the_plugin_scoped_alert_id() {
+    let f = Fixture::new();
+    f.plugin(
+        "messages",
+        r##"
+        local label = island.ui.text("pending")
+        island.alert {id = "shared", view = {compact = {leading = label}, expanded = {center = label}}}
+        island.on("close_pending", function() island.dismiss_alert("shared") end)
+        island.on("unknown", function() island.dismiss_alert("never-published") end)
+    "##,
+    );
+    let host = f.start();
+    let HostCommand::Alert(a) = next(&host) else {
+        panic!("expected the published alert")
+    };
+    assert_eq!(&*a.id.id, "shared");
+    send_event(&host, "messages", "unknown");
+    assert!(host.try_recv().is_none());
+    send_event(&host, "messages", "close_pending");
+    assert_eq!(
+        next(&host),
+        HostCommand::Dismiss(ActivityId::new("messages", "shared"))
+    );
+}
+
 fn hidden_stage() -> Stage<Monospace> {
     let mut stage = test_stage(true);
     stage.handle(Input::Hidden(true), Duration::ZERO);

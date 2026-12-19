@@ -17,7 +17,7 @@ use island_core::{
 use mlua::{Error, Function, Lua, Result, Table, UserData, UserDataFields, UserDataMethods, Value};
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, HashSet, hash_map::Entry},
     rc::{Rc, Weak},
     sync::Arc,
     time::Duration,
@@ -342,10 +342,37 @@ pub(crate) struct Publications {
     activities: Rc<Registry<Activity>>,
     transients: Rc<Registry<Transient>>,
     alerts: Rc<Registry<Alert>>,
+    seen_alerts: Rc<RefCell<HashSet<AlertId>>>,
     pub(crate) user_action: Rc<Cell<bool>>,
 }
 
 impl Publications {
+    /// 撤回仍在运行的提醒并清除宿主待阅；只接受本代曾发布过的提醒 ID。
+    pub(crate) fn dismiss_alert(&self, id: &AlertId) {
+        if !self.seen_alerts.borrow().contains(id) {
+            return;
+        }
+        self.alerts.live.borrow_mut().remove(id);
+        self.alerts.out.send(HostCommand::Dismiss(id.clone()));
+    }
+
+    /// 通知订阅消息在移除或激活原通知时，自动关闭同 ID 的提醒及待阅副本。
+    pub(crate) fn notification_dismisser(&self, plugin: String) -> Rc<dyn Fn(&str)> {
+        let alerts = Rc::downgrade(&self.alerts);
+        let seen = Rc::downgrade(&self.seen_alerts);
+        Rc::new(move |raw: &str| {
+            let (Some(registry), Some(seen)) = (alerts.upgrade(), seen.upgrade()) else {
+                return;
+            };
+            let id = AlertId::new(&plugin, raw);
+            if !seen.borrow().contains(&id) {
+                return;
+            }
+            registry.live.borrow_mut().remove(&id);
+            registry.out.send(HostCommand::Dismiss(id));
+        })
+    }
+
     pub(crate) fn action(
         &self,
         owner: &Owner,
@@ -516,6 +543,25 @@ pub(crate) fn install(
     let activities = Registry::new(out.clone());
     let transients = Registry::new(out.clone());
     let alerts = Registry::new(out);
+    let seen_alerts = Rc::new(RefCell::new(HashSet::new()));
+    let dismiss_registry = Rc::downgrade(&alerts);
+    let dismiss_seen = Rc::downgrade(&seen_alerts);
+    island.set(
+        "dismiss_alert",
+        lua.create_function(move |_, id: String| {
+            let (Some(registry), Some(seen)) = (dismiss_registry.upgrade(), dismiss_seen.upgrade())
+            else {
+                return Ok(());
+            };
+            let id = AlertId::new(&registry.out.state.plugin, &id);
+            if !seen.borrow().contains(&id) {
+                return Ok(());
+            }
+            registry.live.borrow_mut().remove(&id);
+            registry.out.send(HostCommand::Dismiss(id));
+            Ok(())
+        })?,
+    )?;
     let registry = Rc::downgrade(&activities);
     island.set(
         "activity",
@@ -571,6 +617,7 @@ pub(crate) fn install(
     )?;
 
     let registry = Rc::downgrade(&alerts);
+    let record_seen = seen_alerts.clone();
     let sequence = Cell::new(0_u64);
     island.set(
         "alert",
@@ -592,6 +639,7 @@ pub(crate) fn install(
             };
             let mut alert = Alert::default().patch(spec)?;
             let snapshot = alert.snapshot(&id)?;
+            record_seen.borrow_mut().insert(id.clone());
             Ok(registry.insert(id, alert, snapshot))
         })?,
     )?;
@@ -599,6 +647,7 @@ pub(crate) fn install(
         activities,
         transients,
         alerts,
+        seen_alerts,
         user_action,
     })
 }

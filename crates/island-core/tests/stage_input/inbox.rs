@@ -686,3 +686,13 @@ fn more_and_pending_alerts_keep_distinct_entries_and_yield_to_a_transient() {
     h.click(more(&h));
     assert!(h.stage.more_open());
 }
+
+#[test]
+fn dismiss_removes_the_matching_pending_inbox_record() {
+    let mut h = Host::new(false);
+    timeout(&mut h, "test", "已处理");
+    assert!(entry(&h).is_some());
+    h.input(Input::Command(HostCommand::Dismiss(id("reused"))));
+    h.ticks(160);
+    assert!(entry(&h).is_none());
+}
