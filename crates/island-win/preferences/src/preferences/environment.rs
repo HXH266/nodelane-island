@@ -653,6 +653,13 @@ impl Panel {
             ))
             .child(divider(c))
             .child(switch(
+                "避让关闭按钮",
+                Some("停靠在顶部时，自动让开窗口和标签页的关闭按钮。贴在桌面顶栏时保持原位。"),
+                env.avoid_close_buttons,
+                Command::AvoidCloseButtons,
+            ))
+            .child(divider(c))
+            .child(switch(
                 "鼠标停留时展开",
                 Some("鼠标在活动上停稳 0.3 秒后展开，经过时不会展开。单击可立即展开。"),
                 env.expand_on_hover,

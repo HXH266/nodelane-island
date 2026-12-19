@@ -168,6 +168,7 @@ pub enum Input {
     /// 平台在转发配置时补入按新名单重新判定的前台状态。
     HidePolicy(HidePolicy, Option<Foreground>),
     AutoHideDock(bool),
+    AvoidCloseButtons(bool),
     ExpandOnHover(bool),
     BeginNavigation,
     EndNavigation,
@@ -423,6 +424,7 @@ pub struct Stage<M> {
     dock_position: DockPosition,
     taskbars: Vec<Taskbar>,
     top_bars: Vec<Rect>,
+    avoid_close_buttons: bool,
     avoidance: avoidance::Avoidance,
     minimal_threshold: MinimalThreshold,
     /// 主屏在首位。只有 Dock 使用 viewport；各工作区共享互不重叠的桌面 DIP 坐标。
@@ -503,6 +505,7 @@ impl<M: TextMeasurer> Stage<M> {
             dock_position: DockPosition::default(),
             taskbars: Vec::new(),
             top_bars: Vec::new(),
+            avoid_close_buttons: false,
             avoidance: avoidance::Avoidance::default(),
             minimal_threshold: MinimalThreshold::default(),
             monitors: Vec::new(),
@@ -795,6 +798,7 @@ impl<M: TextMeasurer> Stage<M> {
             | Input::MonitorPolicy(_)
             | Input::Scale(_)
             | Input::Hotkey(_) => {}
+            Input::AvoidCloseButtons(enabled) => self.avoid_close_buttons = enabled,
             Input::CloseButtons(buttons) => self.avoidance.observe(buttons),
             Input::Viewport(viewport) => {
                 if self.viewport.monitor != viewport.monitor {
@@ -931,7 +935,7 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Input::CaptureLost => self.release(false),
             Input::OutsideDown => {
-                self.avoidance.clear_reveal();
+                self.avoidance.reveal_hold = false;
                 self.exit_interaction();
                 self.leave();
                 self.close_user_expansion();

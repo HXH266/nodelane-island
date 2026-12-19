@@ -21,6 +21,8 @@ pub(super) struct Config {
     #[serde(default)]
     pub auto_hide_dock: bool,
     #[serde(default)]
+    pub avoid_close_buttons: bool,
+    #[serde(default)]
     pub expand_on_hover: bool,
     #[serde(default, with = "MonitorSelection")]
     pub monitor_policy: MonitorPolicy,

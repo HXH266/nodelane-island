@@ -74,37 +74,16 @@ struct Source {
 }
 
 impl Source {
-    fn current(d: Display) -> Option<Self> {
-        Self::lookup_for(d, crate::keyboard::foreground_window().0 as usize)
-    }
-
     fn lookup(handle: usize) -> Option<Self> {
-        Self::inspect(handle).map(|(source, _)| source)
-    }
-
-    fn lookup_for(d: Display, handle: usize) -> Option<Self> {
-        let (source, info) = Self::inspect(handle)?;
-        let hwnd = HWND(handle as *mut _);
-        if d.matches_top_bar(source.window) && crate::top_bar::is_top_bar_window(hwnd, info) {
-            return None;
-        }
-        Some(source)
-    }
-
-    fn inspect(handle: usize) -> Option<(Self, WINDOWINFO)> {
-        let hwnd = HWND(handle as *mut _);
-        let (pid, info) = external_window(hwnd)?;
+        let (pid, info) = external_window(HWND(handle as *mut _))?;
         if info.dwExStyle.contains(WS_EX_LAYERED | WS_EX_TRANSPARENT) {
             return None;
         }
-        Some((
-            Self {
-                hwnd: hwnd.0 as usize,
-                pid,
-                window: info.rcWindow,
-            },
-            info,
-        ))
+        Some(Self {
+            hwnd: handle,
+            pid,
+            window: info.rcWindow,
+        })
     }
 
     fn caption(self) -> Option<RECT> {
@@ -134,15 +113,12 @@ struct Mailbox {
 impl Mailbox {
     fn request(&mut self, sources: Vec<Source>) {
         self.generation = self.generation.wrapping_add(1);
+        // 暂停期间可能不再接收旧通知，重新启用时必须能投递第一份结果。
+        if sources.is_empty() {
+            self.posted = false;
+        }
         self.sources = sources;
         self.ready.clear();
-    }
-
-    fn clear(&mut self) -> bool {
-        let active = !self.sources.is_empty() || !self.ready.is_empty();
-        self.request(Vec::new());
-        self.posted = false;
-        active
     }
 
     fn publish(
@@ -176,7 +152,6 @@ pub(super) struct Watcher {
     mailbox: Arc<Mutex<Mailbox>>,
     signal: Option<Arc<SyncSender<()>>>,
     owners: Vec<Owner>,
-    sent: Vec<Rect>,
 }
 
 impl Watcher {
@@ -208,27 +183,13 @@ impl Watcher {
         watcher
     }
 
-    // Stage 在工作区变更时清空避让快照，即使按钮投影没变也要重新提交。
-    pub fn viewport_changed(&mut self) {
-        self.sent.clear();
-    }
-
     pub fn clear(&mut self) -> bool {
-        let had_state = !self.owners.is_empty() || !self.sent.is_empty();
-        self.owners.clear();
-        self.sent.clear();
-        let active = self
-            .mailbox
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        if active {
-            if let Some(signal) = &self.signal {
-                let _ = signal.try_send(());
-            }
-            return true;
+        if self.owners.is_empty() {
+            return false;
         }
-        had_state
+        self.owners.clear();
+        self.request(Vec::new());
+        true
     }
 
     // 焦点变化只增加候选，不表示原窗口已消失。按 HWND 和 PID 分别复核。
@@ -311,9 +272,9 @@ impl Watcher {
 
     pub fn refresh(&mut self, d: Display) {
         self.reconcile(
-            Source::current(d),
+            Source::lookup(crate::keyboard::foreground_window().0 as usize),
             d.rect,
-            |h| Source::lookup_for(d, h),
+            Source::lookup,
             Source::caption,
         );
         // 全部被上层窗口盖住的标签行暂不遍历；保留缓存，露出时重新核验。
@@ -333,6 +294,10 @@ impl Watcher {
             })
             .map(|(_, o)| o.source)
             .collect();
+        self.request(sources);
+    }
+
+    fn request(&self, sources: Vec<Source>) {
         self.mailbox
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -355,14 +320,12 @@ impl Watcher {
         }
     }
 
-    pub fn snapshot(&mut self, d: Display, origin: f32) -> Option<Vec<Rect>> {
+    pub fn snapshot(&self, d: Display, origin: f32, previous: &[Rect]) -> Option<Vec<Rect>> {
         let buttons = self.buttons().filter_map(|r| project(d, origin, r));
-        if buttons.clone().eq(self.sent.iter().copied()) {
-            return None;
-        }
-        let result = buttons.collect();
-        self.sent = result;
-        Some(self.sent.clone())
+        buttons
+            .clone()
+            .ne(previous.iter().copied())
+            .then(|| buttons.collect())
     }
 }
 

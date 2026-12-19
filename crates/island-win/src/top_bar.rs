@@ -7,8 +7,7 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{
         GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetTopWindow, GetWindow,
         GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-        WINDOWINFO, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT,
+        WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     },
 };
 
@@ -42,12 +41,6 @@ fn is_top_bar_style(hwnd: HWND, ex: u32) -> bool {
     // SAFETY: GetWindowLongPtrW 仅只读查询 USER32 窗口基本样式位。
     is_top_bar_ex(ex)
         && (unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32) & WS_CAPTION.0 != WS_CAPTION.0
-        && !is_system_taskbar(hwnd)
-}
-
-pub(crate) fn is_top_bar_window(hwnd: HWND, info: WINDOWINFO) -> bool {
-    is_top_bar_ex(info.dwExStyle.0)
-        && !info.dwStyle.contains(WS_CAPTION)
         && !is_system_taskbar(hwnd)
 }
 

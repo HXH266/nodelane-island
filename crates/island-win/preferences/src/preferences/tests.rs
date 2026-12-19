@@ -1310,8 +1310,10 @@ fn environment() {
     click(&prefs, 1030., 450.);
     assert!(matches!(next(), Ok(Command::AutoHideDock(true))));
     click(&prefs, 1030., 512.);
+    assert!(matches!(next(), Ok(Command::AvoidCloseButtons(true))));
+    click(&prefs, 1030., 577.);
     assert!(matches!(next(), Ok(Command::ExpandOnHover(true))));
-    click(&prefs, 1030., 645.);
+    click(&prefs, 1030., 710.);
     assert!(matches!(
         next(),
         Ok(Command::WindowHide(WindowMode::Maximized, true))
@@ -1326,8 +1328,9 @@ fn environment() {
         });
         assert!(matches!(next(), Ok(Command::AllowApp(m, app, true)) if m == mode && app == name));
     }
+    shot(&prefs, "environment-avoidance");
     drive(&prefs, |p, _, cx| {
-        p.scroll.set_offset(point(px(0.), px(-190.)));
+        p.scroll.set_offset(point(px(0.), px(-255.)));
         cx.notify();
     });
     shot(&prefs, "environment-allowlists");

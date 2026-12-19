@@ -122,7 +122,8 @@ variants!(
     UpdateOnExit(installer, enabled),
     InstallUpdate(installer),
     MinimalThreshold(threshold),
-    AllowApp(mode, name, enabled)
+    AllowApp(mode, name, enabled),
+    AvoidCloseButtons(value)
 );
 variants!(Open, Config, Logs, State, Source(path));
 variants!(
@@ -161,6 +162,7 @@ record!(
     scale,
     minimal_threshold,
     auto_hide_dock,
+    avoid_close_buttons,
     expand_on_hover,
     reduced_motion,
     hide_policy,

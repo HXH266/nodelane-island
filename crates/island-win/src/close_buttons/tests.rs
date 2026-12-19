@@ -51,23 +51,26 @@ fn reproject_on_scale_change_and_clear_after_loss_once() {
         tabs: vec![rect(20, 4, 44, 28)],
         caption: Some(rect(100, 0, 240, 40)),
     });
-    assert_eq!(w.snapshot(d, 0.).unwrap().len(), 2);
-    assert!(w.snapshot(d, 0.).is_none());
-    w.viewport_changed();
-    assert_eq!(w.snapshot(d, 0.).unwrap().len(), 2);
+    let first = w.snapshot(d, 0., &[]).unwrap();
+    assert_eq!(first.len(), 2);
+    assert!(w.snapshot(d, 0., &first).is_none());
     d.scale = 2.;
+    let scaled = w.snapshot(d, 4800., &first).unwrap();
     assert_eq!(
-        w.snapshot(d, 4800.),
-        Some(vec![
+        scaled,
+        [
             Rect::new(4850., 0., 70., 20.),
             Rect::new(4810., 2., 12., 12.)
-        ])
+        ]
     );
     w.owners[0].tabs.clear();
-    assert_eq!(w.snapshot(d, 4800.).unwrap().len(), 1);
+    let last = w.snapshot(d, 4800., &scaled).unwrap();
+    assert_eq!(last.len(), 1);
+    // 只改变工作区时 Stage 仍有旧快照，最后一个按钮同时消失也要清空。
+    d.work.bottom -= 40;
     w.owners[0].caption = None;
-    assert_eq!(w.snapshot(d, 4800.), Some(vec![]));
-    assert!(w.snapshot(d, 4800.).is_none());
+    assert_eq!(w.snapshot(d, 4800., &last), Some(vec![]));
+    assert!(w.snapshot(d, 4800., &[]).is_none());
 }
 
 fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
@@ -322,16 +325,10 @@ fn clear_retires_pending_sources_and_stays_quiet_until_reactivated() {
         caption: Some(rect(950, 0, 1000, 32)),
         tabs: vec![rect(400, 4, 424, 28)],
     });
-    w.mailbox.lock().unwrap().request(vec![source]);
-    assert_eq!(w.snapshot(d, 0.).unwrap().len(), 2);
+    w.request(vec![source]);
+    assert_eq!(w.snapshot(d, 0., &[]).unwrap().len(), 2);
 
-    assert!(w.clear());
-    assert_eq!(w.handles().count(), 0);
-    assert!(w.mailbox.lock().unwrap().sources.is_empty());
-    assert!(!w.clear());
-
-    // An in-flight CHANGED post before clear() must not permanently latch `posted`.
-    w.mailbox.lock().unwrap().request(vec![source]);
+    // 关闭时仍在队列里的通知，不能挡住下次启用后的首份结果。
     let g1 = w.mailbox.lock().unwrap().generation;
     w.mailbox
         .lock()
@@ -339,10 +336,13 @@ fn clear_retires_pending_sources_and_stays_quiet_until_reactivated() {
         .publish(g1, source, vec![rect(400, 4, 424, 28)], || true);
     assert!(w.mailbox.lock().unwrap().posted);
     assert!(w.clear());
+    assert_eq!(w.handles().count(), 0);
+    assert!(w.mailbox.lock().unwrap().sources.is_empty());
     assert!(!w.mailbox.lock().unwrap().posted);
+    assert!(!w.clear());
 
     let mut posted_after_reactivate = false;
-    w.mailbox.lock().unwrap().request(vec![source]);
+    w.request(vec![source]);
     let g2 = w.mailbox.lock().unwrap().generation;
     w.mailbox
         .lock()

@@ -76,6 +76,7 @@ impl From<&crate::DiscoveryError> for ConfigDiagnostic {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GlobalPreferences {
     pub auto_hide_dock: bool,
+    pub avoid_close_buttons: bool,
     pub expand_on_hover: bool,
     pub monitor_policy: MonitorPolicy,
     pub dock_position: DockPosition,
@@ -330,6 +331,7 @@ impl Diagnostics {
         let mut catalog = self.catalog.write().expect("plugin catalog");
         catalog.globals = GlobalPreferences {
             auto_hide_dock: found.auto_hide_dock,
+            avoid_close_buttons: found.avoid_close_buttons,
             expand_on_hover: found.expand_on_hover,
             monitor_policy: found.monitor_policy,
             dock_position: found.dock_position,

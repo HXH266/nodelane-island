@@ -71,6 +71,7 @@ pub struct Discovery {
     /// Includes disabled plugins so their Settings and Channel policies remain available.
     pub plugins: Vec<PluginSpec>,
     pub auto_hide_dock: bool,
+    pub avoid_close_buttons: bool,
     pub expand_on_hover: bool,
     pub monitor_policy: MonitorPolicy,
     pub dock_position: DockPosition,
@@ -282,6 +283,7 @@ pub(crate) fn discover_watching(
     let found = Discovery {
         plugins: plugins.into_values().collect(),
         auto_hide_dock: config.auto_hide_dock,
+        avoid_close_buttons: config.avoid_close_buttons,
         expand_on_hover: config.expand_on_hover,
         monitor_policy: config.monitor_policy,
         dock_position: config.dock_position,

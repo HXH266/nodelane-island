@@ -96,35 +96,39 @@ fn invalid_hotkeys_report_the_field_and_leave_other_settings_and_plugins_live() 
 }
 
 #[test]
-fn auto_hide_and_hover_preferences_survive_unrelated_edits_until_reset() {
+fn dock_preferences_survive_unrelated_edits_until_reset() {
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let root = Temp::new();
     let config = root.0.join("config");
     write_entry(&config.join("plugins"), "p.lua", "p", "");
     let rt = Runtime::open(&root.0);
-    let applied = |auto_hide, hover| {
-        let inputs = rt.until(|i| matches!(i, Input::ExpandOnHover(v) if *v == hover));
+    let applied = |enabled| {
+        let inputs = rt.until(|i| matches!(i, Input::AvoidCloseButtons(v) if *v == enabled));
         assert!(
             inputs
                 .iter()
-                .any(|i| matches!(i, Input::AutoHideDock(v) if *v == auto_hide))
+                .any(|i| matches!(i, Input::AutoHideDock(v) if *v == enabled))
+        );
+        assert!(
+            inputs
+                .iter()
+                .any(|i| matches!(i, Input::ExpandOnHover(v) if *v == enabled))
         );
     };
-    applied(false, false);
+    applied(false);
     let file = config.join("config.toml");
-    let overrides = "auto_hide_dock=true\nexpand_on_hover=true";
+    let overrides = "auto_hide_dock=true\navoid_close_buttons=true\nexpand_on_hover=true";
     fs::write(&file, overrides).unwrap();
-    applied(true, true);
+    applied(true);
     fs::write(&file, format!("{overrides}\n[plugins.p]\npriority=32")).unwrap();
     let edit = rt
         .until(|i| matches!(i, Input::Configure(id, p) if &**id == "p" && p.priority == Some(32)));
-    assert!(
-        !edit
-            .iter()
-            .any(|i| matches!(i, Input::AutoHideDock(_) | Input::ExpandOnHover(_)))
-    );
+    assert!(!edit.iter().any(|i| matches!(
+        i,
+        Input::AutoHideDock(_) | Input::AvoidCloseButtons(_) | Input::ExpandOnHover(_)
+    )));
     fs::write(&file, "[plugins.p]\npriority=32").unwrap();
-    applied(false, false);
+    applied(false);
 }
 
 #[test]

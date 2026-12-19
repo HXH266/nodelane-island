@@ -323,9 +323,6 @@ impl App {
             self.region = InputRegion::default();
             self.redraw = true;
         }
-        if let Some(watcher) = &mut self.close_buttons {
-            watcher.viewport_changed();
-        }
         if moved || layout_changed {
             self.sample_foreground_with(now, None, bars.as_deref());
             self.update_region()?;
@@ -384,32 +381,32 @@ impl App {
     }
 
     fn sync_close_buttons(&mut self, now: Duration, refresh: bool) {
-        let Some(watcher) = &mut self.close_buttons else {
+        let Some(foreground) = &self.foreground else {
             return;
         };
-        if !refresh {
-            watcher.receive();
-        }
-        if self.stage.committed_dock_position().edge() != island_core::DockEdge::Top {
-            if watcher.clear() {
-                if let Some(foreground) = &self.foreground {
-                    foreground.track_buttons(std::iter::empty());
-                }
-                self.stage.handle(Input::CloseButtons(Vec::new()), now);
+        let Some(previous) = self.stage.tracked_close_buttons() else {
+            if let Some(watcher) = &mut self.close_buttons
+                && watcher.clear()
+            {
+                foreground.track_buttons(std::iter::empty());
             }
             return;
-        }
+        };
+        // 首次需要时才启动 MTA；换屏或暂时停用只撤销订阅，复用同一线程。
+        let watcher = self
+            .close_buttons
+            .get_or_insert_with(|| close_buttons::Watcher::start(self.render_window.0));
         if refresh {
             watcher.refresh(self.display);
-            if let Some(foreground) = &self.foreground {
-                foreground.track_buttons(watcher.handles());
-            }
+            foreground.track_buttons(watcher.handles());
+        } else {
+            watcher.receive();
         }
         let origin = self
             .desktop
             .as_ref()
             .map_or(0., |d| d.dock(self.display).monitor.x);
-        if let Some(buttons) = watcher.snapshot(self.display, origin) {
+        if let Some(buttons) = watcher.snapshot(self.display, origin, previous) {
             self.stage.handle(Input::CloseButtons(buttons), now);
         }
     }
@@ -599,8 +596,6 @@ impl App {
             return Ok(false);
         }
         let was_concealed = self.stage.concealed();
-        let was_top_dock =
-            self.stage.committed_dock_position().edge() == island_core::DockEdge::Top;
         let mut inputs = std::mem::take(&mut self.inputs);
         rx.batch(&mut inputs)?;
         for input in inputs.drain(..) {
@@ -616,6 +611,11 @@ impl App {
                     }
                 }
                 Message::Input(Input::Scale(scale)) => self.set_scale(scale, now)?,
+                Message::Input(input @ (Input::AvoidCloseButtons(_) | Input::DockPosition(_))) => {
+                    // 同批关闭再开启也要撤销旧订阅、重取当前窗口。
+                    self.stage.handle(input, now);
+                    self.sync_close_buttons(now, true);
+                }
                 Message::Input(Input::Hotkey(config)) => {
                     self.configure_hotkey(config, rx);
                 }
@@ -639,6 +639,7 @@ impl App {
             self.follow_monitor(now)?;
         }
         self.inputs = inputs;
+        let edge = self.stage.committed_dock_position().edge();
         let mut cursor_moved = false;
         let mut msg = MSG::default();
         for i in 0..=WINDOW_BATCH {
@@ -763,7 +764,7 @@ impl App {
         self.follow_monitor(now)?;
         self.sync_hook(now)?;
         let position = self.stage.committed_dock_position();
-        if (position.edge() == island_core::DockEdge::Top) != was_top_dock {
+        if position.edge() != edge {
             self.sync_close_buttons(now, true);
         }
         if let Some(w) = &self.taskbar {
@@ -1619,7 +1620,6 @@ pub fn run<F: FnMut(StageEvent)>(
             })
             .ok();
         app.foreground = Some(foreground::Watcher::start()?);
-        app.close_buttons = Some(close_buttons::Watcher::start(app.render_window.0));
         let bars = app.sync_top_bars(Duration::ZERO);
         app.sample_foreground_with(Duration::ZERO, None, Some(&bars));
     }

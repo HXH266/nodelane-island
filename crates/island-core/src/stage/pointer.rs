@@ -36,12 +36,15 @@ impl<M: TextMeasurer> Stage<M> {
         !self.menu_open() && !self.navigating() && !self.pointer_captured() && !self.dock_required()
     }
 
+    pub(super) fn over_dock(&self) -> bool {
+        self.hover
+            .as_ref()
+            .is_some_and(|h| h.blob.moves_with(Anchor::Dock))
+    }
+
     pub(super) fn schedule_dock(&mut self) {
         let can_hide = !self.dock_bar && self.can_hide_dock();
-        let over_dock = self
-            .hover
-            .as_ref()
-            .is_some_and(|h| h.blob.moves_with(Anchor::Dock));
+        let over_dock = self.over_dock();
         // 恢复边距后，停在屏幕边缘的指针会落在轮廓外。保留该点跨过系统离开消息，
         // 防止黑条再次扫到同一像素时循环唤出；移动到黑条内其他位置即可恢复。
         if can_hide && self.cursor.is_some() {
@@ -431,7 +434,7 @@ impl<M: TextMeasurer> Stage<M> {
         match self.dwell_action() {
             Some(DwellAction::Reveal) => {
                 self.dock_bar = false;
-                self.avoidance.hold_reveal();
+                self.avoidance.reveal_hold = true;
                 self.sync(None);
             }
             Some(DwellAction::Preview) => self.update_density(true),
@@ -523,7 +526,7 @@ impl<M: TextMeasurer> Stage<M> {
     pub(super) fn leave(&mut self) {
         if self.hover.is_some() {
             self.dock_exit_point = None;
-            self.avoidance.clear_reveal();
+            self.avoidance.reveal_hold = false;
         }
         self.cursor = None;
         self.last_pointer_input = None;

@@ -4,19 +4,12 @@ use crate::TOP_MARGIN;
 const GAP: f32 = 6.;
 const RETURN_DELAY: Duration = Duration::from_secs(1);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Destination {
-    Right(f32),
-    Down(f32),
-}
-
-/// 只记临时落点，不改 DockPosition。横移固定左端，向下避让固定右端，
-/// 因此短文本换成长文本时，靠近关闭按钮的一端不会来回移动。
+/// 临时落点只记录左上角，不改写 DockPosition。
 #[derive(Default)]
 pub(super) struct Avoidance {
     buttons: Vec<Rect>,
-    destination: Option<Destination>,
-    reveal_hold: bool,
+    pub(super) destination: Option<Point>,
+    pub(super) reveal_hold: bool,
     pub(super) return_at: Option<Duration>,
 }
 
@@ -39,35 +32,6 @@ impl Avoidance {
         self.return_at = None;
     }
 
-    pub(super) fn hold_reveal(&mut self) {
-        self.reveal_hold = true;
-    }
-
-    pub(super) fn clear_reveal(&mut self) {
-        self.reveal_hold = false;
-    }
-
-    pub(super) fn place(&self, home: Rect, viewport: Viewport) -> Rect {
-        let size = Size::new(home.width, home.height);
-        match self.destination {
-            None => home,
-            Some(Destination::Right(x)) => {
-                let mut rect = viewport.fit_rect(x, home.y, size);
-                rect.y = home.y;
-                rect
-            }
-            Some(Destination::Down(y)) => {
-                let x = viewport.work.right() - TOP_MARGIN - home.width;
-                let mut rect = viewport.fit_rect(x, y, size);
-                rect.y = y.clamp(
-                    home.y,
-                    (viewport.work.bottom() - TOP_MARGIN - home.height).max(home.y),
-                );
-                rect
-            }
-        }
-    }
-
     fn blocker(&self, r: Rect) -> Option<&Rect> {
         self.buttons.iter().find(|b| {
             r.x < b.right() + GAP
@@ -77,52 +41,56 @@ impl Avoidance {
         })
     }
 
-    fn escape(&self, mut r: Rect, work: Rect) -> Option<Destination> {
-        let right = work.right() - TOP_MARGIN - r.width;
-        let bottom = work.bottom() - TOP_MARGIN - r.height;
-        if right < work.x + TOP_MARGIN || bottom < r.y {
-            return None;
-        }
-        // 每次跨过一个阻挡区间；跳过的区间内不存在可用落点，快照无需排序。
-        while let Some(b) = self.blocker(r) {
-            if b.right() + GAP > right {
-                r.x = right;
-                while let Some(b) = self.blocker(r) {
-                    r.y = b.bottom() + GAP;
-                    if r.y > bottom {
-                        return None;
-                    }
-                }
-                return Some(Destination::Down(r.y));
+    fn escape(&self, home: Rect, work: Rect) -> Option<Point> {
+        let right = work.right() - home.width - TOP_MARGIN;
+        let bottom = work.bottom() - home.height - TOP_MARGIN;
+        let mut r = home;
+        while r.y <= bottom {
+            r.x = home.x;
+            let mut next_y = f32::INFINITY;
+            while r.x <= right {
+                let Some(b) = self.blocker(r) else {
+                    return Some(Point::new(r.x, r.y));
+                };
+                // 本行被挡满时，最先越过的按钮下沿才可能打开空位。
+                next_y = next_y.min(b.bottom() + GAP);
+                r.x = b.right() + GAP;
             }
-            r.x = b.right() + GAP;
+            r.y = next_y;
         }
-        Some(Destination::Right(r.x))
+        None
     }
 }
 
 impl<M: TextMeasurer> Stage<M> {
+    /// None 表示暂停采集；启用时直接用布局持有的快照去重，拖动预览不切换订阅。
+    pub fn tracked_close_buttons(&self) -> Option<&[Rect]> {
+        (self.avoid_close_buttons
+            && self.committed_dock_position().edge() == DockEdge::Top
+            && !self.has_top_bar(self.viewport))
+        .then_some(&self.avoidance.buttons)
+    }
+
     /// 在布局或交互状态改变后检查目标尺寸，不跟踪插值中的轮廓或指针位置。
     pub(super) fn review_avoidance(&mut self, due: bool) {
-        if self.dock_position.edge() != DockEdge::Top || self.dock_bar {
+        let state = &self.avoidance;
+        if state.destination.is_none() && state.buttons.is_empty() && !state.reveal_hold {
+            return;
+        }
+        if self.tracked_close_buttons().is_none() {
+            self.avoidance.buttons.clear();
+            self.avoidance.reveal_hold = false;
+            self.set_destination(None);
+            return;
+        }
+        if self.dock_bar {
             self.avoidance.reset_position();
             return;
         }
         if !self.can_hide_dock() {
-            self.avoidance.clear_reveal();
+            self.avoidance.reveal_hold = false;
         }
-        let state = &self.avoidance;
-        if state.destination.is_none() && state.buttons.is_empty() {
-            return;
-        }
-        if self.preview.is_some()
-            || !self.dock_can_switch()
-            || self.editing()
-            || self
-                .hover
-                .as_ref()
-                .is_some_and(|h| h.blob.moves_with(Anchor::Dock))
-        {
+        if self.preview.is_some() || !self.dock_can_switch() || self.editing() || self.over_dock() {
             self.avoidance.return_at = None;
             return;
         }
@@ -131,12 +99,12 @@ impl<M: TextMeasurer> Stage<M> {
             return;
         };
         let size = Size::new(target.rect.width, target.rect.height);
-        let home = self.dock_position_rect(self.dock_position, self.viewport, size);
+        let home = self.dock_position.rect(self.viewport, size);
         if self
             .cursor
             .is_some_and(|p| !home.outset(TOP_MARGIN).contains(p.x, p.y))
         {
-            self.avoidance.clear_reveal();
+            self.avoidance.reveal_hold = false;
         }
         if self.avoidance.reveal_hold {
             self.avoidance.return_at = None;
@@ -155,6 +123,10 @@ impl<M: TextMeasurer> Stage<M> {
         } else {
             None
         };
+        self.set_destination(next);
+    }
+
+    fn set_destination(&mut self, next: Option<Point>) {
         self.avoidance.return_at = None;
         if self.avoidance.destination != next {
             self.avoidance.destination = next;

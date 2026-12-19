@@ -412,6 +412,7 @@ fn malformed_global_configuration_reports_its_path() {
     for invalid in [
         "auto_hide_dock = 'true'",
         "expand_on_hover = 'true'",
+        "avoid_close_buttons = 'true'",
         "monitor_policy = 1",
         "dock_position = 'right:10001'",
         "dock_position = 'side:3500'",

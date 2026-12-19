@@ -323,6 +323,7 @@ fn supervise(
         reload_plugins: BTreeSet::new(),
         generation: 0,
         auto_hide_dock: None,
+        avoid_close_buttons: None,
         expand_on_hover: None,
         monitor_policy: None,
         dock_position: None,
@@ -353,6 +354,7 @@ struct Coordinator {
     reload_plugins: BTreeSet<Arc<str>>,
     generation: u64,
     auto_hide_dock: Option<bool>,
+    avoid_close_buttons: Option<bool>,
     expand_on_hover: Option<bool>,
     monitor_policy: Option<MonitorPolicy>,
     dock_position: Option<DockPosition>,
@@ -562,6 +564,12 @@ impl Coordinator {
         // 同时改动多项时，用新动效和隐藏策略决定 Dock 是否直接落位。
         if self.dock_position.replace(found.dock_position) != Some(found.dock_position) {
             out.control(Input::DockPosition(found.dock_position));
+        }
+        // 先恢复停靠边，避免在非顶边启动时短暂开启按钮采集。
+        if self.avoid_close_buttons.replace(found.avoid_close_buttons)
+            != Some(found.avoid_close_buttons)
+        {
+            out.control(Input::AvoidCloseButtons(found.avoid_close_buttons));
         }
         if self.minimal_threshold.replace(found.minimal_threshold) != Some(found.minimal_threshold)
         {

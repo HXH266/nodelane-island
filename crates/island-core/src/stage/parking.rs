@@ -82,6 +82,10 @@ impl<M: TextMeasurer> Stage<M> {
         let was_active = self.dock_position.edge() == DockEdge::Top
             && self.has_top_bar(self.anchor_viewport(Anchor::Dock));
         self.top_bars = bars;
+        // 即使预览在另一条边，原屏贴顶也要丢弃旧坐标，避免取消拖动时复用。
+        if self.tracked_close_buttons().is_none() {
+            self.avoidance = Default::default();
+        }
         if self.dock_drag.is_some()
             && let Some(p) = self.cursor
         {
@@ -90,7 +94,6 @@ impl<M: TextMeasurer> Stage<M> {
         let active = self.dock_position.edge() == DockEdge::Top
             && self.has_top_bar(self.anchor_viewport(Anchor::Dock));
         if active != was_active {
-            self.avoidance.reset_position();
             self.retry_displaced();
             self.sync_parking();
             self.snap_to_viewport(Some(Anchor::Dock));
@@ -112,15 +115,13 @@ impl<M: TextMeasurer> Stage<M> {
 
     pub(super) fn dock_rect(&self, viewport: Viewport, size: Size) -> Rect {
         let Some(slot) = self.taskbar_slot().filter(|r| size.width <= r.width) else {
-            let home = self.dock_position_rect(self.dock_position, viewport, size);
-            return if self.dock_position.edge() == DockEdge::Top
+            if !self.dock_bar
                 && self.dock_drag.is_none()
-                && !self.dock_bar
+                && let Some(p) = self.avoidance.destination
             {
-                self.avoidance.place(home, viewport)
-            } else {
-                home
-            };
+                return viewport.fit_rect(p.x, p.y, size);
+            }
+            return self.dock_position_rect(self.dock_position, viewport, size);
         };
         let x = if self.dock_position == DockPosition::TaskbarLeft {
             slot.x
