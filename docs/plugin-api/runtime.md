@@ -53,7 +53,7 @@ island.on("unload", function() check:cancel() end)
 
 - 同批旧代共享 1 秒退出期限，退出即交接，超时放弃旧线程。
 - 热重载时，仍活跃的 Activity 从首次失去发布者起保留 1 秒。新代用同一 `id` 接管；连续重载不续期。`act:finish()` 立即结束。
-- 停用或删除插件会结束其所有发布。换代时[临时岛](publication.md#transient)直接关闭，待阅记录随旧代清除。
+- 停用或删除插件会结束其所有发布。换代时[临时岛](publication.md#transient)直接关闭。
 - 受管插件启动时检查更新，默认开启[同签自动更新](../design/updates-and-store.md#插件安装与更新)，支持逐项或批量手动更新。安装记录原子替换前失败，旧版继续运行；替换后立即重载，保留停用和 Safe Mode 状态。新版初始化失败仍保留新版。
 
 ## 失败后如何恢复

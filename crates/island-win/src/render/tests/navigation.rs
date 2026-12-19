@@ -5,7 +5,6 @@ use island_core::{
 use std::path::Path;
 
 mod background;
-mod inbox;
 mod pixel_grid;
 mod scroll;
 mod selector;

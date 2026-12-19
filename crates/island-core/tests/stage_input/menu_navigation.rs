@@ -791,3 +791,106 @@ fn navigation_preflight_requires_a_visible_target_and_an_available_pointer() {
     h.input(Input::Hidden(true));
     assert!(!h.stage.can_navigate());
 }
+
+#[test]
+fn side_peek_alert_faces_inward_and_dismisses_on_click() {
+    let mut h = Host::new(false);
+    h.input(Input::DockPosition(island_core::DockPosition::RightCenter));
+    h.upsert(snapshot("resident", 1));
+    h.input(with_peek(PluginPolicy::default()));
+    h.ticks(180);
+    h.input(alert("peek", "brief"));
+    h.ticks(180);
+    let card = h.blob(&CARD).contour.rect();
+    near(card.height, 34.);
+    near(card.right(), h.blob(&DOCK).contour.rect().x - 6.);
+    h.input(left_down(card.midpoint()));
+    h.upsert(snapshot("resident", 1));
+    h.input(Input::Up(card.midpoint()));
+    assert!(
+        !h.stage
+            .arbiter()
+            .decision()
+            .dock
+            .iter()
+            .any(|o| matches!(o, Owner::Alert(_)))
+    );
+}
+
+#[test]
+fn host_receives_one_receipt_only_after_visible_ink() {
+    let mut h = Host::new(false);
+    let mut a = AlertSnapshot::new(
+        ActivityId::new(HOST_ALERT_CHANNEL, "reused"),
+        snapshot("sample", 0).views,
+    );
+    a.channel = HOST_ALERT_CHANNEL.into();
+    a.duration = Some(Duration::from_millis(750));
+    a.views.expanded.center = Some(View::text("更新", TextStyle::Title));
+    h.input(Input::Hidden(true));
+    h.input(Input::Command(HostCommand::Alert(Box::new(a.clone()))));
+    h.ticks(60);
+    h.input(Input::Hidden(false));
+    h.input(Input::Command(HostCommand::Alert(Box::new(a))));
+    assert!(
+        !h.stage
+            .drain_events()
+            .any(|e| matches!(e, StageEvent::HostAlertShown(_)))
+    );
+    h.ticks(100);
+    let mut receipts = h.stage.drain_events().filter_map(|e| match e {
+        StageEvent::HostAlertShown(id) => Some(id),
+        _ => None,
+    });
+    assert_eq!(receipts.next().as_deref(), Some("reused"));
+    assert!(receipts.next().is_none());
+}
+
+#[test]
+fn control_commits_keep_the_alert_live() {
+    use island_core::view::{SegmentedOption, ViewKind};
+    for control in [
+        View::toggle(false, None),
+        View::slider(0.1, None),
+        View::new(ViewKind::Segmented {
+            value: "a".into(),
+            options: ["a", "b"]
+                .map(|key| SegmentedOption {
+                    key: key.into(),
+                    label: key.into(),
+                    disabled: false,
+                })
+                .into(),
+            color: None,
+            generation: 1,
+        }),
+    ] {
+        let mut h = Host::new(false);
+        let mut a = AlertSnapshot::new(
+            ActivityId::new("test", "reused"),
+            snapshot("sample", 0).views,
+        );
+        a.duration = Some(Duration::from_millis(750));
+        a.views.expanded.center = Some(View::text("interactive", TextStyle::Title));
+        a.views.expanded.bottom = Some(control.key("adjust"));
+        h.input(Input::Command(HostCommand::Alert(Box::new(a.clone()))));
+        h.ticks(75);
+        let mut point = None;
+        h.stage.draw_commands(|c| {
+            if c.interactive
+                && matches!(
+                    c.paint,
+                    Paint::Slider(_) | Paint::Toggle(_) | Paint::Choice(_)
+                )
+            {
+                point = Some(c.rect.midpoint());
+            }
+        });
+        h.click(point.unwrap());
+        assert!(h.stage.drain_events().any(|e| matches!(
+            e,
+            StageEvent::SliderCommit { .. } | StageEvent::Click { .. }
+        )));
+        assert!(h.stage.arbiter().alert(&a.id).is_some());
+    }
+}

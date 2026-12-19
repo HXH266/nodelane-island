@@ -169,7 +169,6 @@ impl<M: TextMeasurer> Stage<M> {
             };
         vec![Target {
             id,
-            stack_depth: 0,
             radius,
             rect,
             origin: Some(start),

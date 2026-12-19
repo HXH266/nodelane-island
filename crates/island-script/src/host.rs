@@ -560,7 +560,7 @@ impl PluginRouter {
     pub fn route(&self, event: StageEvent) -> bool {
         let control = |owner: &Owner| match owner {
             Owner::Activity(id) | Owner::Alert(id) => self.sender(&id.plugin),
-            Owner::Overflow(_) | Owner::Inbox => None,
+            Owner::Overflow(_) => None,
         };
         let (sender, event) = match event {
             // 看门狗的 Alert id 只含代次和序号；按钮 Key 固定指向出错插件，换代后仍可定位。

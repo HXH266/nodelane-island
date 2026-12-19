@@ -20,8 +20,6 @@ mod avoidance;
 mod button;
 #[path = "stage_input/edges.rs"]
 mod edges;
-#[path = "stage_input/inbox.rs"]
-mod inbox;
 #[path = "stage_input/menu_navigation.rs"]
 mod menu_navigation;
 #[path = "stage_input/pager.rs"]

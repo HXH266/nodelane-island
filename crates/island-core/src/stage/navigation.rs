@@ -111,7 +111,7 @@ impl<M: TextMeasurer> Stage<M> {
                 return Some((contour, None));
             }
             // 目标布局只能预定位焦点环；开关可能正在换 Key，须等待当前墨迹可交互。
-            if !allow_pending || hit.toggle.is_some() || hit.owner == Some(Owner::Inbox) {
+            if !allow_pending || hit.toggle.is_some() {
                 return None;
             }
             let layout = &self
@@ -323,9 +323,6 @@ impl<M: TextMeasurer> Stage<M> {
                 Some(format!("打开{}提醒", self.arbiter.plugin_name(&id.plugin)).into())
             }
             (BlobId::Anchor(Anchor::Dock), Some(Owner::Overflow(_)), _) => Some("更多活动".into()),
-            (BlobId::Anchor(Anchor::Dock), Some(Owner::Inbox), _) => {
-                Some(format!("待阅提醒，{} 条", self.arbiter.inbox.len()).into())
-            }
             (BlobId::Anchor(Anchor::More(row)), Some(owner), Some(more)) => {
                 self.arbiter.channel(owner).map(|(id, _)| {
                     let index = more.top + usize::from(row) + 1;
@@ -547,9 +544,7 @@ impl<M: TextMeasurer> Stage<M> {
             | NavigationKey::PageUp
             | NavigationKey::PageDown => {
                 let down = matches!(key, NavigationKey::Down | NavigationKey::PageDown);
-                if self.inbox_open() {
-                    self.scroll_inbox(down);
-                } else if self.has_pages() {
+                if self.has_pages() {
                     self.turn_page(down);
                 } else {
                     self.scroll_by(

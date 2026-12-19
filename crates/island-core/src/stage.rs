@@ -3,7 +3,6 @@
 mod avoidance;
 mod button;
 mod composition;
-mod inbox;
 mod menu;
 mod navigation;
 mod pager;
@@ -406,7 +405,6 @@ struct SegmentPlan {
 #[derive(PartialEq)]
 struct Target {
     id: BlobId,
-    stack_depth: u8,
     segments: Vec<SegmentPlan>,
     rect: Rect,
     radius: f32,
@@ -471,7 +469,6 @@ pub struct Stage<M> {
     drag: Option<Drag>,
     dock_drag: Option<DockDrag>,
     menu: Option<Menu>,
-    inbox: inbox::Inbox,
     selector: Option<Selector>,
     navigation: Option<Navigation>,
     editor: Option<(Hit, Option<Point>)>,
@@ -547,7 +544,6 @@ impl<M: TextMeasurer> Stage<M> {
             drag: None,
             dock_drag: None,
             menu: None,
-            inbox: inbox::Inbox::default(),
             selector: None,
             navigation: None,
             editor: None,
@@ -608,7 +604,7 @@ impl<M: TextMeasurer> Stage<M> {
     /// 鼠标操作不激活输入窗，只向前台借用 Esc 取消当前交互。
     pub fn needs_escape(&self) -> bool {
         self.is_transient() && !self.arbiter.decision().dock.is_empty()
-            || (self.more_open() || self.inbox_open()) && !self.navigating() && !self.menu_open()
+            || self.more_open() && !self.navigating() && !self.menu_open()
             || self.slider.is_some()
             || self.turning_page()
             || self.holding_pointer()
@@ -866,7 +862,7 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Input::BeginNavigation => self.begin_navigation(),
             Input::EndNavigation => {
-                if self.navigating() || self.menu_open() || self.inbox_open() {
+                if self.navigating() || self.menu_open() {
                     self.exit_interaction();
                     self.close_user_expansion();
                 }
@@ -875,10 +871,6 @@ impl<M: TextMeasurer> Stage<M> {
                 if self.dock_drag.is_some() =>
             {
                 self.release(false);
-            }
-            Input::CancelInteraction | Input::Key(NavigationKey::Escape) if self.inbox_open() => {
-                self.exit_interaction();
-                self.close();
             }
             Input::CancelInteraction => self.exit_interaction(),
             Input::Key(key) => self.navigation_key(key, at),
@@ -951,7 +943,7 @@ impl<M: TextMeasurer> Stage<M> {
                     && self.arbiter.allows_anchor_click()
                     && let Some(blob) = self.hover.as_ref().map(|h| h.blob)
                     && !(self.dock_bar && blob.dock())
-                    && (matches!(blob, BlobId::Anchor(_)) || self.inbox_open() || self.has_pages())
+                    && (matches!(blob, BlobId::Anchor(_)) || self.has_pages())
                 {
                     // 展开体只吞掉落在自身的滚轮。先节流再累积，避免被忽略的半格抵消下一格。
                     self.wheel_delta += i64::from(delta);
@@ -963,11 +955,7 @@ impl<M: TextMeasurer> Stage<M> {
                             BlobId::Anchor(anchor) => self.rotate(anchor, reverse),
                             BlobId::Expanded(_) => {
                                 self.wheel_at = now.saturating_add(WHEEL_INTERVAL);
-                                if self.inbox_open() {
-                                    self.scroll_inbox(reverse);
-                                } else {
-                                    self.turn_page(reverse);
-                                }
+                                self.turn_page(reverse);
                             }
                         }
                     }
@@ -1427,7 +1415,7 @@ impl<M: TextMeasurer> Stage<M> {
             }
         }
         self.rebuild_frame(dt);
-        self.record_alert_frame();
+        self.record_host_alert();
         for b in &mut self.bodies {
             b.dirty = false;
         }
@@ -1443,5 +1431,39 @@ impl<M: TextMeasurer> Stage<M> {
         }
         self.flush_canvas_hover();
         true
+    }
+
+    fn record_host_alert(&mut self) {
+        if self.preview.is_some()
+            || !matches!(
+                &self.arbiter.decision().expanded,
+                Some(Owner::Alert(id)) if id.plugin.as_ref() == HOST_ALERT_CHANNEL
+            )
+        {
+            return;
+        }
+        const CARD: BlobId = BlobId::Expanded(Anchor::Dock);
+        let Some(slot) = self
+            .last_targets
+            .iter()
+            .find(|t| t.id == CARD)
+            .and_then(|t| t.segments.first())
+        else {
+            return;
+        };
+        let Some(body) = self.bodies.iter().find(|b| b.id == CARD) else {
+            return;
+        };
+        if let Some(id) = self.arbiter.record_host_alert(|| {
+            let mut visible = false;
+            self.content.draw(body, self.reduced, |c| {
+                visible |= *c.owner == slot.owner
+                    && (c.interactive || c.blocks_input)
+                    && body.contour(self.reduced).sdf(c.rect.midpoint()) <= 0.;
+            });
+            visible
+        }) {
+            self.events.push(StageEvent::HostAlertShown(id));
+        }
     }
 }

@@ -66,7 +66,7 @@
 
 ![岛与环境的显示设置：停靠区位置、缩放、自动隐藏、全屏和最大化应用白名单](docs/images/preferences.webp)
 
-点击停靠区的三点，在「[更多](docs/design/visual-and-motion.md#31-dock-按需唤出与更多)」逐行查看隐藏的活动。「[待阅](docs/design/visual-and-motion.md#32-待阅)」收纳本次运行中未经操作就超时的横幅和强提醒。
+点击停靠区的三点，在「[更多](docs/design/visual-and-motion.md#31-dock-按需唤出与更多)」逐行查看隐藏的活动。
 
 ## 安装与更新插件
 

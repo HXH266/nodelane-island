@@ -1013,46 +1013,6 @@ fn coincident_top_edges_in_a_short_work_area_show_only_the_upper_accent_stroke()
 }
 
 #[test]
-fn decorative_arcs_stay_behind_the_expansion_and_outside_its_hits() -> Result<()> {
-    let mut d = Desktop::new(2., false)?;
-    let mut views = ActivityViews::default();
-    views.expanded.size = island_core::activity::ExpandedSize::S;
-    d.activity("front", 1, views);
-    d.settle();
-    d.open();
-    d.settle();
-    d.gpu.draw(&d.stage, None)?;
-    // 只改变装饰层数，使用同一条交换链和同一份前景内容检查背弧。
-    let mut frame = Frame {
-        blobs: d.stage.frame().blobs.clone(),
-        clusters: d.stage.frame().clusters.clone(),
-    };
-    let i = frame
-        .blobs
-        .iter()
-        .position(|b| b.id == BlobId::Expanded(Anchor::Dock))
-        .unwrap();
-    let r = frame.blobs[i].contour.rect();
-    let sample = |y| Point::new(r.midpoint().x, r.bottom() + y);
-    let surface = d.gpu.order[0];
-    let origin = d.gpu.pool[surface].offset.unwrap();
-    for (depth, reveal) in [(1, 1.), (2, 0.5), (2, 1.)] {
-        frame.blobs[i].stack_depth = depth;
-        frame.blobs[i].stack_reveal = reveal;
-        let c = Constants::from_cluster(&frame, &frame.clusters[0], d.scale, origin, &d.stage);
-        d.gpu.paint(&d.stage, 0, surface, &c, origin, None)?;
-        let image = d.gpu.capture(d.extent)?;
-        let bottom = 6. * f32::from(depth) * reveal;
-        assert!(frame.hit(sample(bottom - 2.5)).is_none());
-        assert_eq!(d.pixel(&image, sample(bottom - 2.5)), [0, 0, 0, 255]);
-        assert!(d.pixel(&image, sample(bottom + 1.))[3] < 255);
-        let rim = d.pixel(&image, sample(bottom - 0.5));
-        assert!((20..=22).contains(&rim[0]), "{rim:?}");
-    }
-    Ok(())
-}
-
-#[test]
 fn bridge_blends_prominent_stroke_and_opacity_with_the_same_smooth_min_weight() -> Result<()> {
     let mut d = Desktop::new(2., false)?;
     d.activity("first", 1, blank_anchor());

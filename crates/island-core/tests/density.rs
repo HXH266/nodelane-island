@@ -812,7 +812,6 @@ fn dock_selector_combines_only_folded_and_on_demand_members_and_wheel_continues_
                 }
                 let bounds = b.contour.rect();
                 assert!(bounds.x >= 8. && bounds.right() <= 224.);
-                assert_eq!(b.stack_depth, 0);
                 Some((b.owner.clone().unwrap(), bounds.midpoint()))
             })
             .collect();

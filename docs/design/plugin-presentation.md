@@ -38,4 +38,4 @@
 
 动作 Key 标识**对象和操作**，例如 `map:pause` 与 `map:resume`。异步操作先显示「正在暂停」，禁用冲突动作，收到结果再显示「已暂停」。回调核对当前对象与请求轮次。失败说明原因，有可行的下一步才提供动作。移除数据等有损操作先说明后果；关闭提醒或收起展开体不代替业务确认。
 
-持续状态用 Activity，发生变化用 Alert。同一事实用稳定 ID 更新，失效时撤回。Alert 按[所属等级](../adr/0008-display-model-channels-attached-expansion.md)停留，待阅只保留只读内容，重要操作留在 Activity 或来源应用。就近响应用户操作用 [Transient](../plugin-api/publication.md#transient)，Compact 用短词或符号标明动作，点按后原地展开。预览与发布共用构建函数，只替换数据。
+持续状态用 Activity，发生变化用 Alert。同一事实用稳定 ID 更新，失效时撤回。Alert 按[所属等级](../adr/0008-display-model-channels-attached-expansion.md)停留，重要操作留在 Activity 或来源应用。就近响应用户操作用 [Transient](../plugin-api/publication.md#transient)，Compact 用短词或符号标明动作，点按后原地展开。预览与发布共用构建函数，只替换数据。

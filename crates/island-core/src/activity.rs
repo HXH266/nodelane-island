@@ -24,7 +24,7 @@ pub const ON_DEMAND_LEAVE_DELAY: Duration = Duration::from_millis(3000);
 pub const DEFAULT_ACTIVITY_CHANNEL: &str = "default";
 /// Name of the implicit Alert Channel of plugins that declare none (`level = "banner"`).
 pub const DEFAULT_ALERT_CHANNEL: &str = "alert";
-/// 偏好试发共用真实渠道策略，但不进入待阅。
+/// 偏好试发共用真实渠道策略，使用独立前缀隔离业务 Alert 身份与回调。
 pub const PREVIEW_ALERT_PREFIX: &str = "\0island/preview/";
 /// Reserved Alert Channel used by the host itself (plugin error, watchdog, Safe Mode).
 pub const HOST_ALERT_CHANNEL: &str = "host";

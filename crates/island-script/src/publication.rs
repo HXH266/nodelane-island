@@ -415,7 +415,7 @@ impl Publications {
                 };
                 alert.actions.get(node, path, action, prominent)
             }),
-            Owner::Overflow(_) | Owner::Inbox => None,
+            Owner::Overflow(_) => None,
         };
         let Some(callback) = callback else {
             return Ok(());

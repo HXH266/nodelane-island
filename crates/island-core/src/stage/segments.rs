@@ -203,27 +203,11 @@ impl<M: TextMeasurer> Stage<M> {
         } else {
             (work.width, viewport.dock_limit())
         };
-        // 待阅不参与轮换或折叠，精简和折叠两种预算都要给它留位。
-        let entry = self.inbox_entry(anchor).map(|layout| SegmentPlan {
-            owner: Owner::Inbox,
-            form: if side {
-                Form::vertical(layout.size.height)
-            } else {
-                Form::segment(false, true, layout.size.width)
-            },
-            layout,
-            accent: Color::ACCENT_DEFAULT,
-            rect: Rect::default(),
-        });
-        let extra = entry.as_ref().map_or(0., |e| e.length() + 4.);
         let threshold = self
             .minimal_threshold
             .percent()
             .map_or(limit, |p| limit.min(span * f32::from(p) / 100.));
-        let budget = CapsuleBudget {
-            threshold: threshold - extra,
-            limit: limit - extra,
-        };
+        let budget = CapsuleBudget { threshold, limit };
         // 三点紧跟按需项；展开正文时移除入口，避免妨碍锚点吸收。
         let selector = if anchor == Anchor::Dock
             && self.arbiter.allows_anchor_click()
@@ -243,7 +227,7 @@ impl<M: TextMeasurer> Stage<M> {
                 .drag
                 .as_ref()
                 .is_some_and(|d| anchor == Anchor::Detached(d.id) && d.minimal);
-        let (mut plans, size) = if !side && owners.len() == 1 {
+        if !side && owners.len() == 1 {
             self.single_compact(
                 owners.pop().expect("单个单元"),
                 expanded,
@@ -260,9 +244,7 @@ impl<M: TextMeasurer> Stage<M> {
                         .as_ref()
                         .is_some_and(|(id, _)| *id == BlobId::Anchor(anchor))
             });
-            let mut plans = Vec::with_capacity(
-                owners.len() + usize::from(selector.is_some()) + usize::from(entry.is_some()),
-            );
+            let mut plans = Vec::with_capacity(owners.len() + usize::from(selector.is_some()));
             let mut pointed = None;
             if !owners.is_empty() {
                 let opened = expanded.map(|(o, _)| o);
@@ -288,29 +270,10 @@ impl<M: TextMeasurer> Stage<M> {
                 }
             }
             if side {
-                plans.extend(entry);
                 return self.vertical_capsule(plans, expanded);
             }
             self.horizontal_capsule(plans, expanded, pointed, budget.limit)
-        };
-        let Some(mut entry) = entry else {
-            return (plans, size);
-        };
-        let w = entry.length();
-        if let [only] = &mut plans[..] {
-            only.rect = Rect::around(Point::default(), Size::new((size.width - 8.).max(0.), 26.));
         }
-        for p in &mut plans {
-            p.rect.x -= extra * 0.5;
-        }
-        let width = if plans.is_empty() {
-            w + 8.
-        } else {
-            size.width + extra
-        };
-        entry.rect = Rect::new(width * 0.5 - 4. - w, -13., w, 26.);
-        plans.push(entry);
-        (plans, Size::new(width, MIN_COMPACT.height))
     }
 
     fn vertical_capsule(
@@ -643,7 +606,7 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn update_density(&mut self, allow_preview: bool) {
-        if self.menu_open() || self.more_open() || self.inbox_open() {
+        if self.menu_open() || self.more_open() {
             return;
         }
         // 指针经过液桥进入横向读数时维持原单元，不来回收展。
@@ -667,7 +630,7 @@ impl<M: TextMeasurer> Stage<M> {
                     && !self.dragging_blob()
                     && self.arbiter.allows_anchor_click()
                     && self.stationary_click.is_none_or(|(id, _)| id != h.blob)
-                    && !matches!(h.owner, Some(Owner::Overflow(_) | Owner::Inbox))
+                    && !matches!(h.owner, Some(Owner::Overflow(_)))
                     && matches!(h.blob, BlobId::Anchor(_))
             })
             .and_then(|h| h.owner.as_ref().map(|o| (h.blob, o.clone())));
@@ -678,15 +641,9 @@ impl<M: TextMeasurer> Stage<M> {
                     .segments
                     .iter()
                     .find(|s| s.owner == *owner && s.kind == SegmentKind::Minimal)?;
-                // 悬停按正文中心定位，先撤销 capsule 追加待阅入口时的扩宽和左移。
-                let extra = b
-                    .segments
-                    .last()
-                    .filter(|s| s.owner == Owner::Inbox)
-                    .map_or(0., |s| s.geom.width.value + 4.);
                 Some(PeekOrigin {
-                    width: b.geom.width.value - extra,
-                    center_x: s.geom.x.value + extra * 0.5,
+                    width: b.geom.width.value,
+                    center_x: s.geom.x.value,
                 })
             });
             // 尚未停稳时只移动浅底，保留原单元的位置，避免舒展先把目标推离指针。

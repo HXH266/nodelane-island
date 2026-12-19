@@ -103,7 +103,6 @@ fn more_keeps_the_dock_and_connects_only_real_compact_neighbors() {
             let row = h.blob(&BlobId::Anchor(Anchor::More(i)));
             let r = row.contour.rect();
             assert_eq!(h.anchor(&owner), Anchor::More(i));
-            assert_eq!(row.stack_depth, 0);
             near(r.width, 168.);
             near(r.height, 34.);
             near(r.midpoint().x, dots.midpoint().x);

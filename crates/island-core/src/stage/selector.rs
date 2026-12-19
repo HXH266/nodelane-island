@@ -160,7 +160,6 @@ impl<M: TextMeasurer> Stage<M> {
             rect.y += step * i as f32;
             rows.push(Target {
                 id: BlobId::Anchor(anchor),
-                stack_depth: 0,
                 segments,
                 rect,
                 radius: size.height * 0.5,

@@ -65,8 +65,6 @@ a:update { view = warning(10) }
 
 `on_end(reason)` 接收 `timeout`（停留到期）、`user`（用户处理）、`preempted`（同渠道其他 peek 替换）、`suppressed`（渠道关闭、隐藏或无法显示 peek）或 `expired`（排队过期）。主动撤回和卸载不回传。
 
-自宿主 0.2.0 起，实际显示且未经操作就自然超时的 `banner` 和 `prominent` 可在本次运行内[待阅](../design/visual-and-motion.md#32-待阅)。试发不收录。只读内容不写盘，查看或清除不会重放动作或再次调用 `on_end`。待阅冻结到期时的[进度绑定](views/progress.md#时钟快照与进度绑定)，不重播单行滚动。避免在提醒中包含敏感信息。
-
 ## Transient
 
 在 Header 的 `==IslandPlugin==` 中声明 `@min_host 0.2.0`。同时使用全幅背景或滚动正文时改为 `@min_host 0.3.0`。用户触发操作时调用 `island.transient`，宿主将胶囊固定在当时的指针附近，按所在屏幕的工作区避边。移动指针时胶囊留在原处，Dock 保持原位。
@@ -88,7 +86,7 @@ t = island.transient {
 }
 ```
 
-- `channel` 使用 Activity 渠道，默认 `default`。`always` 和 `on_demand` 都允许显示，`off` 抑制。全屏等[打扰限制](../design/visual-and-motion.md#33-临时岛)仍生效。预览按 Activity 返回视图。临时岛不进入 Dock、待阅或 Placement，也不触发 `presentation`。
+- `channel` 使用 Activity 渠道，默认 `default`。`always` 和 `on_demand` 都允许显示，`off` 抑制。全屏等[打扰限制](../design/visual-and-motion.md#32-临时岛)仍生效。预览按 Activity 返回视图。临时岛不进入 Dock 或 Placement，也不触发 `presentation`。
 - `view` 是同时含有 Compact 和 Expanded 内容的表。整个 Compact 用于展开，不能绑定动作。Expanded 沿用 Activity 的档位、控件和[全幅背景](views/canvas.md#全幅背景)。[分页](views/navigation.md)和[滚动正文](views/content.md#滚动正文)只能选一种。
 - 用户点按胶囊时，宿主向插件投递一次展开事件。在可选的 `on_expand()` 中启动异步请求。关闭事件会取消尚未处理的展开，并优先于积压的按钮和异步结果送达。已启动的请求仍需核对发布和请求身份。
 - 用 `t:update { view = ... }` 整份替换视图，校验失败保留原快照。渠道、强调色、展开和结束回调在首发时指定。每次发布使用独立的局部句柄，关闭后的更新无效。

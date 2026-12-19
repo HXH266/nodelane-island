@@ -125,6 +125,6 @@ island.notifications.watch({source="Example.Mail"}, function(batch)
 end)
 ```
 
-宿主不拦截系统横幅，也不转交原始 XML。Windows 未必向普通桌面进程公开指定应用的历史，`ready` 仅表示读取成功。插件避免记录正文或把敏感信息留在[待阅](publication.md#打扰等级)。扩展时保留现有字段含义，插件忽略不认识的字段。
+宿主不拦截系统横幅，也不转交原始 XML。Windows 未必向普通桌面进程公开指定应用的历史，`ready` 仅表示读取成功。插件避免在日志或状态文件中记录通知正文等敏感信息。扩展时保留现有字段含义，插件忽略不认识的字段。
 
 [API 目录](index.md) · [加载与事件](runtime.md)

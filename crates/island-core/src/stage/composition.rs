@@ -66,7 +66,7 @@ impl<M: TextMeasurer> Stage<M> {
         // 仅重排锚点时需要展开体中实际可见的 Key，直接复用对应档位的布局。
         let expanded = omit.map(|tier| self.layout(owner, Form::Expanded(tier), None));
         let v = match owner {
-            Owner::Overflow(_) | Owner::Inbox => unreachable!("宿主入口没有插件视图"),
+            Owner::Overflow(_) => unreachable!("宿主入口没有插件视图"),
             Owner::Activity(id) => {
                 &self
                     .arbiter
@@ -127,10 +127,6 @@ impl<M: TextMeasurer> Stage<M> {
     pub(super) fn accent(&self, owner: &Owner) -> Color {
         match owner {
             Owner::Overflow(_) => None,
-            Owner::Inbox => self
-                .inbox
-                .selected(&self.arbiter)
-                .and_then(|item| item.accent),
             Owner::Activity(id) => self.arbiter.activity(id).and_then(|a| a.accent),
             Owner::Alert(id) => self.arbiter.alert(id).and_then(|(a, _)| a.accent),
         }
@@ -150,7 +146,7 @@ impl<M: TextMeasurer> Stage<M> {
         monitors: impl IntoIterator<Item = (u32, Viewport)>,
         now: Duration,
     ) {
-        if self.menu_open() || self.navigating() || self.more_open() || self.inbox_open() {
+        if self.menu_open() || self.navigating() || self.more_open() {
             self.handle(Input::EndNavigation, now);
         }
         if self.capturing() || self.pressed.is_some() {
@@ -227,7 +223,6 @@ impl<M: TextMeasurer> Stage<M> {
         let expanded = self.arbiter.decision().expanded.clone().and_then(|owner| {
             let (anchor, tier, stroke) = match &owner {
                 Owner::Overflow(_) => return None,
-                Owner::Inbox => (Anchor::Dock, ExpandedSize::Xl, None),
                 Owner::Activity(id) => (
                     self.anchor_for(id)?,
                     self.arbiter.activity(id)?.views.expanded.size,
@@ -326,41 +321,16 @@ impl<M: TextMeasurer> Stage<M> {
                     let origin =
                         local.map_or(rect, |r| crate::motion::translated(r, center.x, center.y));
                     let cx = origin.midpoint().x;
-                    let (layout, depth) = if *owner == Owner::Inbox {
-                        self.inbox_layout()
-                    } else {
-                        (self.layout(owner, Form::Expanded(*tier), None), 0)
-                    };
+                    let layout = self.layout(owner, Form::Expanded(*tier), None);
                     let size = layout.size;
                     let radius = layout.radius;
-                    // 背弧只参与工作区避让，前景的轮廓与液桥仍按正文计算。
-                    let extra = 6. * f32::from(depth);
                     let rect = if side {
-                        let footprint = Size::new(size.width + extra, size.height);
-                        let mut r = viewport.side_rect(
-                            rect,
-                            origin.midpoint().y,
-                            footprint,
-                            left,
-                            absorbed,
-                        );
-                        if !left {
-                            r.x += extra;
-                        }
-                        r.width = size.width;
-                        r
+                        viewport.side_rect(rect, origin.midpoint().y, size, left, absorbed)
                     } else {
-                        let footprint = Size::new(size.width, size.height + extra);
-                        let mut r = viewport.attached_rect(rect, cx, footprint, absorbed);
-                        if self.dock_position.bottom() {
-                            r.y += extra;
-                        }
-                        r.height = size.height;
-                        r
+                        viewport.attached_rect(rect, cx, size, absorbed)
                     };
                     Target {
                         id: BlobId::Expanded(a),
-                        stack_depth: depth,
                         radius,
                         rect,
                         origin: Some(origin),
@@ -401,7 +371,6 @@ impl<M: TextMeasurer> Stage<M> {
             }
             targets.push(Target {
                 id: BlobId::Anchor(a),
-                stack_depth: 0,
                 segments,
                 rect,
                 radius: rect.capsule_radius(),
@@ -488,7 +457,6 @@ impl<M: TextMeasurer> Stage<M> {
             rect,
             origin: Some(anchor),
             radius: 17.,
-            stack_depth: 0,
             segments: vec![SegmentPlan {
                 accent: self.accent(&owner),
                 owner,
@@ -606,12 +574,6 @@ impl<M: TextMeasurer> Stage<M> {
                 24.
             };
         }
-        if target.stack_depth == 0 || reduced {
-            b.stack_reveal.snap(f32::from(target.stack_depth != 0));
-        } else if b.stack_depth == 0 || b.presence == Presence::Retiring {
-            b.stack_reveal.target = 1.;
-        }
-        b.stack_depth = target.stack_depth;
         let count = target.segments.len();
         let shape = if flight == Some(Flight::Restoring) {
             Preset::MORPH_ELASTIC
@@ -755,9 +717,6 @@ impl<M: TextMeasurer> Stage<M> {
                     b.shape = Preset::MORPH_COLLAPSE;
                 }
                 BlobId::Expanded(a) => {
-                    if !self.reduced {
-                        b.stack_reveal.target = 0.;
-                    }
                     if let Some(anchor) = targets.iter().find(|t| t.id == BlobId::Anchor(a)) {
                         let origin = anchor
                             .segments
@@ -879,18 +838,6 @@ impl<M: TextMeasurer> Stage<M> {
         if !matches!(self.arbiter.decision().expanded, Some(Owner::Overflow(_))) {
             self.clear_more();
         }
-        if !self.inbox_open() {
-            self.inbox.close();
-            if self
-                .body(&BlobId::Expanded(Anchor::Dock))
-                .is_some_and(|b| b.presence == Presence::Live && b.owner == Some(Owner::Inbox))
-            {
-                self.wheel_delta = 0;
-                if self.cursor.is_none() {
-                    self.arbiter.dock_hover(false, self.now);
-                }
-            }
-        }
         let anchor_click = self.arbiter.allows_anchor_click();
         if !anchor_click {
             self.pressed
@@ -900,7 +847,7 @@ impl<M: TextMeasurer> Stage<M> {
             self.peek_origin = None;
         }
         self.cache.retain(|k, layout| match &k.owner {
-            Owner::Overflow(_) | Owner::Inbox => false,
+            Owner::Overflow(_) => false,
             Owner::Activity(id) => {
                 self.arbiter.activity(id).is_some()
                     && (!matches!(k.form, Form::Expanded(_))

@@ -10,8 +10,6 @@ struct Blob {
 struct Coupling { uint a, b; float k; uint layer; };
 cbuffer Scene : register(b0) {
     uint count, groups, links, raster_pass;
-    uint stack_slot, stack_depth;
-    float2 stack_step;
     uint layers;
     float focus_width;
     uint flat_slot;
@@ -56,28 +54,6 @@ float3 bridge(float3 a, float3 b, float k, float h) {
     float3 field = lerp(b,a,h);
     field.x -= k*h*(1-h);
     return field;
-}
-
-// 背弧在远离 Dock 的一侧露出，沿用底部的单物理像素描边，不扩展内容遮罩。
-float4 stack_arcs(float2 p, Blob b) {
-    float4 arcs = 0;
-    // 侧边背弧在转置后的局部坐标求距，正文始终保持正向。
-    if (stack_step.x < 0) {
-        p = p.yx;
-        b.half_size = b.half_size.yx;
-    }
-    [loop] for (uint i=0; i<stack_depth; ++i) {
-        b.half_size.x -= abs(stack_step.x);
-        if (b.half_size.x <= 0) break;
-        b.radius = min(b.radius, b.half_size.x);
-        p.y -= stack_step.y;
-        float d = distance_px(contour(p,b,0));
-        float fill = coverage(d);
-        float rim = fill - coverage(d + 1);
-        float3 color = b.stroke.rgb*b.bottom*rim;
-        arcs += float4(color,fill)*(1-arcs.a);
-    }
-    return arcs*b.opacity;
 }
 
 float4 pixel(float4 position : SV_Position) : SV_Target {
@@ -159,12 +135,6 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
         float ink_a = ink.a*cover;
         float3 surface = stroke*rim + decor*(1-occupied);
         float4 layer = float4(ink.rgb*cover + surface*(1-ink_a), ink_a + fill*(1-ink_a));
-        [branch] if (stack_depth > 0 && blobs[stack_slot].layer == group && cover < 1) {
-            Blob front = blobs[stack_slot];
-            float2 p = position.xy - front.center;
-            // 收起时前景会淡出，仍按完整轮廓遮掉后层，避免透出内部接缝。
-            if ((stack_step.x < 0 ? p.x : p.y) * stack_step.y > 0) layer += stack_arcs(p, front)*(1-max(cover,layer.a));
-        }
         layer.a += shade*(1-layer.a);
         result = layer + result*(1-layer.a);
     }

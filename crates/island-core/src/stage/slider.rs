@@ -36,7 +36,6 @@ impl<M: TextMeasurer> Stage<M> {
 
     fn commit_slider(&mut self, hit: Hit, value: f32) {
         if let (Some(owner), Some((node, path))) = (hit.owner, hit.slider) {
-            self.arbiter.mark_adjusted(&owner);
             self.events.push(StageEvent::SliderCommit {
                 owner,
                 node,

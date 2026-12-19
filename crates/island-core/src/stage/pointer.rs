@@ -20,7 +20,7 @@ impl Press {
 }
 
 impl<M: TextMeasurer> Stage<M> {
-    // peek 占首单元，banner、prominent、更多和待阅占展开位；脱离 Blob 的展开不占用 Dock。
+    // peek 占首单元，banner、prominent 和更多占展开位；脱离 Blob 的展开不占用 Dock。
     pub(super) fn dock_required(&self) -> bool {
         let decision = self.arbiter.decision();
         self.arbiter.hidden()
@@ -116,7 +116,7 @@ impl<M: TextMeasurer> Stage<M> {
                 })
                 .min_by_key(|s| {
                     (
-                        !matches!(s.owner, Owner::Overflow(Anchor::Dock) | Owner::Inbox),
+                        !matches!(s.owner, Owner::Overflow(Anchor::Dock)),
                         s.rect.width.min(s.rect.height) >= 4.,
                     )
                 });
@@ -125,7 +125,7 @@ impl<M: TextMeasurer> Stage<M> {
         let slot_owner = owner.clone();
         // 重排时正文的按钮可能经过三点入口，入口内始终由宿主接管。
         if !matches!(owner, Some(Owner::Overflow(_)))
-            && !(b.id.dock() && (self.is_transient() || owner == Some(Owner::Inbox)))
+            && !(b.id.dock() && self.is_transient())
             && let Some(body) = body
         {
             self.content.visit(body, self.reduced, true, |cmd| {
@@ -154,7 +154,7 @@ impl<M: TextMeasurer> Stage<M> {
                     && match cmd.owner {
                         Owner::Activity(id) => self.arbiter.activity_live(id),
                         Owner::Alert(_) => true,
-                        Owner::Overflow(_) | Owner::Inbox => false,
+                        Owner::Overflow(_) => false,
                     }
                 {
                     let x = ((p.x - cmd.rect.x) / cmd.rect.width).clamp(0., 1.) + 0.;
@@ -376,7 +376,7 @@ impl<M: TextMeasurer> Stage<M> {
             return (self.dock_can_switch() && self.cursor != self.dock_exit_point)
                 .then_some(DwellAction::Reveal);
         }
-        // 只响应活动正文，不代点控件，也不抢占提醒、更多、待阅或临时岛。
+        // 只响应活动正文，不代点控件，也不抢占提醒、更多或临时岛。
         let expanded = &self.arbiter.decision().expanded;
         if self.pointer_captured()
             || self.navigating()
@@ -466,7 +466,7 @@ impl<M: TextMeasurer> Stage<M> {
         }
         let user_expanded = matches!(
             self.arbiter.decision().expanded,
-            Some(Owner::Activity(_) | Owner::Overflow(_) | Owner::Inbox)
+            Some(Owner::Activity(_) | Owner::Overflow(_))
         );
         let reading = if user_expanded {
             self.keeps_user_expansion(p)
@@ -479,7 +479,6 @@ impl<M: TextMeasurer> Stage<M> {
         self.arbiter.dock_hover(
             self.navigating()
                 || self.more_open()
-                || self.inbox_open()
                 || hit.as_ref().is_some_and(|h| h.blob.dock())
                 || dock_expansion && reading,
             self.now,
@@ -543,12 +542,11 @@ impl<M: TextMeasurer> Stage<M> {
             self.feedback();
             return;
         }
-        self.arbiter
-            .dock_hover(self.more_open() || self.inbox_open(), self.now);
+        self.arbiter.dock_hover(self.more_open(), self.now);
         self.arbiter.banner_hover(false, self.now);
         if matches!(
             self.arbiter.decision().expanded,
-            Some(Owner::Activity(_) | Owner::Overflow(_) | Owner::Inbox)
+            Some(Owner::Activity(_) | Owner::Overflow(_))
         ) {
             self.collapse_at
                 .get_or_insert(self.now.saturating_add(COLLAPSE_DELAY));
@@ -1072,10 +1070,6 @@ impl<M: TextMeasurer> Stage<M> {
         if hit.blocked || !self.allows_input(hit.blob) {
             return;
         }
-        if hit.owner == Some(Owner::Inbox) {
-            self.activate_inbox(hit, click_point);
-            return;
-        }
         if let Some(Owner::Activity(id)) = &hit.owner
             && self.editor_target(&hit).is_some()
         {
@@ -1097,9 +1091,6 @@ impl<M: TextMeasurer> Stage<M> {
             if choice && !self.content.can_select(owner, &node) {
                 self.feedback();
                 return;
-            }
-            if choice || hit.toggle.is_some() {
-                self.arbiter.mark_adjusted(owner);
             }
             // 按钮回调可使展开体换档甚至翻到锚点另一侧。保护原点击点，只抑制移到
             // 指针下的锚点悬停，不打断仍在原位的按钮反馈。

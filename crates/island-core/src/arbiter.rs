@@ -1,21 +1,12 @@
 //! Event-driven arbitration of the Dock and its single attached expansion (ADR-0008).
-use crate::{activity::*, layout::Layout, prefs::ChannelMeta, scene::Anchor};
-use std::{
-    collections::{BTreeMap, VecDeque},
-    mem::discriminant,
-    sync::Arc,
-    time::Duration,
-};
-
-mod inbox;
-pub(crate) use inbox::PendingAlert;
+use crate::{activity::*, prefs::ChannelMeta, scene::Anchor};
+use std::{collections::BTreeMap, mem::discriminant, sync::Arc, time::Duration};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Owner {
     Activity(ActivityId),
     Alert(AlertId),
     Overflow(Anchor),
-    Inbox,
 }
 
 pub(crate) enum WheelSeat {
@@ -144,8 +135,7 @@ struct Alert {
     break_fullscreen: bool,
     expires: Duration,
     stay: Stay,
-    shown: Option<Arc<Layout>>,
-    handled: bool,
+    shown: bool,
 }
 
 impl Alert {
@@ -176,7 +166,6 @@ pub struct Arbiter {
     pub(crate) transient: Option<Transient>,
     // Within a level, storage order is FIFO. A paused banner keeps its position at the head.
     alerts: Vec<Alert>,
-    pub(crate) inbox: VecDeque<PendingAlert>,
     arrival: u64,
     // 候选按 Priority 排序；临时显示项另存，整组归位时可能同时显示多项。
     demand_candidates: Vec<ActivityId>,
@@ -341,7 +330,7 @@ impl Arbiter {
         let (id, source) = match owner {
             Owner::Activity(id) => (id, Publication::Activity(&self.activity(id)?.channel)),
             Owner::Alert(id) => (id, Publication::Alert(id, &self.alert(id)?.0.channel)),
-            Owner::Overflow(_) | Owner::Inbox => return None,
+            Owner::Overflow(_) => return None,
         };
         let resolved = resolve(self.policies.get(&id.plugin), source);
         if resolved.name == HOST_ALERT_CHANNEL {
@@ -480,7 +469,7 @@ impl Arbiter {
     pub(crate) fn priority(&self, owner: &Owner) -> u8 {
         match owner {
             Owner::Activity(id) => self.activities[id].priority,
-            Owner::Alert(_) | Owner::Overflow(_) | Owner::Inbox => u8::MAX,
+            Owner::Alert(_) | Owner::Overflow(_) => u8::MAX,
         }
     }
 
@@ -539,7 +528,7 @@ impl Arbiter {
             return;
         }
         let stay = Stay::Queued(duration(&snapshot, level));
-        let (expires, handled) = if let Some(i) = existing {
+        let expires = if let Some(i) = existing {
             let a = &mut self.alerts[i];
             if a.level == level && a.channel.as_ref() == resolved.name {
                 if level == InterruptionLevel::Peek && a.active() {
@@ -549,10 +538,9 @@ impl Arbiter {
                 a.break_fullscreen = break_fullscreen;
                 return;
             }
-            let old = self.alerts.remove(i);
-            (old.expires, old.handled)
+            self.alerts.remove(i).expires
         } else {
-            (now.saturating_add(snapshot.ttl), false)
+            now.saturating_add(snapshot.ttl)
         };
         self.enqueue(Alert {
             channel: resolved.channel(),
@@ -561,8 +549,7 @@ impl Arbiter {
             break_fullscreen,
             expires,
             stay,
-            shown: None,
-            handled,
+            shown: false,
         });
     }
 
@@ -595,9 +582,6 @@ impl Arbiter {
         }) {
             self.end_transient();
         }
-        self.inbox.retain(|item| {
-            item.id.plugin != plugin || policy.alert_level(&item.id, &item.channel).is_some()
-        });
         for a in self
             .activities
             .values_mut()
@@ -635,7 +619,7 @@ impl Arbiter {
             if level != a.level || a.channel.as_ref() != resolved.name {
                 a.channel = resolved.channel();
                 a.stay = Stay::Queued(duration(&a.snapshot, level));
-                a.shown = None;
+                a.shown = false;
                 a.level = level;
                 changed.push(a);
             } else {
@@ -651,7 +635,6 @@ impl Arbiter {
     pub fn reload(&mut self, plugin: &str, now: Duration) {
         self.expire(now);
         self.transient.take_if(|t| t.id.plugin.as_ref() == plugin);
-        self.inbox.retain(|item| item.id.plugin.as_ref() != plugin);
         for a in self
             .activities
             .values_mut()
@@ -669,7 +652,6 @@ impl Arbiter {
     pub fn unload(&mut self, plugin: &str, now: Duration) {
         self.expire(now);
         self.transient.take_if(|t| t.id.plugin.as_ref() == plugin);
-        self.inbox.retain(|item| item.id.plugin.as_ref() != plugin);
         self.activities.retain(|id, _| id.plugin.as_ref() != plugin);
         self.alerts
             .retain(|a| a.snapshot.id.plugin.as_ref() != plugin);
@@ -813,7 +795,6 @@ impl Arbiter {
 
     pub(crate) fn can_summon_on_demand(&self) -> bool {
         self.decision.dock.is_empty()
-            && self.inbox.is_empty()
             && self.decision.expanded.is_none()
             && self.allows_anchor_click()
             && !self.demand_candidates.is_empty()
@@ -891,6 +872,21 @@ impl Arbiter {
             .min()
     }
 
+    // 宿主只需要首次呈现回执，重排、抢占后恢复都不重复报告。
+    pub(crate) fn record_host_alert(&mut self, visible: impl FnOnce() -> bool) -> Option<Arc<str>> {
+        if let Some(Owner::Alert(id)) = &self.decision.expanded
+            && id.plugin.as_ref() == HOST_ALERT_CHANNEL
+            && let Some(a) = self.alerts.iter_mut().find(|a| a.snapshot.id == *id)
+            && !a.shown
+            && !id.id.starts_with(PREVIEW_ALERT_PREFIX)
+            && visible()
+        {
+            a.shown = true;
+            return Some(id.id.clone());
+        }
+        None
+    }
+
     pub fn expire(&mut self, now: Duration) {
         while let Some(at) = self.next_deadline().filter(|at| *at <= now) {
             self.activities.retain(|_, a| a.grace != Some(at));
@@ -898,15 +894,11 @@ impl Arbiter {
                 self.return_at = None;
                 self.on_demand.clear();
             }
-            self.alerts.retain_mut(|a| {
+            self.alerts.retain(|a| {
                 if a.deadline() != Some(at) {
                     return true;
                 }
                 let reason = if a.active() {
-                    if let Some(layout) = a.shown.take() {
-                        self.arrival += 1;
-                        a.remember(layout, self.arrival, at, &mut self.inbox);
-                    }
                     AlertEndReason::Timeout
                 } else {
                     AlertEndReason::Expired
@@ -974,7 +966,6 @@ impl Arbiter {
             }
             // 只有 Stage 知道当前宽度下实际折叠了哪些单元，由它校验入口和候选。
             Owner::Overflow(Anchor::Dock) => true,
-            Owner::Inbox => !self.inbox.is_empty(),
             _ => false,
         });
         let prominent = self

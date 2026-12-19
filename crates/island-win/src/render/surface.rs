@@ -60,9 +60,6 @@ pub(super) struct Constants {
     pub groups: u32,
     links: u32,
     pub pass: Pass,
-    stack_slot: u32,
-    stack_depth: u32,
-    stack_step: [f32; 2],
     pub layers: u32,
     focus_width: f32,
     flat_slot: u32,
@@ -70,7 +67,7 @@ pub(super) struct Constants {
     pub blobs: [Blob; MAX_CLUSTER_BLOBS],
     edges: [Edge; MAX_CLUSTER_BLOBS - 1],
 }
-const _: () = assert!(size_of::<Constants>() == 48 + 8 * 80 + 7 * 16);
+const _: () = assert!(size_of::<Constants>() == 32 + 8 * 80 + 7 * 16);
 
 impl Constants {
     pub fn from_cluster(
@@ -119,17 +116,6 @@ impl Constants {
             if contour.flat_edge != 0. {
                 result.flat_slot = slot as u32;
                 result.flat_edge = contour.flat_edge;
-            }
-            if b.stack_depth != 0 && b.stack_reveal != 0. {
-                // 仅一个宿主展开体。背弧沿用它的形变和透明度，不占用簇内的 Blob 或液桥。
-                let unit = scale * b.stack_reveal;
-                result.stack_slot = slot as u32;
-                result.stack_depth = b.stack_depth.into();
-                // 首分量的符号标识背弧的收窄轴，次分量表示有向位移。
-                result.stack_step = [
-                    if b.stack_side { -12. } else { 12. } * unit.abs(),
-                    6. * unit,
-                ];
             }
             let half = [shape.width * scale * 0.5, shape.height * scale * 0.5];
             let (x, top) = raster_anchor(b, scale, c.raster_stable);

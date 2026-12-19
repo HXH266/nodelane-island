@@ -1725,14 +1725,6 @@ pub(crate) fn more_hint(out: &mut Layout, above: bool, below: bool, text: &dyn T
     );
 }
 
-pub(crate) fn inbox(size: Size, area: Rect, view: &View, text: &dyn TextMeasurer) -> Layout {
-    let mut m = Measure::new(text, Some(ExpandedSize::Xl), None);
-    let mut out = blank(size, ExpandedSize::Xl.dimensions(f32::MAX).2);
-    let root = m.root(Some(view), Slot::Center, area.width);
-    m.slot(root, area, Align::Center, &mut out);
-    out
-}
-
 struct TierMetrics {
     x: f32,
     y: f32,

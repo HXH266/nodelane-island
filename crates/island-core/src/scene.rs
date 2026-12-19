@@ -187,11 +187,6 @@ pub struct SceneBlob {
     /// Top/bottom opacity of the inset stroke.
     pub stroke_alpha: (f32, f32),
     pub interactive: bool,
-    /// 层叠通知露出的背弧数（0..=2），仅绘制，不参与 SDF 命中或簇耦合。
-    pub stack_depth: u8,
-    /// 背弧相对前景露出的有向比例，负值向上，降低动态时绝对值固定为 1。
-    pub stack_reveal: f32,
-    pub stack_side: bool,
     /// Changes when local View content needs repainting, independent of Blob translation.
     pub content_revision: u64,
     pub z: (u8, u64),
@@ -239,8 +234,6 @@ pub(crate) struct Body {
     pub nudge: Spring,
     pub micro: Preset,
     pub presence: Presence,
-    pub stack_depth: u8,
-    pub stack_reveal: Spring,
     pub wait_shape: Option<std::time::Duration>,
     pub stroke: Option<Color>,
     pub z: (u8, u64),
@@ -264,7 +257,6 @@ impl Body {
         self.scale.snap(1.);
         self.scale_x.snap(1.);
         self.nudge.snap(0.);
-        self.stack_reveal.snap(f32::from(self.stack_depth != 0));
         self.bridge.k.snap(0.);
         for segment in &mut self.segments {
             segment.scale.snap(1.);
@@ -292,8 +284,6 @@ impl Body {
             nudge: Spring::new(0.),
             micro: Preset::MICRO,
             presence: Presence::Live,
-            stack_depth: 0,
-            stack_reveal: Spring::new(0.),
             wait_shape: None,
             stroke: None,
             z: (0, 0),
@@ -417,13 +407,6 @@ impl Body {
             z: self.z,
             content_revision: self.content_revision,
             interactive: self.presence == Presence::Live && self.hidden.target != 0.,
-            stack_depth: self.stack_depth,
-            stack_reveal: self
-                .stack_reveal
-                .value
-                .clamp(0., 1.)
-                .copysign(self.reveal_offset),
-            stack_side: self.reveal_side,
         })
     }
 
@@ -496,15 +479,6 @@ impl Body {
                 .advance(dt, Preset::REDUCED_MICRO, Limits::NORMALIZED);
         }
         self.outline.advance(dt, micro, Limits::NORMALIZED);
-        self.stack_reveal.advance(dt, shape, Limits::NORMALIZED);
-        // 翻层只改变露出的背弧。合拢后沿用原速度弹回，不移动前景与命中区。
-        if self.stack_depth > 0
-            && self.presence == Presence::Live
-            && self.stack_reveal.target == 0.
-            && self.stack_reveal.value <= 0.
-        {
-            self.stack_reveal.target = 1.;
-        }
         if !reduced {
             self.scale.advance(
                 dt,
@@ -606,7 +580,6 @@ impl Body {
                 &self.surface_alpha,
                 &self.hidden,
                 &self.nudge,
-                &self.stack_reveal,
             ]
             .into_iter()
             .all(Spring::is_settled)
