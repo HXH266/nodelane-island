@@ -104,7 +104,7 @@ Dock 默认锚定目标显示器工作区上中，也可拖入底部任务栏（
 
 ### 1.4 字号阶梯（DirectWrite）
 
-Windows 11 用 `Segoe UI Variable` 和 `Segoe Fluent Icons`，Windows 10 用 `Segoe UI` 和 `Segoe MDL2 Assets`。中文均回退 `Microsoft YaHei UI`（同字重映射），按实际字体计算基线。数字型角色强制开启 OpenType `tnum`（`DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES`）消除倒计时水平抖动；DirectWrite 渲染模式统一 `D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE`（禁用 ClearType，避免透明预乘层彩边）。
+Windows 11 用 `Segoe UI Variable Text`（DirectWrite 只登记 Display、Text、Small 三个光学尺寸，排版族名 `Segoe UI Variable` 选不到）和 `Segoe Fluent Icons`，Windows 10 用 `Segoe UI` 和 `Segoe MDL2 Assets`。中文均回退 `Microsoft YaHei UI`（同字重映射），按实际字体计算基线。数字型角色强制开启 OpenType `tnum`（`DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES`）消除倒计时水平抖动；DirectWrite 渲染模式统一 `D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE`（禁用 ClearType，避免透明预乘层彩边）。
 
 | 角色 Token | 字号 (DIP) | `opsz` 轴 | `wght` 字重 | 行高 (DIP) | 字距 (em) | 特性与用途（对应 `ui.text` `style`） |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |

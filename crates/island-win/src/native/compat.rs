@@ -55,10 +55,13 @@ pub struct SystemFonts {
 }
 
 // 两套系统字体与合成器时钟的分界同为 Build 22000，桌面、预览和偏好共用一次探测。
+// DirectWrite 按家族名选字体，系统字体集合里只有 Segoe UI Variable 的三个光学尺寸
+// Display、Text、Small，排版族名 Segoe UI Variable 选不到。GPUI 选不到家族时会静默退到
+// 内置回退栈，可能命中只含拉丁字形的用户字体，中文因此排成方块。
 pub static FONTS: LazyLock<SystemFonts> = LazyLock::new(|| {
     if CLOCK.is_some() {
         SystemFonts {
-            ui: "Segoe UI Variable",
+            ui: "Segoe UI Variable Text",
             symbol: "Segoe Fluent Icons",
             mono: "Cascadia Mono",
         }
@@ -70,3 +73,43 @@ pub static FONTS: LazyLock<SystemFonts> = LazyLock::new(|| {
         }
     }
 });
+
+#[cfg(test)]
+mod tests {
+    use super::FONTS;
+    use windows::{
+        Win32::Graphics::DirectWrite::{
+            DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_WEIGHT_NORMAL, DWriteCreateFactory, IDWriteFactory5,
+        },
+        core::HSTRING,
+    };
+
+    // 桌面、预览和偏好都按家族名在系统字体集合里选字体；选不到时 GPUI 不报错，
+    // 直接退到内置回退栈。
+    #[test]
+    fn system_font_families_exist_in_the_system_font_collection() -> windows::core::Result<()> {
+        // SAFETY: 共享工厂只在本测试线程使用，集合与字体集接口无 COM 线程依赖。
+        unsafe {
+            let factory: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let mut collection = None;
+            factory.GetSystemFontCollection(false, &mut collection, false)?;
+            let set = collection
+                .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))?
+                .GetFontSet()?;
+            for family in [FONTS.ui, FONTS.symbol, FONTS.mono] {
+                let matched = set.GetMatchingFonts(
+                    &HSTRING::from(family),
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                )?;
+                assert!(
+                    matched.GetFontCount() > 0,
+                    "系统字体集合里没有 {family} 家族"
+                );
+            }
+        }
+        Ok(())
+    }
+}
