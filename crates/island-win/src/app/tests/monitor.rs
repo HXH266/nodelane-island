@@ -512,14 +512,14 @@ fn unplug_falls_back_during_capture_updates_both_windows_pointer_and_fullscreen(
     // SAFETY: Query capture, region and screen bounds on the fixture's own UI thread.
     unsafe {
         assert_ne!(GetCapture(), app.input_window.0);
-        for (window, expected) in [
-            (&app.render_window, primary.rect),
-            (&app.input_window, primary.work),
-        ] {
-            let mut actual = RECT::default();
-            GetWindowRect(window.0, &mut actual)?;
-            assert_eq!(actual, expected);
-        }
+        let mut render = RECT::default();
+        GetWindowRect(app.render_window.0, &mut render)?;
+        assert_eq!(render, primary.rect);
+        let mut input = RECT::default();
+        GetWindowRect(app.input_window.0, &mut input)?;
+        assert_ne!(input, primary.work);
+        assert!(input.left >= primary.work.left && input.top >= primary.work.top);
+        assert!(input.right <= primary.work.right && input.bottom <= primary.work.bottom);
     }
     let _region = OwnedRegion::from_window(app.input_window.0);
     CURSOR.set(None);
