@@ -273,6 +273,13 @@ impl Window {
         unsafe { SetWindowDisplayAffinity(self.0, affinity) }
     }
 
+    pub fn rect(&self) -> Result<RECT> {
+        let mut rect = RECT::default();
+        // SAFETY: The HWND belongs to this UI thread and RECT is writable stack storage.
+        unsafe { GetWindowRect(self.0, &mut rect)? };
+        Ok(rect)
+    }
+
     pub fn position(&self, r: RECT) -> Result<()> {
         // SAFETY: All coordinates are physical screen pixels for this PMv2 thread.
         unsafe {

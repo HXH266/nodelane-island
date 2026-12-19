@@ -66,7 +66,7 @@ maximized_hide = true
 maximized_allowlist = ["browser.exe", "editor.exe"]
 ```
 
-「岛与环境 → 隐藏与捕获 → 截图中隐藏 NodeLane Island」默认关闭。开启后，截图和屏幕录制中不显示岛，桌面上的正常显示与交互不变；关闭后恢复参与屏幕捕获。设置立即生效，重启后保留，对应 `config.toml` 顶层的 `screenshot_hide = true`。
+「岛与环境 → 隐藏与捕获 → 截图中隐藏 NodeLane Island」默认关闭。开启后，截图和屏幕录制中不显示岛，桌面上的正常显示与交互不变；关闭后恢复参与屏幕捕获。该开关只控制捕获像素，不负责窗口识别；输入窗在任何情况下都按实际交互轮廓收紧，不会被截图工具识别为整个工作区。设置立即生效，重启后保留，对应 `config.toml` 顶层的 `screenshot_hide = true`。
 
 「关于」顶部显示黑白 N 标志、产品名称「NodeLane Island」和版本号。内容宽度低于 640 DIP 时，标志从 80 缩至 56 DIP，收紧间距。安装版和带更新程序的正式 ZIP 版显示更新状态和「检查更新」：
 
