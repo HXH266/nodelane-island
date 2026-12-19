@@ -37,7 +37,6 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn schedule_dock(&mut self) {
-        self.review_avoidance(false);
         let can_hide = !self.dock_bar && self.can_hide_dock();
         let over_dock = self
             .hover
@@ -48,6 +47,7 @@ impl<M: TextMeasurer> Stage<M> {
         if can_hide && self.cursor.is_some() {
             self.dock_exit_point = self.cursor.filter(|_| !over_dock);
         }
+        self.review_avoidance(false);
         if !can_hide || over_dock || !self.dock_can_switch() {
             self.dock_hide_at = None;
             return;
@@ -333,6 +333,7 @@ impl<M: TextMeasurer> Stage<M> {
         match self.dwell_action() {
             Some(DwellAction::Reveal) => {
                 self.dock_bar = false;
+                self.avoidance.hold_reveal();
                 self.sync(None);
             }
             Some(DwellAction::Preview) => self.update_density(true),
@@ -418,6 +419,7 @@ impl<M: TextMeasurer> Stage<M> {
     pub(super) fn leave(&mut self) {
         if self.hover.is_some() {
             self.dock_exit_point = None;
+            self.avoidance.clear_reveal();
         }
         self.cursor = None;
         self.last_pointer_input = None;

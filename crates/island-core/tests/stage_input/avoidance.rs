@@ -233,3 +233,108 @@ fn focus_changes_keep_home_blocked_and_new_obstacles_extend_the_route() {
     h.ticks(360);
     near(h.blob(&DOCK).contour.rect().x, home.x);
 }
+
+#[test]
+fn auto_hide_reveal_opens_under_cursor_before_avoiding_on_leave() {
+    let (mut h, home) = compact(false);
+    let obstacle = button(home);
+    h.input(Input::AutoHideDock(true));
+    h.input(Input::CloseButtons(vec![obstacle]));
+    h.ticks(180);
+    near(h.blob(&DOCK).contour.rect().x, obstacle.right() + 6.);
+
+    // Auto-hide collapses the Dock back to the small black bar at home.
+    h.now += Duration::from_secs(3);
+    h.stage.expire(h.now);
+    h.ticks(180);
+    let bar = h.blob(&DOCK).contour.rect();
+    near(bar.midpoint().x, home.midpoint().x);
+    near(bar.height, 8.);
+
+    // Hovering the small black bar reveals the Dock directly under the cursor at home,
+    // even after the capsule descends 8 DIP below the top-edge trigger point.
+    h.input(Input::Move(bar.midpoint()));
+    h.now += Duration::from_millis(250);
+    h.stage.expire(h.now);
+    h.ticks(180);
+    let revealed = h.blob(&DOCK).contour.rect();
+    near(revealed.x, home.x);
+    near(revealed.height, home.height);
+
+    // Entering and then leaving the revealed Dock allows avoidance to take effect again.
+    h.input(Input::Move(revealed.midpoint()));
+    h.input(Input::Leave);
+    h.ticks(180);
+    near(h.blob(&DOCK).contour.rect().x, obstacle.right() + 6.);
+}
+
+#[test]
+fn external_top_bar_keeps_flush_y_when_avoiding_horizontally() {
+    let mut h = Host::new(true);
+    let monitor = Rect::new(0., 0., 1707., 960.);
+    let work = Rect::new(0., 24., 1707., 888.);
+    h.input(Input::Viewport(Viewport { monitor, work }));
+    h.stage.set_top_bars(vec![monitor]);
+    h.upsert(snapshot("lyrics", 1));
+    h.ticks(100);
+    let home = h.blob(&DOCK).contour.rect();
+    near(home.y, 0.);
+
+    let obstacle = button(home);
+    h.input(Input::CloseButtons(vec![obstacle]));
+    h.ticks(100);
+    let moved = h.blob(&DOCK).contour.rect();
+    near(moved.x, obstacle.right() + 6.);
+    near(moved.y, 0.);
+
+    // Same-monitor work-area resize preserves button snapshot and flush-top y.
+    h.input(Input::Viewport(Viewport {
+        monitor,
+        work: Rect::new(0., 24., 1707., 900.),
+    }));
+    h.ticks(100);
+    near(h.blob(&DOCK).contour.rect().x, obstacle.right() + 6.);
+    near(h.blob(&DOCK).contour.rect().y, 0.);
+}
+
+#[test]
+fn maximized_reveal_avoids_on_restore_and_auto_hide_outside_moves_do_not_block() {
+    use island_core::stage::{Foreground, HidePolicy};
+
+    let (mut h, home) = compact(true);
+    let obstacle = button(home);
+    let policy = HidePolicy {
+        maximized: true,
+        ..Default::default()
+    };
+    h.input(Input::HidePolicy(policy, Some(Foreground::Maximized)));
+    h.ticks(100);
+    let bar = h.blob(&DOCK).contour.rect();
+    near(bar.height, 8.);
+
+    // Dwell on the top-edge black bar to reveal, leaving cursor in the 8 DIP top margin.
+    h.input(Input::CloseButtons(vec![obstacle]));
+    h.input(Input::Move(bar.midpoint()));
+    h.now += Duration::from_millis(250);
+    h.stage.expire(h.now);
+    h.ticks(100);
+    h.input(Input::Leave);
+    near(h.blob(&DOCK).contour.rect().x, home.x);
+
+    // Restoring to a normal window without ever entering the capsule clears the reveal hold.
+    h.input(Input::Foreground(Foreground::Normal));
+    h.now += Duration::from_millis(400);
+    h.stage.expire(h.now);
+    h.ticks(100);
+    near(h.blob(&DOCK).contour.rect().x, obstacle.right() + 6.);
+
+    // With AutoHideDock enabled, outside pointer motion never blocks avoidance.
+    h.input(Input::CloseButtons(vec![]));
+    h.ticks(200);
+    near(h.blob(&DOCK).contour.rect().x, home.x);
+    h.input(Input::AutoHideDock(true));
+    h.input(Input::Move(Point::new(200., 300.)));
+    h.input(Input::CloseButtons(vec![obstacle]));
+    h.ticks(100);
+    near(h.blob(&DOCK).contour.rect().x, obstacle.right() + 6.);
+}

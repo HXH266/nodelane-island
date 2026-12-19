@@ -387,13 +387,23 @@ impl App {
         let Some(watcher) = &mut self.close_buttons else {
             return;
         };
+        if !refresh {
+            watcher.receive();
+        }
+        if self.stage.committed_dock_position().edge() != island_core::DockEdge::Top {
+            if watcher.clear() {
+                if let Some(foreground) = &self.foreground {
+                    foreground.track_buttons(std::iter::empty());
+                }
+                self.stage.handle(Input::CloseButtons(Vec::new()), now);
+            }
+            return;
+        }
         if refresh {
             watcher.refresh(self.display);
             if let Some(foreground) = &self.foreground {
                 foreground.track_buttons(watcher.handles());
             }
-        } else {
-            watcher.receive();
         }
         let origin = self
             .desktop
@@ -589,6 +599,8 @@ impl App {
             return Ok(false);
         }
         let was_concealed = self.stage.concealed();
+        let was_top_dock =
+            self.stage.committed_dock_position().edge() == island_core::DockEdge::Top;
         let mut inputs = std::mem::take(&mut self.inputs);
         rx.batch(&mut inputs)?;
         for input in inputs.drain(..) {
@@ -750,8 +762,11 @@ impl App {
         }
         self.follow_monitor(now)?;
         self.sync_hook(now)?;
+        let position = self.stage.committed_dock_position();
+        if (position.edge() == island_core::DockEdge::Top) != was_top_dock {
+            self.sync_close_buttons(now, true);
+        }
         if let Some(w) = &self.taskbar {
-            let position = self.stage.committed_dock_position();
             self.reservation.update(position, self.display);
             w.set_active(
                 position.taskbar()

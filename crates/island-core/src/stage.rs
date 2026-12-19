@@ -730,7 +730,7 @@ impl<M: TextMeasurer> Stage<M> {
             | Input::Hotkey(_) => {}
             Input::CloseButtons(buttons) => self.avoidance.observe(buttons),
             Input::Viewport(viewport) => {
-                if self.viewport != viewport {
+                if self.viewport.monitor != viewport.monitor {
                     self.avoidance = Default::default();
                 }
                 let slot = self.taskbar_slot();
@@ -864,6 +864,7 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Input::CaptureLost => self.release(false),
             Input::OutsideDown => {
+                self.avoidance.clear_reveal();
                 self.exit_interaction();
                 self.leave();
                 self.close_user_expansion();

@@ -301,3 +301,55 @@ fn covered_tabs_reappear_when_cover_moves_and_stale_coordinates_are_rejected() {
     w.accept(moved, vec![]);
     assert_eq!(w.buttons().count(), 0);
 }
+
+#[test]
+fn clear_retires_pending_sources_and_stays_quiet_until_reactivated() {
+    let monitor = rect(0, 0, 1600, 900);
+    let d = Display {
+        rect: monitor,
+        work: monitor,
+        scale: 1.,
+        hz: 60,
+    };
+    let source = Source {
+        hwnd: 1,
+        pid: 10,
+        window: rect(0, 0, 1000, 700),
+    };
+    let mut w = Watcher::default();
+    w.owners.push(Owner {
+        source,
+        caption: Some(rect(950, 0, 1000, 32)),
+        tabs: vec![rect(400, 4, 424, 28)],
+    });
+    w.mailbox.lock().unwrap().request(vec![source]);
+    assert_eq!(w.snapshot(d, 0.).unwrap().len(), 2);
+
+    assert!(w.clear());
+    assert_eq!(w.handles().count(), 0);
+    assert!(w.mailbox.lock().unwrap().sources.is_empty());
+    assert!(!w.clear());
+
+    // An in-flight CHANGED post before clear() must not permanently latch `posted`.
+    w.mailbox.lock().unwrap().request(vec![source]);
+    let g1 = w.mailbox.lock().unwrap().generation;
+    w.mailbox
+        .lock()
+        .unwrap()
+        .publish(g1, source, vec![rect(400, 4, 424, 28)], || true);
+    assert!(w.mailbox.lock().unwrap().posted);
+    assert!(w.clear());
+    assert!(!w.mailbox.lock().unwrap().posted);
+
+    let mut posted_after_reactivate = false;
+    w.mailbox.lock().unwrap().request(vec![source]);
+    let g2 = w.mailbox.lock().unwrap().generation;
+    w.mailbox
+        .lock()
+        .unwrap()
+        .publish(g2, source, vec![rect(420, 4, 444, 28)], || {
+            posted_after_reactivate = true;
+            true
+        });
+    assert!(posted_after_reactivate);
+}

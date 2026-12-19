@@ -74,18 +74,37 @@ struct Source {
 }
 
 impl Source {
-    fn current() -> Option<Self> {
-        Self::lookup(crate::keyboard::foreground_window().0 as usize)
+    fn current(d: Display) -> Option<Self> {
+        Self::lookup_for(d, crate::keyboard::foreground_window().0 as usize)
     }
 
     fn lookup(handle: usize) -> Option<Self> {
+        Self::inspect(handle).map(|(source, _)| source)
+    }
+
+    fn lookup_for(d: Display, handle: usize) -> Option<Self> {
+        let (source, info) = Self::inspect(handle)?;
+        let hwnd = HWND(handle as *mut _);
+        if d.matches_top_bar(source.window) && crate::top_bar::is_top_bar_window(hwnd, info) {
+            return None;
+        }
+        Some(source)
+    }
+
+    fn inspect(handle: usize) -> Option<(Self, WINDOWINFO)> {
         let hwnd = HWND(handle as *mut _);
         let (pid, info) = external_window(hwnd)?;
-        Some(Self {
-            hwnd: hwnd.0 as usize,
-            pid,
-            window: info.rcWindow,
-        })
+        if info.dwExStyle.contains(WS_EX_LAYERED | WS_EX_TRANSPARENT) {
+            return None;
+        }
+        Some((
+            Self {
+                hwnd: hwnd.0 as usize,
+                pid,
+                window: info.rcWindow,
+            },
+            info,
+        ))
     }
 
     fn caption(self) -> Option<RECT> {
@@ -117,6 +136,13 @@ impl Mailbox {
         self.generation = self.generation.wrapping_add(1);
         self.sources = sources;
         self.ready.clear();
+    }
+
+    fn clear(&mut self) -> bool {
+        let active = !self.sources.is_empty() || !self.ready.is_empty();
+        self.request(Vec::new());
+        self.posted = false;
+        active
     }
 
     fn publish(
@@ -185,6 +211,24 @@ impl Watcher {
     // Stage 在工作区变更时清空避让快照，即使按钮投影没变也要重新提交。
     pub fn viewport_changed(&mut self) {
         self.sent.clear();
+    }
+
+    pub fn clear(&mut self) -> bool {
+        let had_state = !self.owners.is_empty() || !self.sent.is_empty();
+        self.owners.clear();
+        self.sent.clear();
+        let active = self
+            .mailbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        if active {
+            if let Some(signal) = &self.signal {
+                let _ = signal.try_send(());
+            }
+            return true;
+        }
+        had_state
     }
 
     // 焦点变化只增加候选，不表示原窗口已消失。按 HWND 和 PID 分别复核。
@@ -266,7 +310,12 @@ impl Watcher {
     }
 
     pub fn refresh(&mut self, d: Display) {
-        self.reconcile(Source::current(), d.rect, Source::lookup, Source::caption);
+        self.reconcile(
+            Source::current(d),
+            d.rect,
+            |h| Source::lookup_for(d, h),
+            Source::caption,
+        );
         // 全部被上层窗口盖住的标签行暂不遍历；保留缓存，露出时重新核验。
         let sources = self
             .owners

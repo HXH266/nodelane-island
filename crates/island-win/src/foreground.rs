@@ -188,8 +188,7 @@ pub(super) fn observe(hwnd: HWND, bounds: RECT, policy: &HidePolicy) -> (Context
     (context, !window.dwExStyle.contains(WS_EX_TOPMOST))
 }
 
-const EVENTS: [u32; 11] = [
-    EVENT_OBJECT_NAMECHANGE,
+const EVENTS: [u32; 10] = [
     EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZESTART,
     EVENT_SYSTEM_MINIMIZEEND,
@@ -218,7 +217,7 @@ fn window_event(
         // or has already lost activation by the time this callback runs.
         EVENT_SYSTEM_FOREGROUND => true,
         _ if hwnd.is_invalid() => false,
-        EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_NAMECHANGE => foreground_root(),
+        EVENT_OBJECT_LOCATIONCHANGE => foreground_root(),
         EVENT_OBJECT_DESTROY => hwnd == sampled_foreground,
         EVENT_OBJECT_HIDE
         | EVENT_OBJECT_SHOW
@@ -229,6 +228,31 @@ fn window_event(
         | EVENT_SYSTEM_MOVESIZEEND => hwnd == sampled_foreground || foreground_root(),
         _ => false,
     }
+}
+
+fn tracked_button_event(
+    event: u32,
+    object: i32,
+    child: i32,
+    hwnd: HWND,
+    is_tracked: impl FnOnce(usize) -> bool,
+) -> bool {
+    object == OBJID_WINDOW.0
+        && child == CHILDID_SELF as i32
+        && !hwnd.is_invalid()
+        && matches!(
+            event,
+            EVENT_OBJECT_LOCATIONCHANGE
+                | EVENT_SYSTEM_MOVESIZEEND
+                | EVENT_SYSTEM_MINIMIZESTART
+                | EVENT_SYSTEM_MINIMIZEEND
+                | EVENT_OBJECT_CLOAKED
+                | EVENT_OBJECT_UNCLOAKED
+                | EVENT_OBJECT_HIDE
+                | EVENT_OBJECT_SHOW
+                | EVENT_OBJECT_DESTROY
+        )
+        && is_tracked(hwnd.0 as usize)
 }
 
 fn window_owner(hwnd: HWND) -> (u32, u32) {
@@ -275,14 +299,13 @@ unsafe extern "system" fn win_event(
         let sampled = HWND(state.sampled_foreground.load(Ordering::Acquire));
         let owner = state.top_bar_owner.load(Ordering::Acquire);
         let top_bar = top_bar_event(event, object, child, hwnd, event_thread, owner);
-        let tracked = object == OBJID_WINDOW.0
-            && child == CHILDID_SELF as i32
-            && !hwnd.is_invalid()
-            && state
+        let tracked = tracked_button_event(event, object, child, hwnd, |handle| {
+            state
                 .button_owners
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains(&(hwnd.0 as usize));
+                .contains(&handle)
+        });
         if !top_bar
             && !tracked
             && !window_event(event, object, child, hwnd, sampled, || {
@@ -434,9 +457,24 @@ impl Watcher {
         let hooks = Arc::new(HookState::default());
         let state = hooks.clone();
         let (ready, started) = mpsc::sync_channel(1);
+        #[cfg(test)]
+        // SAFETY: The fixture retains its UI desktop until the worker has joined.
+        let desktop = unsafe {
+            windows::Win32::System::StationsAndDesktops::GetThreadDesktop(GetCurrentThreadId())?
+        }
+        .0 as usize;
         let thread = thread::Builder::new()
             .name("Island foreground".into())
             .spawn(move || {
+                #[cfg(test)]
+                {
+                    use windows::Win32::System::StationsAndDesktops::{HDESK, SetThreadDesktop};
+                    // SAFETY: Select the UI fixture's desktop before creating this worker's queue.
+                    if let Err(error) = unsafe { SetThreadDesktop(HDESK(desktop as *mut _)) } {
+                        let _ = ready.send(Err(error.into()));
+                        return;
+                    }
+                }
                 DESTINATION.with(|dest| {
                     dest.get_or_init(|| (HWND(window as *mut _), state));
                 });
@@ -841,21 +879,38 @@ mod tests {
     }
 
     #[test]
-    fn title_changes_refresh_only_the_current_foreground_root() {
-        assert!(EVENTS.contains(&EVENT_OBJECT_NAMECHANGE));
+    fn tracked_button_windows_refresh_on_geometry_or_visibility_without_title_wakeups() {
+        assert!(!EVENTS.contains(&EVENT_OBJECT_NAMECHANGE));
         let hwnd = HWND(std::ptr::without_provenance_mut(1));
-        for current in [true, false] {
-            assert_eq!(
-                window_event(
-                    EVENT_OBJECT_NAMECHANGE,
-                    OBJID_WINDOW.0,
-                    0,
-                    hwnd,
-                    hwnd,
-                    || current
-                ),
-                current
-            );
+        assert!(!window_event(
+            EVENT_OBJECT_NAMECHANGE,
+            OBJID_WINDOW.0,
+            0,
+            hwnd,
+            hwnd,
+            || true
+        ));
+        assert!(!tracked_button_event(
+            EVENT_OBJECT_NAMECHANGE,
+            OBJID_WINDOW.0,
+            0,
+            hwnd,
+            |_| panic!("title change must not lock tracked owners")
+        ));
+        for event in [
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_HIDE,
+            EVENT_OBJECT_CLOAKED,
+            EVENT_OBJECT_DESTROY,
+        ] {
+            assert!(tracked_button_event(event, OBJID_WINDOW.0, 0, hwnd, |h| h == 1));
+            assert!(!tracked_button_event(
+                event,
+                OBJID_WINDOW.0,
+                0,
+                hwnd,
+                |_| false
+            ));
         }
     }
 

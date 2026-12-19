@@ -235,7 +235,7 @@ pub(super) fn watch(
             let _ = uia.RemoveStructureChangedEventHandler(strip, &structure);
             let _ = uia.RemovePropertyChangedEventHandler(strip, &property);
         };
-        let mut subscribed: Vec<(Source, IUIAutomationElement)> = Vec::new();
+        let mut subscribed: Vec<((usize, u32), IUIAutomationElement)> = Vec::new();
         let mut rechecked = None;
         while rx.recv().is_ok() {
             // 仅事件到达后在工作线程合并 100 ms 内的变更，避免拖动窗口或标签时连续遍历。
@@ -246,8 +246,8 @@ pub(super) fn watch(
                 let state = mailbox.lock().unwrap_or_else(|e| e.into_inner());
                 (state.generation, state.sources.clone())
             };
-            subscribed.retain(|(s, strip)| {
-                if sources.contains(s) {
+            subscribed.retain(|(owner, strip)| {
+                if sources.iter().any(|s| (s.hwnd, s.pid) == *owner) {
                     return true;
                 }
                 remove(strip);
@@ -285,7 +285,8 @@ pub(super) fn watch(
                 if mailbox.lock().unwrap_or_else(|e| e.into_inner()).generation != generation {
                     continue;
                 }
-                let slot = subscribed.iter().position(|(s, _)| *s == source);
+                let owner = (source.hwnd, source.pid);
+                let slot = subscribed.iter().position(|(s, _)| *s == owner);
                 let same = slot
                     .map(|i| &subscribed[i].1)
                     .zip(scan.strip.as_ref())
@@ -309,7 +310,7 @@ pub(super) fn watch(
                             &[UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId],
                         );
                         if changes.is_ok() || geometry.is_ok() {
-                            subscribed.push((source, strip));
+                            subscribed.push((owner, strip));
                             // 首次订阅后复核，覆盖遍历到订阅之间关闭标签的竞态。
                             // 部分提供程序每次返回新的元素身份；同一代最多主动复核一次。
                             if rechecked != Some(generation)
