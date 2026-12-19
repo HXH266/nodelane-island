@@ -195,83 +195,96 @@ fn merge_rows(rows: &mut Vec<RECT>) {
     });
 }
 
-fn scan_region(rows: &[RECT], offset: (i32, i32)) -> Result<Region> {
-    // Build the complete scanline data with one GDI call using reusable aligned storage.
+// 同一次合并产出客户区命中区域和相对工作区的窗口矩形。
+fn scan_region(rows: &[RECT]) -> Result<(Region, RECT)> {
     thread_local! {
         static DATA: std::cell::RefCell<Vec<RECT>> = const { std::cell::RefCell::new(Vec::new()) };
-        static SOURCE: std::cell::RefCell<Vec<RECT>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     if rows.is_empty() {
-        return Region::new(RECT::default());
+        // 首帧前和退场时仍可能显示输入窗，保留 1×1 的空窗且不拦截点击。
+        let empty = RECT::default();
+        return Ok((
+            Region::new(empty)?,
+            RECT {
+                right: 1,
+                bottom: 1,
+                ..empty
+            },
+        ));
     }
-    SOURCE.with_borrow_mut(|source| {
-        source.clear();
-        source.extend(rows.iter().map(|r| RECT {
-            left: r.left + offset.0,
-            top: r.top + offset.1,
-            right: r.right + offset.0,
-            bottom: r.bottom + offset.1,
+    DATA.with_borrow_mut(|data| {
+        const HEADER: usize = size_of::<RGNDATAHEADER>() / size_of::<RECT>();
+        const {
+            assert!(
+                HEADER * size_of::<RECT>() == size_of::<RGNDATAHEADER>()
+                    && align_of::<RECT>() >= align_of::<RGNDATAHEADER>()
+            )
+        };
+        data.clear();
+        data.resize(HEADER, RECT::default());
+        // 只有整行区间一致才能纵向合并，否则 RGNDATA 中同一带的矩形高度会不一致。
+        let mut band = HEADER;
+        for row in rows.chunk_by(|a, b| a.top == b.top) {
+            let prev = &mut data[band..];
+            if prev.len() == row.len()
+                && prev[0].bottom == row[0].top
+                && prev
+                    .iter()
+                    .zip(row)
+                    .all(|(a, b)| a.left == b.left && a.right == b.right)
+            {
+                for r in prev {
+                    r.bottom += 1;
+                }
+            } else {
+                band = data.len();
+                data.extend_from_slice(row);
+            }
+        }
+        let rows = &mut data[HEADER..];
+        // RGNDATA 要求各带自上而下，同一带内的区间从左到右且互不重叠。
+        debug_assert!(rows.windows(2).all(|p| {
+            p[0].bottom <= p[1].top
+                || p[0].top == p[1].top && p[0].bottom == p[1].bottom && p[0].right <= p[1].left
         }));
-        DATA.with_borrow_mut(|data| {
-            const HEADER: usize = size_of::<RGNDATAHEADER>() / size_of::<RECT>();
-            const {
-                assert!(
-                    HEADER * size_of::<RECT>() == size_of::<RGNDATAHEADER>()
-                        && align_of::<RECT>() >= align_of::<RGNDATAHEADER>()
-                )
+        let mut bounds = rows[0];
+        for r in &rows[1..] {
+            bounds.left = bounds.left.min(r.left);
+            bounds.right = bounds.right.max(r.right);
+            bounds.bottom = bounds.bottom.max(r.bottom);
+        }
+        // 只平移压缩后的矩形，保留工作区坐标的扫描行供下一帧去重。
+        for r in rows.iter_mut() {
+            r.left -= bounds.left;
+            r.right -= bounds.left;
+            r.top -= bounds.top;
+            r.bottom -= bounds.top;
+        }
+        // SAFETY: 头部与有序互斥的矩形连续且对齐，ExtCreateRegion 在本次借用内复制数据。
+        unsafe {
+            let header = RGNDATAHEADER {
+                dwSize: size_of::<RGNDATAHEADER>() as u32,
+                iType: RDH_RECTANGLES,
+                nCount: rows.len() as u32,
+                nRgnSize: size_of_val(rows) as u32,
+                rcBound: RECT {
+                    right: bounds.right - bounds.left,
+                    bottom: bounds.bottom - bounds.top,
+                    ..Default::default()
+                },
             };
-            data.clear();
-            data.resize(HEADER, RECT::default());
-            data.extend_from_slice(source);
-            // 只有整行区间一致才能纵向合并，否则 RGNDATA 中同一带的矩形高度会不一致。
-            let mut band = HEADER;
-            for row in source.chunk_by(|a, b| a.top == b.top) {
-                let prev = &mut data[band..];
-                if prev.len() == row.len()
-                    && prev[0].bottom == row[0].top
-                    && prev
-                        .iter()
-                        .zip(row)
-                        .all(|(a, b)| a.left == b.left && a.right == b.right)
-                {
-                    for r in prev {
-                        r.bottom += 1;
-                    }
-                } else {
-                    band = data.len();
-                    data.extend_from_slice(row);
-                }
+            data.as_mut_ptr().cast::<RGNDATAHEADER>().write(header);
+            let r = ExtCreateRegion(
+                None,
+                size_of_val(data.as_slice()) as u32,
+                data.as_ptr().cast(),
+            );
+            if r.is_invalid() {
+                Err(Error::from_thread())
+            } else {
+                Ok((Region(r), bounds))
             }
-            let rows = &data[HEADER..];
-            let mut bounds = rows[0];
-            for r in &rows[1..] {
-                bounds.left = bounds.left.min(r.left);
-                bounds.right = bounds.right.max(r.right);
-                bounds.bottom = bounds.bottom.max(r.bottom);
-            }
-            // SAFETY: Header and sorted non-overlapping scanline runs are contiguous
-            // and aligned. ExtCreateRegion copies the data before this borrow ends.
-            unsafe {
-                let header = RGNDATAHEADER {
-                    dwSize: size_of::<RGNDATAHEADER>() as u32,
-                    iType: RDH_RECTANGLES,
-                    nCount: rows.len() as u32,
-                    nRgnSize: size_of_val(rows) as u32,
-                    rcBound: bounds,
-                };
-                data.as_mut_ptr().cast::<RGNDATAHEADER>().write(header);
-                let r = ExtCreateRegion(
-                    None,
-                    size_of_val(data.as_slice()) as u32,
-                    data.as_ptr().cast(),
-                );
-                if r.is_invalid() {
-                    Err(Error::from_thread())
-                } else {
-                    Ok(Region(r))
-                }
-            }
-        })
+        }
     })
 }
 
@@ -279,13 +292,18 @@ fn scan_region(rows: &[RECT], offset: (i32, i32)) -> Result<Region> {
 pub(crate) struct InputRegion {
     parts: Vec<(Shape, Vec<RECT>)>,
     rows: Vec<RECT>,
-    installed: Option<Vec<RECT>>,
+    installed: Vec<RECT>,
+    target: Option<RECT>,
     menu: Option<Contour>,
     slot: Option<Rect>,
     top_slot: Option<Rect>,
 }
 
 impl InputRegion {
+    pub fn window_rect(&self) -> Option<RECT> {
+        self.target
+    }
+
     pub fn has_menu(&self) -> bool {
         self.menu.is_some()
     }
@@ -307,7 +325,7 @@ impl InputRegion {
     ) -> Result<bool> {
         let project =
             |x| desktop.map_or_else(|| Projection::input(d), |desk| desk.project(x, true));
-        let mut changed = self.installed.is_none()
+        let mut changed = self.target.is_none()
             || self.menu != menu
             || self.slot != slot
             || self.top_slot != top_slot
@@ -356,46 +374,30 @@ impl InputRegion {
             }
         }
         merge_rows(&mut self.rows);
-        // The input window is only as large as the interactive pixels. A hidden
-        // work-area-sized window is still a full-window candidate for screenshot
-        // tools even when SetWindowRgn makes almost all of it click-through.
-        let base = desktop.map_or(d.work, |desk| desk.input);
-        let mut target = base;
-        if let Some(rows) = self.rows.split_first() {
-            let mut used = *rows.0;
-            for row in rows.1 {
-                used.left = used.left.min(row.left);
-                used.top = used.top.min(row.top);
-                used.right = used.right.max(row.right);
-                used.bottom = used.bottom.max(row.bottom);
-            }
-            target = RECT {
-                left: base.left + used.left,
-                top: base.top + used.top,
-                right: base.left + used.right,
-                bottom: base.top + used.bottom,
-            };
-        } else {
-            target.right += 1;
-            target.bottom += 1;
-        }
-        let actual = window.rect()?;
-        // 亚像素变化、重叠或簇重排都可能不改变最终像素；窗口位置也必须与区域一致。
-        if self.installed.as_ref() == Some(&self.rows) && actual == target {
+        // 亚像素变化、重叠或簇重排都可能不改变最终像素。
+        if self.target.is_some() && self.installed == self.rows {
             return Ok(false);
         }
-        if actual != target {
+        // 截图工具按窗口矩形识别目标。安装失败时清空缓存标记，让下一帧重试。
+        let previous = self.target.take();
+        let (region, bounds) = scan_region(&self.rows)?;
+        let base = desktop.map_or(d.work, |desk| desk.input);
+        let target = RECT {
+            left: base.left + bounds.left,
+            top: base.top + bounds.top,
+            right: base.left + bounds.right,
+            bottom: base.top + bounds.bottom,
+        };
+        if previous != Some(target) {
             window.position(target)?;
         }
-        let mut previous = self.installed.take().unwrap_or_default();
-        let region = scan_region(&self.rows, (base.left - target.left, base.top - target.top))?;
         // SAFETY: USER32 takes ownership of this unique HRGN only on success.
         if unsafe { SetWindowRgn(window.0, Some(region.0), false) } == 0 {
             return Err(Error::from_thread());
         }
         let _transferred = ManuallyDrop::new(region);
-        std::mem::swap(&mut self.rows, &mut previous);
-        self.installed = Some(previous);
+        std::mem::swap(&mut self.rows, &mut self.installed);
+        self.target = Some(target);
         Ok(true)
     }
 }
@@ -437,7 +439,8 @@ mod tests {
                 (3, 5, 3, 4)
             ]
         );
-        let region = scan_region(&rows, (0, 0))?;
+        let (region, bounds) = scan_region(&rows)?;
+        assert_eq!(bounds, area);
         for y in 0..area.bottom {
             for x in 0..5 {
                 // SAFETY: The test owns the live HRGN and queries its client pixel coordinates.

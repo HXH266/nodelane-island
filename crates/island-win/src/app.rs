@@ -265,7 +265,7 @@ impl App {
                     .as_ref()
                     .zip(desktop)
                     .is_none_or(|(old, new)| !old.same_coordinates(new));
-        let (rect, _) = desktop.map_or((display.rect, display.work), |d| (d.rect, d.input));
+        let rect = desktop.map_or(display.rect, |d| d.rect);
         let local = desktop.is_none();
         if rebase && self.captured.is_some() {
             self.release_capture()?;
@@ -316,13 +316,9 @@ impl App {
         };
         self.burst = None;
         self.displayed = None;
-        let region_reset =
-            layout_changed || rebase || old.rect != display.rect || old.work != display.work;
-        if region_reset {
+        if layout_changed || rebase || old.rect != display.rect || old.work != display.work {
             self.region = InputRegion::default();
             self.redraw = true;
-        }
-        if moved || layout_changed || region_reset {
             self.sample_foreground_with(now, None, bars.as_deref());
             self.update_region()?;
             self.sync_cursor(now)?;
@@ -570,18 +566,18 @@ impl App {
         self.restore_positions(reason)
     }
 
-    fn restore_positions(&mut self, reason: u32) -> Result<(), Error> {
+    fn restore_positions(&self, reason: u32) -> Result<(), Error> {
         if matches!(reason, WM_MOVE | WM_DISPLAYCHANGE) {
-            // Windows may reposition a popup itself while changing desktop topology.
             let (rect, _) = self.window_bounds();
-            let mut actual = RECT::default();
-            // SAFETY: The render HWND is owned by this PMv2 thread.
-            unsafe { GetWindowRect(self.render_window.0, &mut actual)? };
-            if actual != rect {
+            if self.render_window.rect()? != rect {
                 self.render_window.position(rect)?;
             }
-            // 输入窗的矩形由可交互区域决定，系统重排窗口后由同一份区域重新收紧。
-            self.update_region()?;
+            // 系统可能单独挪动弹窗。即使轮廓没变也要复位，沿用窗口内已有的命中区域。
+            if let Some(target) = self.region.window_rect()
+                && self.input_window.rect()? != target
+            {
+                self.input_window.position(target)?;
+            }
         }
         Ok(())
     }
@@ -1473,7 +1469,7 @@ impl App {
         }
         let region_changed = self.captured.is_none() && self.update_region()?;
         // 输入窗随交互轮廓移动后，按新的客户区原点重新放置分层编辑子窗。
-        if self.editor.is_some() {
+        if region_changed && self.editor.is_some() {
             self.sync_editor(now);
         }
         if region_changed || visibility_changed {

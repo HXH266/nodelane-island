@@ -1271,18 +1271,16 @@ fn input_window_is_a_tight_interactive_rectangle_for_window_detection() -> Resul
     settle(&mut app.stage, &mut now);
     app.draw(false, now)?;
     let work = app.display.work;
-    let rect = |window: &Window| -> Result<RECT, Error> {
-        let mut rect = RECT::default();
-        // SAFETY: The fixture owns this window on its UI thread.
-        unsafe { GetWindowRect(window.0, &mut rect)? };
-        Ok(rect)
-    };
-    let compact = rect(&app.input_window)?;
+    let compact = app.input_window.rect()?;
     assert_ne!(compact, work);
     assert!(compact.left >= work.left && compact.top >= work.top);
     assert!(compact.right <= work.right && compact.bottom <= work.bottom);
     assert!(compact.right - compact.left < work.right - work.left);
     assert!(compact.bottom - compact.top < work.bottom - work.top);
+    // 模拟系统在显示器重排时移动弹窗；轮廓未变也要把输入窗移回原位。
+    app.input_window.position(work)?;
+    app.restore_positions(WM_DISPLAYCHANGE)?;
+    assert_eq!(app.input_window.rect()?, compact);
     let frame = app.stage.frame();
     let blob = frame.blobs.iter().find(|b| b.interactive).unwrap();
     let contour = blob.contour;
@@ -1307,7 +1305,7 @@ fn input_window_is_a_tight_interactive_rectangle_for_window_detection() -> Resul
     app.stage.handle(Input::Up(contour.center), now);
     settle(&mut app.stage, &mut now);
     app.draw(false, now)?;
-    let expanded = rect(&app.input_window)?;
+    let expanded = app.input_window.rect()?;
     assert_ne!(expanded, work);
     assert_ne!(expanded, compact);
     assert!(expanded.right - expanded.left < work.right - work.left);
@@ -1525,6 +1523,9 @@ fn an_occluded_fullscreen_transition_sleeps_both_hwnds_and_wakes_before_the_firs
     let active = unsafe { GetActiveWindow() };
     app.set_windows_visible(true)?;
     assert_eq!(visible_windows(&app), (true, true));
+    // 第一帧之前即使没有可点击像素，截图工具仍能读到输入窗矩形。
+    let r = app.input_window.rect()?;
+    assert_eq!((r.right - r.left, r.bottom - r.top), (1, 1));
     assert!(
         !hit(&app),
         "a stale input contour became clickable before the first frame"
