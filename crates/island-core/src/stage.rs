@@ -34,8 +34,8 @@ use crate::{
     arbiter::{Arbiter, Notice, Owner, PluginPolicy, Visibility, WheelSeat},
     content::{Content, ContentPlan, DrawCommand},
     geometry::{
-        BLEED, DockEdge, DockPosition, MIN_COMPACT, Point, Taskbar, Viewport, contour_gap,
-        smoothstep,
+        BLEED, BRIDGE_GAP, DROP_MARGIN, DockEdge, DockPosition, MIN_COMPACT, Point, Taskbar,
+        Viewport, contour_gap, smoothstep,
     },
     layout::{self, CompactKind, Layout, NodeId, Paint, TextMeasurer, ViewPath},
     motion::BoxMotion,
@@ -173,7 +173,7 @@ pub enum Input {
     ExpandOnHover(bool),
     BeginNavigation,
     EndNavigation,
-    /// 宿主无法继续接收输入时只撤销菜单与导航，不代替用户关闭展开体。
+    /// 撤销胶囊拖动、菜单或导航，不代替用户关闭展开体。
     CancelInteraction,
     Key(NavigationKey),
     /// Release of a menu or button activation key (Enter or Space).
@@ -303,18 +303,19 @@ struct LayoutKey {
     expanded_limits: [u32; 2],
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Flight {
+    #[default]
     Queued,
     Restoring,
     Parked,
     Release,
     Drag,
 }
+#[derive(Default)]
 struct Park {
     members: Vec<ActivityId>,
-    reservation: u64,
-    requested: Option<(Viewport, Placement)>,
+    slot: Option<(DockPosition, Rect)>,
     flight: Flight,
     order: u64,
     center: Point,
@@ -382,10 +383,12 @@ struct SliderCapture {
 struct Drag {
     id: GroupId,
     members: Vec<ActivityId>,
+    on_demand: bool,
     grab: Point,
     minimal: bool,
     sampled: bool,
     edge: Option<DockEdge>,
+    taskbar: Option<Placement>,
 }
 
 struct DockDrag {
@@ -407,6 +410,7 @@ struct SegmentPlan {
 #[derive(PartialEq)]
 struct Target {
     id: BlobId,
+    taskbar_slot: Option<Rect>,
     segments: Vec<SegmentPlan>,
     rect: Rect,
     radius: f32,
@@ -443,7 +447,8 @@ pub struct Stage<M> {
     pin: Option<(ActivityId, Point)>,
     cache: HashMap<LayoutKey, Arc<Layout>>,
     more: Arc<Layout>,
-    placements: BTreeMap<GroupId, DetachedGroup>,
+    // 文件顺序就是停放顺序，与插件上线顺序及临时的绘制层级无关。
+    placements: Vec<(GroupId, DetachedGroup)>,
     parks: BTreeMap<GroupId, Park>,
     order: u64,
     bodies: Vec<Body>,
@@ -519,7 +524,7 @@ impl<M: TextMeasurer> Stage<M> {
             preview: None,
             pin: None,
             cache: HashMap::new(),
-            placements: BTreeMap::new(),
+            placements: Vec::new(),
             parks: BTreeMap::new(),
             order: 0,
             bodies: Vec::new(),
@@ -607,10 +612,8 @@ impl<M: TextMeasurer> Stage<M> {
     pub fn needs_escape(&self) -> bool {
         self.is_transient() && !self.arbiter.decision().dock.is_empty()
             || self.more_open() && !self.navigating() && !self.menu_open()
-            || self.slider.is_some()
-            || self.turning_page()
+            || self.capturing()
             || self.holding_pointer()
-            || self.dock_drag.is_some()
     }
     /// Win32 按下即捕获；抢占可能在达到起拖阈值前就取消手势。
     pub fn pointer_captured(&self) -> bool {
@@ -772,7 +775,6 @@ impl<M: TextMeasurer> Stage<M> {
                 self.peek_origin = None;
                 self.avoidance.reset_position();
                 self.dock_position = position;
-                self.retry_displaced();
                 self.sync_parking();
                 // 只保留待呈现的改动和需要避让的簇。
                 let visible = self
@@ -788,7 +790,6 @@ impl<M: TextMeasurer> Stage<M> {
             Input::MinimalThreshold(threshold) => {
                 if threshold != self.minimal_threshold {
                     self.minimal_threshold = threshold;
-                    self.retry_displaced();
                     self.sync_parking();
                 }
             }
@@ -818,6 +819,14 @@ impl<M: TextMeasurer> Stage<M> {
                     self.dirty = true;
                 }
                 self.cache.clear();
+                // 捕获中指针可能一直静止；按新工作区重新判断吸附并丢弃过期空隙。
+                if let Some(d) = &self.dock_drag
+                    && let Some(p) = self.cursor
+                    && d.viewport != self.monitor_at(p).1
+                {
+                    self.move_dock(p);
+                    return;
+                }
                 self.sync_parking();
                 // 工作区变化可能先于 UIA 通知到达，此时旧空隙已失效。
                 if self.taskbar_slot() != slot || self.has_top_bar(self.viewport) != top_bar {
@@ -870,9 +879,26 @@ impl<M: TextMeasurer> Stage<M> {
                 }
             }
             Input::CancelInteraction | Input::Key(NavigationKey::Escape)
-                if self.dock_drag.is_some() =>
+                if self.dragging_blob() =>
             {
-                self.release(false);
+                if let Some(d) = self.drag.take() {
+                    // 松手前 Placement 仍是原分组，取消后原胶囊立即可以接收合体。
+                    self.parks.get_mut(&d.id).expect("拖动中的胶囊").flight = Flight::Parked;
+                    if d.on_demand {
+                        self.arbiter.reveal_returned(&d.members);
+                    }
+                    self.sync_parking();
+                    // 撕出的临时胶囊已归还单元；跨屏撤销要同时对齐接回墨迹的原胶囊。
+                    let dragged = Anchor::Detached(d.id);
+                    if let Some(source) = d.members.iter().find_map(|id| self.anchor_for(id))
+                        && source != dragged
+                    {
+                        self.snap_layout(Some(source));
+                    }
+                    self.snap_to_viewport(Some(dragged));
+                } else {
+                    self.release(false);
+                }
             }
             Input::CancelInteraction => self.exit_interaction(),
             Input::Key(key) => self.navigation_key(key, at),

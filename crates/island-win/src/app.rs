@@ -768,10 +768,7 @@ impl App {
         }
         if let Some(w) = &self.taskbar {
             self.reservation.update(position, self.display);
-            w.set_active(
-                position.taskbar()
-                    || matches!(self.captured, Some(Gesture::Right | Gesture::AltLeft)),
-            );
+            w.set_active(self.stage.watches_taskbar());
         }
         dispatch(&mut self.stage);
         Ok(!rx.quitting())
@@ -1381,7 +1378,6 @@ impl App {
             self.desktop.as_ref(),
             self.stage.frame(),
             self.stage.menu().map(|m| m.hit_contour()),
-            self.stage.taskbar_slot(),
             self.stage.top_bar_slot(),
         )?)
     }

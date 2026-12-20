@@ -487,6 +487,10 @@ impl Arbiter {
             .and_then(|id| self.dock_order.iter().position(|i| i == id))
             .unwrap_or(self.dock_order.len());
         self.dock_order.splice(at..at, members.iter().cloned());
+        self.reveal_returned(members);
+    }
+
+    pub(crate) fn reveal_returned(&mut self, members: &[ActivityId]) {
         for id in members {
             self.park(id, false);
             if !self.on_demand.contains(id) {
@@ -686,6 +690,15 @@ impl Arbiter {
             });
         }
         self.reconcile(now);
+    }
+
+    pub(crate) fn set_parked<'a>(&mut self, members: impl Iterator<Item = &'a ActivityId>) {
+        for activity in self.activities.values_mut() {
+            activity.detached = false;
+        }
+        for id in members {
+            self.park(id, true);
+        }
     }
 
     pub(crate) fn park(&mut self, id: &ActivityId, detached: bool) {

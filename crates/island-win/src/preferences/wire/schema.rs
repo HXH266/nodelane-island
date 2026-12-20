@@ -231,7 +231,7 @@ variants!(ReducedMotionPolicy, System, Reduced, Full);
 record!(HotkeyConfig, enabled, binding);
 record!(ActivityId, plugin, id);
 record!(ChannelId, plugin, channel);
-record!(Placement, monitor, edge, fx, fy);
+record!(Placement, monitor, edge, fx, fy, taskbar);
 record!(DetachedGroup, members, placement);
 record!(Activity, id, channel, presentation, detached);
 variants!(Presentation, Compact, Minimal, Expanded);

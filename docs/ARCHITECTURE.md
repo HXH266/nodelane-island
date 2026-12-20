@@ -106,7 +106,7 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
 ## 窗口与输入
 
 - **Dock** 默认跟随光标，也可跟随前台窗口、跟随主屏或固定在指定显示器（按接口路径或设备名摘要标识，离线暂回主屏，接回恢复）。`DockPosition` 独立选择八个预设、沿边万分比或任务栏侧别，默认上中。**Detached Blob** 留在各自的停放屏幕。**Transient** 首发时记录指针所在屏幕和物理点，按需使用同一 UI 线程上的非激活窗口对，独立核对该屏工作区、DPI 和全屏状态，不参与吸附。
-- [双窗口分离](adr/0006-split-render-and-input-windows.md)：渲染窗口以 `WS_EX_LAYERED | WS_EX_TRANSPARENT` 跨进程穿透，覆盖虚拟桌面，按簇使用所在屏的缩放。[输入窗口](adr/0010-seamless-multi-segment-fusion.md)只接收各屏工作区内可交互 Blob、它们之间的液桥和菜单上的输入；在任务栏内只接收实测空隙内的 Dock 本体，在外部桌面顶栏上只接收贴顶 Dock 及其吸收展开体。输入窗的窗口矩形只包住当帧可交互像素行的外接矩形，随交互轮廓收紧，避免截图工具的窗口识别把透明工作区当成整屏窗口；`screenshot_hide` 只负责捕获像素亲和性，两者互不替代。
+- [双窗口分离](adr/0006-split-render-and-input-windows.md)：渲染窗口以 `WS_EX_LAYERED | WS_EX_TRANSPARENT` 跨进程穿透，覆盖虚拟桌面，按簇使用所在屏的缩放。[输入窗口](adr/0010-seamless-multi-segment-fusion.md)只接收各屏工作区内可交互 Blob、它们之间的液桥和菜单上的输入；在任务栏内只接收各自实测空隙内的 Dock 或 Detached Blob 本体，在外部桌面顶栏上只接收贴顶 Dock 及其吸收展开体。输入窗的窗口矩形只包住当帧可交互像素行的外接矩形，随交互轮廓收紧，避免截图工具的窗口识别把透明工作区当成整屏窗口；`screenshot_hide` 只负责捕获像素亲和性，两者互不替代。
 - **底部任务栏**：MTA 后台线程通过 UI Automation 批量读取控件边界，拖动或停靠期间订阅结构和几何变化，合并成最新快照交给 UI。宿主只在空隙内布局。[可选扩展](../scripts/taskbar/README.md)以未显示的标记窗口为占位请求，在 Explorer 内调整按钮组边距；宿主仍以实测结果为准。
 - **避让关闭按钮**：默认开启。仅在开启且 Dock 停靠在没有外部桌面顶栏的顶边时采集。前台与已跟踪窗口的移动、可见性变化先在 UI 线程读取 DWM 标题栏按钮边界并平移既有快照，再由按需启动的独立 MTA 线程合并 `100 ms` 内的窗口变更，受限读取顶部标签栏关闭按钮。标签栏订阅结构、位置、可见性、选中和启用变化，静默 `230 ms` 后复核已订阅窗口，连续变化时限时采样并在结束后复核。不监听窗口标题，不轮询。收起的 Compact 留出 `6 DIP` 间距向右寻找空位；本行放不下时，越过本行最先让出空间的按钮下沿，从原横坐标重新向右找。原位恢复安全 `1 s` 后归位，不改写 `DockPosition`。停用时撤销订阅并取消临时落点。
 - 前台窗口切换、重新显示或解除隐藏时，复用前台窗口通知核对普通前台窗口与外部桌面顶栏的实际 Z 序；外部顶栏持有前台焦点或展开弹出面板期间暂不抢层，待其交互结束并确认错序后，按渲染窗、输入窗、临时岛的顺序无激活地恢复置顶。
@@ -139,7 +139,7 @@ core 的 Arbiter 根据发布内容、Channel 策略、Detached 分组、用户�
 - **展开层（全局最多一个展开体）**：抢占顺序为 `prominent` > 用户展开（含更多和 Transient）> `banner`，同级 Alert 先进先出。单击某单元时，展开体对准**该单元主轴中心**以液桥向工作区内侧附着；同一 Activity 内同一元素在该单元与展开体之间迁移，胶囊内其余单元留在原位照常实时更新。所有 Alert 都附着在 Dock 上。
 - **Alert 时序**：同 `id` 原地更新，停留、排队与结束原因见 [ADR-0008](adr/0008-display-model-channels-attached-expansion.md#channel)。
 - **拖动与合体**：左键拖单元撕出 Activity，左键拖单单元 Detached Blob 直接平移。右键或 `Alt`+左键整条移动，静止右键打开菜单。以指针所在屏判断吸附。Dock 松手保存边和中心比例或任务栏侧别；Detached Blob 优先与 Dock 或另一静止 Detached Blob 按目标主轴合体，其次吸附，最后自由停放。Alert 不可拖动。几何与时序见视觉规格 2.6 节。
-- **Placement**：按 Detached Blob 分组持久化显示器标识、工作区归一化坐标 `(fx, fy)`、可选吸附边 `edge` 及其内部有序 `ActivityId` 列表，由持久化线程读写 `%LOCALAPPDATA%\Island\state\placement.toml`。每次松手或融合时立即写入一次，UI 线程只投递消息。无 `edge` 时自由停放；无屏幕标识或原屏离线时回退到主屏，接回原屏可恢复；合入 Dock 即清除其 Placement。
+- **Placement**：按停放顺序持久化每组的显示器标识、工作区归一化坐标 `(fx, fy)`、可选吸附边 `edge`、任务栏标记 `taskbar` 及其内部有序 `ActivityId` 列表，由持久化线程读写 `%LOCALAPPDATA%\Island\state\placement.toml`。每次松手或融合时立即写入一次，UI 线程只投递消息。无 `edge` 时自由停放；无屏幕标识或原屏离线时回退到主屏，接回原屏可恢复；合入 Dock 即清除其 Placement。
 - Activity 默认单击展开，可在[偏好](design/preferences.md#布局与导航)中开启「鼠标停留时展开」。切换同胶囊内的单元时，展开体水平移动；单击已展开单元、点击外部或移出后收起。单击 Idle、Dock 滚轮与聚焦快捷键共用按需候选和顺序。Dock [更多](design/visual-and-motion.md#31-dock-按需唤出与更多)在实际折叠项后补入未显示的按需项，逐行展示真实 Compact。点行正文切入 Dock 并直接展开。
 - [滚动正文](plugin-api/views/content.md#滚动正文)按发布身份、插件代次与 Key 区分文档，以首行字节位置和行内进度恢复阅读位置。先索引显式换行，在快照同步或输入时由 DirectWrite 精排当前视口、目标视口与弹簧行程。远跳分批处理，绘制复用行布局，静止零唤醒。
 

@@ -1,7 +1,7 @@
 use crate::native::{Desktop, Display, Projection, Window};
 use island_core::{
     geometry::{Contour, Point},
-    scene::{Anchor, BlobId, Cluster, Frame, MAX_CLUSTER_BLOBS},
+    scene::{Anchor, Cluster, Frame, MAX_CLUSTER_BLOBS},
     view::Rect,
 };
 use std::mem::ManuallyDrop;
@@ -33,7 +33,7 @@ impl Drop for Region {
 
 #[derive(Default, PartialEq)]
 struct Shape {
-    members: [Option<Contour>; MAX_CLUSTER_BLOBS],
+    members: [Option<(Contour, Option<Rect>)>; MAX_CLUSTER_BLOBS],
     links: [Option<(u8, u8, f32)>; MAX_CLUSTER_BLOBS - 1],
 }
 
@@ -54,7 +54,7 @@ impl Shape {
         for (slot, &i) in c.blobs().iter().enumerate() {
             let b = &f.blobs[i];
             if b.interactive {
-                s.members[slot] = Some(b.contour);
+                s.members[slot] = Some((b.contour, b.taskbar_slot));
             }
         }
         for (slot, e) in c.hit_folds(&f.blobs).enumerate() {
@@ -68,12 +68,17 @@ impl Shape {
         let mut bounds = [RECT::default(); MAX_CLUSTER_BLOBS];
         let (mut left, mut right) = (f32::NEG_INFINITY, f32::INFINITY);
         for (i, &member) in self.members.iter().enumerate() {
-            let Some(c) = member else { continue };
+            let Some((c, slot)) = member else { continue };
             let r = c.rect();
             bounds[i] = client_rect(d, r);
             left = left.max(r.x + c.blob.radius);
             right = right.min(r.right() - c.blob.radius);
-            contour_rows(d, c, rows);
+            // 只放开任务栏内胶囊本体的实测空隙，液桥和展开体仍裁到工作区。
+            let mut projection = d;
+            if let Some(slot) = slot {
+                projection.clip = Some(client_rect(d, slot));
+            }
+            contour_rows(projection, c, rows);
         }
         // 锚点与展开体的平直段有公共横坐标时，每行的各距离场及 smooth-min
         // 都从该处向两侧单调递增，可以二分找边界，避免逐帧逐像素算整片液桥。
@@ -295,7 +300,6 @@ pub(crate) struct InputRegion {
     installed: Vec<RECT>,
     target: Option<RECT>,
     menu: Option<Contour>,
-    slot: Option<Rect>,
     top_slot: Option<Rect>,
 }
 
@@ -309,10 +313,9 @@ impl InputRegion {
     }
 
     pub fn update(&mut self, window: &Window, d: Display, frame: &Frame) -> Result<bool> {
-        self.update_with_menu(window, d, None, frame, None, None, None)
+        self.update_with_menu(window, d, None, frame, None, None)
     }
 
-    #[expect(clippy::too_many_arguments)]
     pub fn update_with_menu(
         &mut self,
         window: &Window,
@@ -320,14 +323,12 @@ impl InputRegion {
         desktop: Option<&Desktop>,
         frame: &Frame,
         menu: Option<Contour>,
-        slot: Option<Rect>,
         top_slot: Option<Rect>,
     ) -> Result<bool> {
         let project =
             |x| desktop.map_or_else(|| Projection::input(d), |desk| desk.project(x, true));
         let mut changed = self.target.is_none()
             || self.menu != menu
-            || self.slot != slot
             || self.top_slot != top_slot
             || self.parts.len() != frame.clusters.len();
         self.parts
@@ -344,7 +345,6 @@ impl InputRegion {
             return Ok(false);
         }
         self.menu = menu;
-        self.slot = slot;
         self.top_slot = top_slot;
         self.rows.clear();
         for (_, part) in &self.parts {
@@ -352,17 +352,6 @@ impl InputRegion {
         }
         if let Some(c) = menu {
             contour_rows(project(c.center.x), c, &mut self.rows);
-        }
-        // 只有停靠区本体能越过工作区，液桥、展开体和拖动中的其他胶囊不能拦截任务栏。
-        if let Some(slot) = slot
-            && let Some(b) = frame
-                .blobs
-                .iter()
-                .find(|b| b.interactive && b.id == BlobId::Anchor(Anchor::Dock))
-        {
-            let mut d = project(slot.midpoint().x);
-            d.clip = Some(client_rect(d, slot));
-            contour_rows(d, b.contour, &mut self.rows);
         }
         if let Some(top) = top_slot {
             let mut d = project(top.midpoint().x);
