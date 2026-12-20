@@ -27,7 +27,7 @@ Windows 11 与 Windows 10 22H2（Build 19045）共用同一份 x64 安装程序�
 
 - `%APPDATA%\Island` 下的 `config.toml` 和宿主写入配置的临时文件。
 - `%LOCALAPPDATA%\Island` 下的 `packages`（受管插件和安装记录）、`state`（含 Placement 和 Safe Mode）、`logs`、`store-cache`、`shadow`、`updates`（下载的更新安装包）六个专用目录。
-- Windows 凭据管理器中受管插件和开发插件的[本机凭据](plugin-api/preferences/storage.md)，包括已卸载插件和旧签名的账号凭据。保留 `island-cli` 的发布密钥和签名身份。
+- Windows 凭据管理器中受管插件和开发插件的[本机凭据](plugin-api/preferences/storage.md)，包括已卸载插件和旧签名的账号凭据。保留 `island-cli` 的投稿令牌、插件源 API 密钥和签名身份。
 
 旧 `plugins` 源码、外部自定义路径和两处数据根目录中的其他内容保留。清理不会沿目录联接删除目标。遇到数据根目录重定向、文件占用或权限不足等情况会提示未完全清空；请核对上述位置，已删除的部分不会回滚。
 
@@ -69,7 +69,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\package.
 
 ### 构建输入
 
-默认 ZIP 包含 `island.exe`、`island-preferences.exe`、`island-updater.exe`、`lua51.dll`、所需 VC++ 运行库、`THIRD-PARTY-NOTICES.txt` 和 `manifest.json`。安装版不含 ZIP 更新程序。默认不带插件。作者工具 [island-cli.exe](design/plugin-publishing.md#打包与发布) 单独构建和分发。
+默认 ZIP 包含 `island.exe`、`island-preferences.exe`、`island-updater.exe`、`lua51.dll`、所需 VC++ 运行库、`THIRD-PARTY-NOTICES.txt` 和 `manifest.json`。安装版不含 ZIP 更新程序。默认不带插件。作者工具 [island-cli.exe](design/plugin-publishing.md#打包与发布) 单独构建，受邀开发者可从[开发者平台下载](https://island-dev.nodelane.net/apps/island-cli)。
 
 可选参数 `-Plugins` 接受本地 `.island` 路径数组。用 **64 位 Windows PowerShell 5.1** 直接调用脚本传递数组：
 

@@ -32,7 +32,7 @@ crates/
     preferences/  island-preferences.exe：GPUI 窗口、系统文件选择器、预览栅格化
   island/         宿主：组装、托盘、NodeLane Island 插件与偏好、商店、配置、Placement 持久化、单实例、日志
                   ZIP 更新程序 island-updater.exe：交接、逐文件更新和中断恢复
-                  独立作者工具 island-cli.exe：登录、打包、发布与源端下架
+                  独立作者工具 island-cli.exe：打包验签、截图托管、提审与进度查询、自管源发布与下架
 sdk/
   lua/               LuaLS 类型声明（含 island/http.d.lua）、呈现与表单模块
   include/island.h   原生模块回调宿主的 C ABI
@@ -176,7 +176,7 @@ core 的 Arbiter 根据发布内容、Channel 策略、Detached 分组、用户�
 | `%LOCALAPPDATA%\Island\logs\` | `island.log` 与上一轮 `.1`，各最多 4 MiB。写线程接收最多 512 条、每条正文最多 16 KiB；不可写时保留插件内存诊断，在「关于 → 诊断与文件」提示，不影响启动或 Safe Mode 归因 |
 | `%LOCALAPPDATA%\Island\state\` | Safe Mode 标记、`placement.toml`（Detached Blob 的 Placement）、`credential-cleanup.toml`（正常退出时尚待清理的凭据槽与版本）及最近自报 Priority 等运行态缓存 |
 | `%LOCALAPPDATA%\Island\shadow\` | 原生 DLL 影子拷贝 |
-| Windows 凭据库（CredMan / DPAPI） | `island.secrets` 按[来源和插件 ID](plugin-api/preferences/storage.md)隔离，访问锁内复核代次。作者工具另存各源 API 密钥和默认 Ed25519 签名身份。凭据不写入 `config.toml` |
+| Windows 凭据库（CredMan / DPAPI） | `island.secrets` 按[来源和插件 ID](plugin-api/preferences/storage.md)隔离，访问锁内复核代次。作者工具按平台根地址保存投稿令牌，按源索引地址保存 API 密钥，另存默认 Ed25519 签名身份。凭据不写入 `config.toml` |
 
 ## NodeLane Island 插件与偏好
 

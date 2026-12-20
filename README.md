@@ -101,6 +101,8 @@ git clone https://github.com/Wy2926/nodelane-island-plugin.git ..\island-plugins
 
 仅 Debug 或启用 `dev-tools` 的构建支持 `island --dev-plugins DIR`。指定[开发目录](docs/plugin-api/runtime.md#开发目录)后，保存源码即可热重载。正式版使用 `island-cli.exe` 打包后导入。
 
+官方插件源公网只读。受邀开发者从[开发者平台下载 CLI](https://island-dev.nodelane.net/apps/island-cli)，按[提审流程](docs/design/plugin-publishing.md#开发者平台提审)提交新插件或新版，审核通过后由平台上架。
+
 <details>
 <summary>插件兼容性与 Windows 通知</summary>
 
