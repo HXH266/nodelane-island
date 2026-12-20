@@ -11,7 +11,8 @@ use island_core::{
         SettingsSchema, Subpage, Subview, SummaryMetric,
         store::{Action, Item, Screenshot, Source, Status},
         window::{
-            Activity, AppUpdate, ChannelEdit, Installer, MonitorInfo, Plugin, Session, UpdateStage,
+            Activity, AppUpdate, ChannelEdit, Installer, MonitorInfo, Plugin, Session, Shortcut,
+            UpdateStage,
         },
     },
     stage::WindowMode,
@@ -300,7 +301,32 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
                     .unwrap_or_else(|| p.schema.get(key).unwrap().default.clone()),
             );
         }
-        Command::Hotkey(value) => s.environment.hotkey = *value,
+        Command::Hotkey {
+            target: (key, previous),
+            next,
+            replace,
+        } => {
+            if s.environment
+                .shortcuts
+                .iter()
+                .any(|r| &r.key == key && &r.binding != previous)
+            {
+                s.error = Some("快捷键已变更，请重试".into());
+                return;
+            }
+            s.error = None;
+            for row in Arc::make_mut(&mut s.environment.shortcuts) {
+                if &row.key == key {
+                    row.binding = *next;
+                    row.active = next.filter(|c| c.enabled).map(|c| c.binding);
+                } else if replace.as_ref().is_some_and(|(id, _)| id == &row.key) {
+                    row.active = None;
+                    if row.binding.map(|c| c.binding) == next.map(|c| c.binding) {
+                        row.binding = None;
+                    }
+                }
+            }
+        }
         Command::Monitor(value) => s.environment.monitor_policy = *value,
         Command::DockPosition(value) => s.environment.dock_position = *value,
         Command::Scale(value) => s.environment.scale = *value,
@@ -500,7 +526,35 @@ pub fn catalog() -> Snapshot {
     s.environment.version = env!("CARGO_PKG_VERSION").into();
     s.environment.update = AppUpdate::Current;
     s.environment.luajit = "LuaJIT 2.1".into();
-    s.environment.active_hotkey = Some(s.environment.hotkey.binding);
+    let mut shortcuts = Shortcut::host();
+    for (plugin, id, label, key) in [
+        (
+            "music",
+            "activity@test/live",
+            "展开或收起正在播放",
+            Some("Ctrl+Alt+M"),
+        ),
+        ("music", "play_pause@test", "播放 / 暂停", None),
+        ("music", "next@test", "下一首", Some("Ctrl+Alt+Right")),
+        ("timer", "activity@test/live", "展开或收起计时器", None),
+        ("timer", "toggle@test", "开始 / 暂停", None),
+    ] {
+        let active = key.map(|s| s.parse().unwrap());
+        shortcuts.push(Shortcut {
+            key: format!("{plugin}.{id}").into(),
+            plugin: Some(plugin.into()),
+            label: label.into(),
+            binding: active.map(|binding| island_core::HotkeyConfig {
+                enabled: true,
+                binding,
+            }),
+            active,
+            description: None,
+            removed: false,
+            error: None,
+        });
+    }
+    s.environment.shortcuts = shortcuts.into();
     s.environment.monitors = vec![
         MonitorInfo {
             id: 0x1111_1111,
@@ -712,6 +766,7 @@ pub fn catalog() -> Snapshot {
             log: "功能测试：示例日志".into(),
         });
     }
+    installed.sort_by(|a, b| a.id.cmp(&b.id));
     s.plugins = installed.into();
     let timer = &mut store.items[0];
     timer.tags = ["计时", "效率", "工具", "提醒", "专注"]

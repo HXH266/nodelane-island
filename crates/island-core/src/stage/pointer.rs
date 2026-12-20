@@ -473,7 +473,7 @@ impl<M: TextMeasurer> Stage<M> {
             Some(Owner::Activity(_) | Owner::Overflow(_))
         );
         let reading = if user_expanded {
-            self.keeps_user_expansion(p)
+            self.awaiting_pointer.is_some() || self.keeps_user_expansion(p)
         } else {
             self.within_expanded(p)
         };
@@ -546,12 +546,18 @@ impl<M: TextMeasurer> Stage<M> {
             self.feedback();
             return;
         }
-        self.arbiter.dock_hover(self.more_open(), self.now);
+        // 脱离岛等待移入时，Dock 上借出的按需单元仍须按时归还。
+        self.arbiter.dock_hover(
+            self.more_open() || self.awaiting_pointer.is_some() && self.dock_required(),
+            self.now,
+        );
         self.arbiter.banner_hover(false, self.now);
-        if matches!(
-            self.arbiter.decision().expanded,
-            Some(Owner::Activity(_) | Owner::Overflow(_))
-        ) {
+        if self.awaiting_pointer.is_none()
+            && matches!(
+                self.arbiter.decision().expanded,
+                Some(Owner::Activity(_) | Owner::Overflow(_))
+            )
+        {
             self.collapse_at
                 .get_or_insert(self.now.saturating_add(COLLAPSE_DELAY));
         } else {
@@ -565,8 +571,13 @@ impl<M: TextMeasurer> Stage<M> {
             .is_some_and(|(_, origin)| origin.distance(p) < 2.)
     }
 
-    pub(super) fn pointer_move(&mut self, p: Point) {
-        if self.cursor != Some(p) {
+    pub(super) fn pointer_move(&mut self, p: Point, gesture: bool) {
+        let moved = self.cursor != Some(p);
+        // 只认阅读区内的真实移动或手势，忽略同坐标补发的移动和其他胶囊上的滚轮。
+        if (moved || gesture) && self.awaiting_pointer.is_some() && self.within_expanded(p) {
+            self.awaiting_pointer = None;
+        }
+        if moved {
             self.stationary_wheel = false;
         }
         if !self.at_stationary_click(p) {
@@ -1096,6 +1107,53 @@ impl<M: TextMeasurer> Stage<M> {
         ready
     }
 
+    pub(super) fn open_activity(&mut self, id: ActivityId, toggle: bool) {
+        // 先核对目标再交接展开位，无效快捷键不能关闭当前临时岛。
+        if self.pointer_captured() || !self.arbiter.can_open_activity(&id) {
+            return;
+        }
+        self.dwell = None;
+        self.dismiss_transient(self.now);
+        let owner = Owner::Activity(id.clone());
+        if self.arbiter.decision().expanded.as_ref() == Some(&owner) {
+            if toggle {
+                self.exit_interaction();
+                self.close();
+            }
+            return;
+        }
+        self.exit_interaction();
+        // 按需和「更多」先切入 Dock，已脱离的活动留在原锚点，再按单击处理。
+        let anchor = match self.anchor_for(&id) {
+            Some(a @ Anchor::Detached(_)) => a,
+            _ => Anchor::Dock,
+        };
+        let seat = WheelSeat::Activity(id);
+        if anchor == Anchor::Dock {
+            self.dock_bar = false;
+            self.arbiter.show_dock_seat(&seat, self.now);
+        }
+        self.focus_seat(anchor, seat);
+        // 单击路径会立即复核原指针位置；快捷键展开时指针可能还在岛外。
+        self.awaiting_pointer = Some(owner.clone());
+        self.activate_hit(
+            Hit {
+                blob: BlobId::Anchor(anchor),
+                owner: Some(owner),
+                button: None,
+                toggle: None,
+                slider: None,
+                blocked: false,
+            },
+            None,
+            true,
+        );
+        if self.cursor.is_none() {
+            // 未采样到指针时没有命中复核，按新锚点接管或归还按需单元。
+            self.arbiter.dock_hover(anchor == Anchor::Dock, self.now);
+        }
+    }
+
     pub(super) fn activate_hit(&mut self, hit: Hit, click_point: Option<Point>, explicit: bool) {
         if hit.blocked || !self.allows_input(hit.blob) {
             return;
@@ -1201,10 +1259,7 @@ impl<M: TextMeasurer> Stage<M> {
         self.sync_content(None, None, open_at);
         // 只有明确点击或键盘展开才授权一次。等正文实际可交互后再挂载，悬停不借焦点。
         if explicit && opened {
-            self.pending_editor = self
-                .content
-                .scroll()
-                .and_then(|s| s.autofocus(&self.arbiter));
+            self.pending_editor = self.autofocus();
         }
     }
 }

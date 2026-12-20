@@ -198,6 +198,43 @@ impl MonitorInfo {
     }
 }
 
+/// 菜单、录制和确认框可跨快照存活，改绑双方都要保留操作时看到的原值。
+pub type ShortcutSelection = (Arc<str>, Option<HotkeyConfig>);
+
+#[derive(Clone)]
+pub struct Shortcut {
+    pub key: Arc<str>,
+    pub plugin: Option<Arc<str>>,
+    pub label: Arc<str>,
+    pub description: Option<Arc<str>>,
+    pub binding: Option<HotkeyConfig>,
+    pub active: Option<Hotkey>,
+    pub error: Option<String>,
+    pub removed: bool,
+}
+
+impl Shortcut {
+    pub fn selection(&self) -> ShortcutSelection {
+        (self.key.clone(), self.binding)
+    }
+
+    pub fn host() -> Vec<Self> {
+        crate::hotkey::HOST_COMMANDS
+            .into_iter()
+            .map(|(key, label)| Self {
+                key: key.into(),
+                plugin: None,
+                label: label.into(),
+                description: None,
+                binding: None,
+                active: None,
+                error: None,
+                removed: false,
+            })
+            .collect()
+    }
+}
+
 #[derive(Clone)]
 pub struct Environment {
     pub monitor_policy: MonitorPolicy,
@@ -211,9 +248,10 @@ pub struct Environment {
     pub reduced_motion: ReducedMotionPolicy,
     pub hide_policy: HidePolicy,
     pub autostart: bool,
-    pub hotkey: HotkeyConfig,
-    /// Windows 实际注册的聚焦快捷键；改绑冲突时可能仍是旧键。
-    pub active_hotkey: Option<Hotkey>,
+    pub shortcuts: Arc<[Shortcut]>,
+    /// 录制回传的宿主端点；无全局注册的独立窗口为零。
+    pub hotkey_input: u64,
+    pub captured_hotkey: Option<(u64, Hotkey)>,
     pub hotkey_error: Option<String>,
     pub notification_error: Option<String>,
     pub log_failed: bool,
@@ -236,8 +274,9 @@ impl Default for Environment {
             reduced_motion: ReducedMotionPolicy::default(),
             hide_policy: HidePolicy::default(),
             autostart: false,
-            hotkey: HotkeyConfig::default(),
-            active_hotkey: None,
+            shortcuts: Shortcut::host().into(),
+            hotkey_input: 0,
+            captured_hotkey: None,
             hotkey_error: None,
             notification_error: None,
             log_failed: false,
@@ -368,7 +407,11 @@ pub enum Command {
     ScreenshotHide(bool),
     AllowApp(WindowMode, String, bool),
     Autostart(bool),
-    Hotkey(HotkeyConfig),
+    Hotkey {
+        target: ShortcutSelection,
+        next: Option<HotkeyConfig>,
+        replace: Option<ShortcutSelection>,
+    },
     Accessibility,
     Open(Open),
     CheckUpdate,

@@ -10,6 +10,7 @@ mod overview;
 mod panel;
 mod preview;
 mod service;
+mod shortcuts;
 mod sources;
 mod store_detail;
 #[cfg(test)]

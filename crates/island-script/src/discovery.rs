@@ -6,10 +6,11 @@ mod schema;
 
 use config::Config;
 pub(crate) use config::validate_edits;
-pub use config::{dock_position_to_toml, monitor_policy_to_toml};
+pub use config::{bindings_from_overrides, dock_position_to_toml, monitor_policy_to_toml};
 use island_core::{
-    DockPosition, HotkeyConfig, IslandScale, MinimalThreshold, MonitorPolicy,
+    DockPosition, IslandScale, MinimalThreshold, MonitorPolicy,
     arbiter::PluginPolicy,
+    hotkey::Bindings,
     prefs::{PluginIcon, SettingValue, SettingsSchema},
     stage::{HidePolicy, ReducedMotionPolicy},
 };
@@ -24,6 +25,15 @@ use std::{
 };
 use thiserror::Error;
 use tracing::warn;
+
+/// Header 只描述插件自定义操作，Activity 的展开入口由宿主从发布信息生成。
+#[derive(Clone, Debug)]
+pub struct PluginCommand {
+    pub key: Arc<str>,
+    pub id: Arc<str>,
+    pub label: Arc<str>,
+    pub description: Option<Arc<str>>,
+}
 
 #[derive(Clone, Debug)]
 pub struct PluginSpec {
@@ -43,6 +53,7 @@ pub struct PluginSpec {
     pub tags: Vec<String>,
     pub source_url: Option<String>,
     pub schema: SettingsSchema,
+    pub commands: Arc<[PluginCommand]>,
     pub settings_diagnostics: Vec<OverrideDiagnostic>,
     id_line: usize,
     /// Absolute path of the single file or directory plugin's init.lua.
@@ -56,6 +67,11 @@ pub struct PluginSpec {
 }
 
 impl PluginSpec {
+    /// 来源只含前缀和摘要；斜杠把活动与同名的自定义操作隔开。
+    pub fn activity_key_prefix(&self) -> String {
+        format!("{}.activity@{}/", self.id, self.origin)
+    }
+
     /// 换签或移动开发入口后，不能沿用同 ID 的通知来源。
     pub fn notification_key(&self) -> String {
         format!("{}@{}", self.id, self.origin)
@@ -82,7 +98,7 @@ pub struct Discovery {
     pub(crate) notification_sources: Option<crate::notifications::Grants>,
     pub(crate) notification_error_line: Option<usize>,
     /// 快捷键单独校验，错误不阻断其他偏好和插件发现。
-    pub hotkey: Result<HotkeyConfig, DiscoveryError>,
+    pub hotkey: Result<Bindings, DiscoveryError>,
     pub rejected: Vec<RejectedEntry>,
 }
 

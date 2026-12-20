@@ -113,7 +113,11 @@ variants!(
     WindowHide(mode, value),
     ScreenshotHide(value),
     Autostart(value),
-    Hotkey(config),
+    Hotkey {
+        target,
+        next,
+        replace
+    },
     Accessibility,
     Open(location),
     CheckUpdate,
@@ -169,8 +173,9 @@ record!(
     reduced_motion,
     hide_policy,
     autostart,
-    hotkey,
-    active_hotkey,
+    shortcuts,
+    hotkey_input,
+    captured_hotkey,
     hotkey_error,
     notification_error,
     log_failed,
@@ -229,6 +234,17 @@ variants!(
 variants!(island_core::DockEdge, Top, Bottom, Left, Right);
 variants!(ReducedMotionPolicy, System, Reduced, Full);
 record!(HotkeyConfig, enabled, binding);
+record!(
+    Shortcut,
+    key,
+    plugin,
+    label,
+    description,
+    binding,
+    active,
+    error,
+    removed
+);
 record!(ActivityId, plugin, id);
 record!(ChannelId, plugin, channel);
 record!(Placement, monitor, edge, fx, fy, taskbar);

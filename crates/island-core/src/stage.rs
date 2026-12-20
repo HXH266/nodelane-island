@@ -156,7 +156,13 @@ pub enum Input {
     Scale(IslandScale),
     MinimalThreshold(MinimalThreshold),
     /// Registration is owned by the window host.
-    Hotkey(crate::hotkey::HotkeyConfig),
+    Hotkeys(crate::hotkey::Bindings),
+    /// 初始化后发布本代操作和正在发布的 Activity；空表撤销全部路由。
+    Commands(Arc<str>, u64, Arc<crate::hotkey::CommandTargets>),
+    /// 操作回调申请展开；窗口线程核对触发序号及代次。
+    ExpandCommand(ActivityId, u64, u64),
+    /// 自动入口切换展开状态，插件操作只展开；两者都不启动键盘导航。
+    OpenActivity(ActivityId, bool),
     Viewport(Viewport),
     /// 当前 Dock 屏幕的关闭按钮完整快照，与 Viewport.work 同坐标系的 DIP；空列表清除。
     CloseButtons(Vec<Rect>),
@@ -193,6 +199,13 @@ pub enum Input {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum StageEvent {
+    Command {
+        plugin: Arc<str>,
+        generation: u64,
+        id: Arc<str>,
+        serial: u64,
+    },
+    TogglePause,
     HostAlertShown(Arc<str>),
     AlertEnded(AlertId, u64, AlertEndReason),
     TransientExpanded(ActivityId),
@@ -480,6 +493,7 @@ pub struct Stage<M> {
     navigation: Option<Navigation>,
     editor: Option<(Hit, Option<Point>)>,
     pending_editor: Option<Hit>,
+    awaiting_pointer: Option<Owner>,
     collapse_at: Option<Duration>,
     manual_hidden: bool,
     hide_policy: HidePolicy,
@@ -555,6 +569,7 @@ impl<M: TextMeasurer> Stage<M> {
             navigation: None,
             editor: None,
             pending_editor: None,
+            awaiting_pointer: None,
             collapse_at: None,
             manual_hidden: false,
             hide_policy: HidePolicy::default(),
@@ -590,6 +605,11 @@ impl<M: TextMeasurer> Stage<M> {
     }
     pub fn drain_events(&mut self) -> impl Iterator<Item = StageEvent> + '_ {
         self.events.drain(..)
+    }
+
+    /// 窗口线程收到的快捷命令和同批按钮点击按输入顺序分发。
+    pub fn queue_command(&mut self, event: StageEvent) {
+        self.events.push(event);
     }
     /// The Activity's Presentation in the current layout target, before motion settles.
     pub fn presentation(&self, id: &ActivityId) -> Option<Presentation> {
@@ -796,7 +816,9 @@ impl<M: TextMeasurer> Stage<M> {
             Input::DockPosition(_)
             | Input::MonitorPolicy(_)
             | Input::Scale(_)
-            | Input::Hotkey(_) => {}
+            | Input::Hotkeys(_)
+            | Input::Commands(..)
+            | Input::ExpandCommand(..) => {}
             Input::AvoidCloseButtons(enabled) => self.avoid_close_buttons = enabled,
             Input::CloseButtons(buttons) => self.avoidance.observe(buttons),
             Input::Viewport(viewport) => {
@@ -872,6 +894,7 @@ impl<M: TextMeasurer> Stage<M> {
                 self.sync(None);
             }
             Input::BeginNavigation => self.begin_navigation(),
+            Input::OpenActivity(id, toggle) => self.open_activity(id, toggle),
             Input::EndNavigation => {
                 if self.navigating() || self.menu_open() {
                     self.exit_interaction();
@@ -904,7 +927,7 @@ impl<M: TextMeasurer> Stage<M> {
             Input::Key(key) => self.navigation_key(key, at),
             Input::KeyUp(_) => {}
             Input::Move(p) => {
-                self.pointer_move(p);
+                self.pointer_move(p, false);
                 if free_move && self.dwell.is_none() {
                     self.schedule_dwell(p);
                 }
@@ -916,7 +939,7 @@ impl<M: TextMeasurer> Stage<M> {
                     self.exit_interaction();
                 }
                 self.wheel_delta = 0;
-                self.pointer_move(p);
+                self.pointer_move(p, true);
                 if self.hover.is_none() {
                     self.close_user_expansion();
                 } else if let Some(hit) = self.hover.as_ref().filter(|h| self.allows_input(h.blob))
@@ -946,7 +969,7 @@ impl<M: TextMeasurer> Stage<M> {
                 }
             }
             Input::Up(p) => {
-                self.pointer_move(p);
+                self.pointer_move(p, true);
                 if self.holding_pointer() {
                     self.release_button(at);
                 } else {
@@ -961,7 +984,7 @@ impl<M: TextMeasurer> Stage<M> {
                 self.close_user_expansion();
             }
             Input::Wheel { point, delta } => {
-                self.pointer_move(point);
+                self.pointer_move(point, true);
                 let free = !self.capturing() && self.pressed.is_none();
                 // 精密滚轮按真实增量阅读，不能用切岛的节流和半格余量。
                 if free && self.scroll_at(point).is_some() {

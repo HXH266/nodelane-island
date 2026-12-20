@@ -837,6 +837,13 @@ impl<M: TextMeasurer> Stage<M> {
         handoff_at: Option<Duration>,
         open_at: Option<(BlobId, Point)>,
     ) {
+        // 按仲裁的展开对象交接，不按布局目标：排队恢复的脱离岛可能数帧后才有实体。
+        if self.awaiting_pointer.is_some()
+            && self.awaiting_pointer != self.arbiter.decision().expanded
+        {
+            self.awaiting_pointer = None;
+            self.arbiter.dock_hover(self.over_dock(), self.now);
+        }
         if !matches!(self.arbiter.decision().expanded, Some(Owner::Overflow(_))) {
             self.clear_more();
         }

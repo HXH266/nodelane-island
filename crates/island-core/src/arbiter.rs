@@ -311,6 +311,14 @@ impl Arbiter {
         self.activities.get(id).is_some_and(|a| a.grace.is_none())
     }
 
+    pub(crate) fn can_open_activity(&self, id: &ActivityId) -> bool {
+        self.allows_anchor_click()
+            && self
+                .activities
+                .get(id)
+                .is_some_and(|a| a.grace.is_none() && a.resident != Residency::Off)
+    }
+
     pub(crate) fn plugin_name<'a>(&'a self, id: &'a Arc<str>) -> &'a Arc<str> {
         self.policies
             .get(id)

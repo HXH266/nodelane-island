@@ -95,8 +95,8 @@ impl Backend for Unavailable {
         Vec::new()
     }
 
-    fn monitor_point(&self) -> Option<(i32, i32)> {
-        Some(self.controls.ui.monitor_point())
+    fn ui(&self) -> Option<&island_win::InputSender> {
+        Some(&self.controls.ui)
     }
 }
 
@@ -295,7 +295,11 @@ impl Window {
                 autostart::set_enabled(enabled).context("更改开机自动启动失败")?;
                 self.state.environment.autostart = enabled;
             }
-            Command::Hotkey(config) => runtime.hotkey(&self.controls.ui, config)?,
+            Command::Hotkey {
+                target,
+                next,
+                replace,
+            } => runtime.hotkey(&self.controls.ui, target, next, replace)?,
             Command::Open(open) => open_location(open, runtime.dev_root.as_deref())?,
             Command::Accessibility => bail!("此操作需要偏好窗口"),
         }
@@ -352,7 +356,7 @@ impl Backend for Window {
         handles
     }
 
-    fn monitor_point(&self) -> Option<(i32, i32)> {
-        Some(self.controls.ui.monitor_point())
+    fn ui(&self) -> Option<&island_win::InputSender> {
+        Some(&self.controls.ui)
     }
 }

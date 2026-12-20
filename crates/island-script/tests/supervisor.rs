@@ -1,6 +1,8 @@
 //! Exercise the production coordinator, OS notifications, native loader and outbox.
 #[path = "supervisor/batch.rs"]
 mod batch;
+#[path = "supervisor/commands.rs"]
+mod commands;
 #[path = "supervisor/dll_edits.rs"]
 mod dll_edits;
 #[path = "../src/fs_retry.rs"]
@@ -20,6 +22,7 @@ use island_core::{
     DockPosition, HotkeyConfig, IslandScale, MonitorPolicy, Stage,
     activity::{HostCommand, InterruptionLevel, Presentation, Residency},
     geometry::Viewport,
+    hotkey::PAUSE,
     layout::Monospace,
     stage::{Foreground, HidePolicy, Input, ReducedMotionPolicy},
     view::{Rect, ViewKind},
@@ -665,15 +668,15 @@ fn invalid_display_edits_keep_the_policies_and_removing_just_the_keys_restores_d
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let root = Temp::new();
     let (file, mut stage) = display_fixture(&root.0);
-    let policies = "monitor_policy = 'primary'\ndock_position = 'bottom_right'\nscale_percent = 125\nminimal_threshold_percent = 30\nreduced_motion = 'reduced'\nfullscreen_hide = false\nhotkey = 'Ctrl+Alt+Space'\nhotkey_enabled = false\n";
+    let policies = "monitor_policy = 'primary'\ndock_position = 'bottom_right'\nscale_percent = 125\nminimal_threshold_percent = 30\nreduced_motion = 'reduced'\nfullscreen_hide = false\n[shortcuts]\n'host.pause' = {binding='Ctrl+Alt+Space',enabled=false}\n";
     let settings = |priority| format!("[plugins.sample]\npriority = {priority}\n");
     let mut other = settings(40);
     fs::write(&file, format!("{policies}{other}")).unwrap();
     let rt = Runtime::open(&root.0);
     let mut now = SECOND;
     let initial = rt.until(|i| upsert(i, "sample", 12));
-    assert!(initial.iter().any(|i| matches!(i, Input::Hotkey(c)
-        if !c.enabled && c.binding == "Ctrl+Alt+Space".parse().unwrap())));
+    assert!(initial.iter().any(|i| matches!(i, Input::Hotkeys(c)
+        if !c[PAUSE].enabled && c[PAUSE].binding == "Ctrl+Alt+Space".parse().unwrap())));
     assert_reduced_display(
         &apply_display_inputs(&mut stage, initial, now),
         125,
@@ -741,7 +744,7 @@ fn invalid_display_edits_keep_the_policies_and_removing_just_the_keys_restores_d
         now += SECOND;
         let repaired = configured(revision);
         assert!(!rt.routes.has_config_error());
-        assert!(!repaired.iter().any(|i| matches!(i, Input::Hotkey(_))));
+        assert!(!repaired.iter().any(|i| matches!(i, Input::Hotkeys(_))));
         assert!(apply_display_inputs(&mut stage, repaired, now).is_empty());
         assert!(!stage.arbiter().hidden(), "fullscreen Dock after {marker}");
         stage.advance(0.016, now);
@@ -754,7 +757,7 @@ fn invalid_display_edits_keep_the_policies_and_removing_just_the_keys_restores_d
     assert!(
         inputs
             .iter()
-            .any(|i| matches!(i, Input::Hotkey(c) if *c == HotkeyConfig::default()))
+            .any(|i| matches!(i, Input::Hotkeys(c) if c.is_empty()))
     );
     now += SECOND;
     assert_display_defaults(&apply_display_inputs(&mut stage, inputs, now));

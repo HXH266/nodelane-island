@@ -6,8 +6,7 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 use island_core::{
-    DockPosition, Hotkey, HotkeyConfig, IslandScale, MinimalThreshold, MonitorPolicy,
-    ReducedMotionPolicy,
+    DockPosition, IslandScale, MinimalThreshold, MonitorPolicy, ReducedMotionPolicy,
     prefs::{
         PluginHealth,
         window::{AppUpdate, Open, UpdateStage},
@@ -714,51 +713,12 @@ impl Panel {
                 Command::ScreenshotHide,
             ));
 
-        // 改绑冲突时 Windows 可能仍保留旧键，实际生效值只取注册结果。
-        let hotkey = env.hotkey;
-        let active = match env.active_hotkey {
-            Some(key) => format!("当前生效：{key}"),
-            None if hotkey.enabled => "当前未注册".into(),
-            None => "已停用".into(),
-        };
-        let focus_label = "使用快捷键聚焦 NodeLane Island";
-        let enabled = toggle(
-            "hotkey-enabled",
-            focus_label,
-            hotkey.enabled,
-            locked,
-            cx.listener(move |p, &enabled, _, cx| {
-                p.send(Command::Hotkey(HotkeyConfig { enabled, ..hotkey }), cx)
-            }),
-        );
-        let bind = move |binding| Command::Hotkey(HotkeyConfig { binding, ..hotkey });
-        let keys = row()
-            .flex_wrap()
-            .child(shortcut(
-                hotkey.binding,
-                locked,
-                cx.processor(move |p, binding, _, cx| p.send(bind(binding), cx)),
-            ))
-            .child(
-                self.action("reset-hotkey", "复原", bind(Hotkey::default()), cx)
-                    .accessibility_label("复原快捷键")
-                    .disabled(locked || hotkey.binding == Hotkey::default()),
-            );
-        let startup = group(c)
-            .child(switch(
-                "登录时启动",
-                None,
-                env.autostart,
-                Command::Autostart,
-            ))
-            .child(divider(c))
-            .child(setting(c, focus_label, Some(&active), enabled))
-            .child(divider(c))
-            .child(setting(c, "组合键", None, keys));
-        let shortcuts = section("启动与快捷键", startup)
-            .when_some(env.hotkey_error.as_ref(), |s, error| {
-                s.child(info_bar(c, Severity::Warning, error.clone()))
-            });
+        let startup = group(c).child(switch(
+            "登录时启动",
+            None,
+            env.autostart,
+            Command::Autostart,
+        ));
 
         column()
             .gap(space::SECTION)
@@ -766,7 +726,7 @@ impl Panel {
             .child(section("停靠与外观", dock))
             .child(section("行为与动效", behavior))
             .child(section("隐藏与捕获", hiding))
-            .child(shortcuts)
+            .child(section("启动", startup))
     }
 
     pub(super) fn about(&self, width: Pixels, cx: &Context<Self>) -> Div {

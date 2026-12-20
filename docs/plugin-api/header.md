@@ -58,6 +58,10 @@ Channel 名不能全为空白，在同一插件内跨种类唯一。`host` 是�
 
 省略 Channel 或引用未知、保留、种类不符的名称时，Activity 和 Transient 使用 `default`，Alert 使用 `alert`。先取该默认名的同类声明，缺省时分别用 `always`、`banner`，再应用用户覆盖。只有请求的名称被替换时才记录警告。
 
+## Commands
+
+宿主自动为每个已发布的 Activity 提供展开或收起入口。需要自定义操作时，在同一块注释内增加可选的 `==Commands==` TOML 段。见[快捷命令与完整示例](commands.md)。用户在偏好窗口分配组合键。
+
 ## 用户覆盖
 
 宿主合并 `config.toml`。例如用户可单独关闭常驻显示、保留提醒并提高阈值：

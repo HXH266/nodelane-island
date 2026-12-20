@@ -15,9 +15,11 @@ use crate::{
     taskbar, top_bar,
 };
 use island_core::{
-    HotkeyConfig, IslandScale, MonitorPolicy, Stage,
+    IslandScale, MonitorPolicy, Stage,
+    activity::ActivityId,
     arbiter::Owner,
     geometry::Point,
+    hotkey::Bindings,
     scene::{BlobId, Frame},
     stage::{Gesture, HidePolicy, Input, NavigationKey, StageEvent},
 };
@@ -612,15 +614,50 @@ impl App {
                     self.stage.handle(input, now);
                     self.sync_close_buttons(now, true);
                 }
-                Message::Input(Input::Hotkey(config)) => {
-                    self.configure_hotkey(config, rx);
+                Message::Input(Input::Hotkeys(config)) => {
+                    self.configure_hotkeys(config, rx);
                 }
-                Message::ApplyHotkey(config, reply) => {
+                Message::Input(Input::Commands(plugin, generation, commands)) => {
+                    if let Some(keys) = &mut self.hotkeys
+                        && keys.commands(plugin, generation, commands)
+                    {
+                        let config = keys.bindings.clone();
+                        self.configure_hotkeys(config, rx);
+                    }
+                }
+                Message::Input(Input::ExpandCommand(id, generation, serial)) => {
+                    if self
+                        .hotkeys
+                        .as_mut()
+                        .is_some_and(|keys| keys.allow_expand(&id, generation, serial))
+                    {
+                        self.open_activity(id, false, now);
+                    }
+                }
+                Message::ReserveHotkey(key, binding, reply) => {
+                    let window = self.input_window.0;
                     let status = self
-                        .configure_hotkey(config, rx)
+                        .hotkeys
+                        .as_mut()
+                        .map(|keys| {
+                            let result = keys
+                                .reserve(&key, binding, |id, k| Registration::new(window, id, k));
+                            if matches!(result, HotkeyStatus::Conflict { .. }) {
+                                rx.publish_conflict(key, result);
+                            }
+                            result
+                        })
                         .ok_or(Error::Check("global hotkey registration unavailable"));
                     // 每个请求独占一个容量为 1 的应答槽；后台退出也不阻塞 UI。
                     let _ = reply.try_send(status);
+                }
+                Message::FinishHotkeys(config) => {
+                    if let Some(config) = config {
+                        self.configure_hotkeys(config, rx);
+                    }
+                    if let Some(keys) = &mut self.hotkeys {
+                        keys.release_reservation();
+                    }
                 }
                 Message::Input(Input::BeginNavigation) => self.begin_navigation(now)?,
                 Message::Input(Input::HidePolicy(policy, _)) => {
@@ -703,7 +740,17 @@ impl App {
             {
                 self.discard_renderer();
             }
+            // 岛内点击不切换前台。主岛、临时岛和编辑框收到的新手势都优先于迟到的展开请求。
+            if matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MOUSEWHEEL)
+                && let Some(keys) = &mut self.hotkeys
+            {
+                keys.cancel_expand();
+            }
             self.transient_message(&msg, now);
+            if msg.hwnd == self.input_window.0 && msg.message == WM_HOTKEY {
+                self.hotkey_message(&msg, now, rx)?;
+                continue;
+            }
             if msg.hwnd == self.input_window.0 && msg.message == EDITOR_CHANGED {
                 if let Some(editor) = &mut self.editor
                     && editor.hwnd().0 as usize == msg.wParam.0
@@ -784,23 +831,68 @@ impl App {
         self.redraw = true;
     }
 
-    fn configure_hotkey(
+    fn configure_hotkeys(&mut self, config: Bindings, rx: &mailbox::InputReceiver) {
+        if let Some(keys) = &mut self.hotkeys {
+            let window = self.input_window.0;
+            rx.publish_hotkey(keys.apply(config, |id, key| Registration::new(window, id, key)));
+        }
+    }
+
+    fn hotkey_message(
         &mut self,
-        config: HotkeyConfig,
+        msg: &MSG,
+        now: Duration,
         rx: &mailbox::InputReceiver,
-    ) -> Option<HotkeyStatus> {
-        let keys = self.hotkeys.as_mut()?;
-        let window = self.input_window.0;
-        let status = keys.apply(config, |id, key| Registration::new(window, id, key));
-        rx.publish_hotkey(status);
-        Some(status)
+    ) -> Result<(), Error> {
+        use keyboard::Target;
+        let Some(keys) = &mut self.hotkeys else {
+            return Ok(());
+        };
+        let Some((binding, target)) = keys.matched(msg) else {
+            return Ok(());
+        };
+        if keyboard::intercepted(msg, |id| rx.capture_hotkey(id, binding)) {
+            return Ok(());
+        }
+        let serial = keys.trigger(&target);
+        match target {
+            Target::Preferences => {
+                self.stage.queue_command(StageEvent::Menu(
+                    island_core::stage::MenuAction::Preferences(Default::default()),
+                ));
+                self.stage.handle(Input::EndNavigation, now);
+                self.sync_hook(now)?;
+            }
+            Target::Pause => self.stage.queue_command(StageEvent::TogglePause),
+            Target::Action {
+                plugin,
+                generation,
+                id,
+            } => self.stage.queue_command(StageEvent::Command {
+                plugin,
+                generation,
+                id,
+                serial,
+            }),
+            Target::Toggle(id) => {
+                self.open_activity(id, true, now);
+                self.sync_hook(now)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn open_activity(&mut self, id: ActivityId, toggle: bool, now: Duration) {
+        if self.captured.is_none() {
+            self.stage.handle(Input::OpenActivity(id, toggle), now);
+        }
     }
 
     fn begin_navigation(&mut self, now: Duration) -> Result<(), Error> {
         if self.captured.is_some() || !self.stage.can_navigate() {
             return Ok(());
         }
-        if !self.testing() {
+        if !self.testing() && self.keyboard_focus.is_none() {
             self.set_windows_visible(true)?;
             let Some(focus) = KeyboardFocus::enter(self.input_window.0)? else {
                 return Ok(());
@@ -816,10 +908,6 @@ impl App {
     }
 
     fn keyboard_message(&mut self, msg: &MSG, now: Duration) -> Result<bool, Error> {
-        if self.hotkeys.as_ref().is_some_and(|keys| keys.matches(msg)) {
-            self.begin_navigation(now)?;
-            return Ok(true);
-        }
         if msg.message == FOCUS_LOST {
             // 父窗移焦给 EDIT 也会收到失焦通知，按当前交互实际要求的焦点去重。
             let expected = self
@@ -1332,6 +1420,9 @@ impl App {
         let outside_down = matches!(input, Input::OutsideDown);
         self.stage.handle(input, now);
         if outside_down {
+            if let Some(keys) = &mut self.hotkeys {
+                keys.cancel_expand();
+            }
             // 一次操作可能同时投递按下和窗口事件，退役本代监听，避免影响下一次交互。
             self.hook = None;
             if self.captured.is_some() && !self.stage.capturing() {
@@ -1629,13 +1720,14 @@ fn run_app<F: FnMut(StageEvent)>(
     connect: impl FnOnce(InputSender) -> Result<F, Error>,
 ) -> Result<(), Error> {
     let probing = options.probing();
-    let (out, receiver) = mailbox::channel(&app.monitor_point)?;
+    let (mut out, receiver) = mailbox::channel(&app.monitor_point)?;
     let register_hotkey = std::cfg_select! {
         test => false,
         any(debug_assertions, feature = "dev-tools") => !options.skip_global_hotkey && !probing,
         _ => true,
     };
     if register_hotkey {
+        out.hotkey_input = app.input_window.0.0 as u64;
         app.hotkeys = Some(Hotkeys::default());
     }
     let mut events = connect(out)?;
