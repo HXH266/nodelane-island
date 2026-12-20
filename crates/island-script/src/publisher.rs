@@ -21,7 +21,7 @@ pub fn random_seed() -> windows::core::Result<[u8; 32]> {
     Ok(seed)
 }
 
-pub fn read_api_key() -> io::Result<String> {
+pub fn read_api_key(label: &str) -> io::Result<String> {
     let mut mode = CONSOLE_MODE::default();
     // 禁用回显后才提示输入；重定向时 GetConsoleMode 失败，绝不退回明文输入。
     // SAFETY: 标准输入句柄由进程持有，模式输出指针在调用期间有效。
@@ -34,15 +34,15 @@ pub fn read_api_key() -> io::Result<String> {
         )?;
         input
     };
-    let result = prompt(input);
+    let result = prompt(input, label);
     // SAFETY: 无论读取成功、取消还是出错，均先用同一句柄恢复原模式。
     unsafe { SetConsoleMode(input, mode)? };
     writeln!(io::stderr())?;
     result
 }
 
-fn prompt(input: HANDLE) -> io::Result<String> {
-    write!(io::stderr(), "API 密钥（输入不回显）：")?;
+fn prompt(input: HANDLE, label: &str) -> io::Result<String> {
+    write!(io::stderr(), "{label}（输入不回显）：")?;
     // 让 Ctrl+C 唤醒读取而非直接终止进程，确保控制台模式可恢复。
     let mut control = CONSOLE_READCONSOLE_CONTROL {
         nLength: size_of::<CONSOLE_READCONSOLE_CONTROL>() as u32,

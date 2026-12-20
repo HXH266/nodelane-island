@@ -7,8 +7,8 @@ mod args;
 mod tests;
 
 use anyhow::{Context, Result, anyhow, ensure};
-use args::Command;
-use island::feed::{self, Feed};
+use args::{Command, Target};
+use island::feed::{self, Feed, Portal};
 use island_script::{Credentials, package, publisher};
 use std::{
     fs::{self, File},
@@ -38,18 +38,90 @@ fn run(command: Command) -> Result<()> {
             }
             println!("{}-{}.island", r.id, r.version);
         }
-        Command::Login { source } => {
-            let key =
-                publisher::read_api_key().context("未读取到密钥，请在交互式控制台运行 login")?;
+        Command::Login(target) => {
+            let label = match &target {
+                Target::Source(_) => "API 密钥",
+                Target::Portal(_) => "投稿令牌",
+            };
+            eprintln!("登录 {}", target.url());
+            let key = publisher::read_api_key(label).context("请在交互式控制台运行 login")?;
             ensure!(
                 !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic()),
-                "API 密钥无效"
+                "{label}无效"
             );
+            if let Target::Portal(portal) = &target {
+                // 只在平台确认本人的访问权限后替换已有令牌。
+                portal.submissions(&key, None)?;
+            }
             credentials()?
-                .set(&api_slot(&source), key.as_bytes())
-                .context("无法保存 API 密钥")?;
-            println!("已保存此源的 API 密钥。");
+                .set(&api_slot(target.url()), key.as_bytes())
+                .context("无法保存登录凭据")?;
+            println!("已保存{label}。");
         }
+        Command::Logout(target) => {
+            credentials()?.delete(&api_slot(target.url()))?;
+            println!("已清除 {} 的本机登录凭据。", target.url());
+        }
+        Command::Screenshot {
+            input,
+            alt,
+            output,
+            portal,
+        } => {
+            let token = api_key(portal.origin())?;
+            ensure!(
+                input
+                    .extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("png")),
+                "请选择 PNG 截图"
+            );
+            let (_, png) =
+                package::read_locked(&input, 8 * 1024 * 1024)?.context("请选择独立的 PNG 文件")?;
+            // 原图上传后立即公开，先独占创建清单，避免输出路径冲突时已经发出截图。
+            let upload = || portal.screenshot(&token, &png, &alt);
+            if let Some(path) = output {
+                save_new(&path, upload)?;
+                println!("已保存截图清单：{}", path.display());
+            } else {
+                println!("{}", upload()?);
+            }
+        }
+        Command::Submit {
+            input,
+            source_zip,
+            key,
+            portal,
+        } => {
+            let token = api_key(portal.origin())?;
+            // 目录打包会递归收集文件。独占附件直至打包完成，避免把私有源码也打进公开包。
+            let file;
+            let source = if let Some(path) = source_zip {
+                ensure!(
+                    path.extension()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("zip")),
+                    "--source-zip 须为 ZIP 文件"
+                );
+                file = File::options()
+                    .read(true)
+                    .share_mode(0)
+                    .open(path)
+                    .context("无法打开源码 ZIP")?;
+                let mut bytes = Vec::new();
+                (&file)
+                    .take(package::MAX_PACKAGE + 1)
+                    .read_to_end(&mut bytes)?;
+                Some(bytes)
+            } else {
+                None
+            };
+            let data = publish_data(&input, key.as_deref())?;
+            let item = portal.submit(&token, &data, source.as_deref())?;
+            println!(
+                "已提交审核：{} {} · #{}",
+                item.plugin, item.version, item.id
+            );
+        }
+        Command::Status(portal) => status(&portal)?,
         Command::Pack { input, key, output } => {
             let data = pack(&input, key.as_deref())?;
             let output = save_package(&data, output)?;
@@ -83,21 +155,57 @@ fn run(command: Command) -> Result<()> {
     Ok(())
 }
 
+fn status(portal: &Portal) -> Result<()> {
+    let token = api_key(portal.origin())?;
+    let mut before = None;
+    loop {
+        let items = portal.submissions(&token, before)?;
+        if before.is_none() && items.is_empty() {
+            println!("暂无提交记录。");
+        }
+        for item in &items {
+            package::validate_id(&item.plugin)?;
+            package::version(&item.version)?;
+            let state = match item.state.as_str() {
+                "pending" => "待审核",
+                "rejected" => "已退回",
+                "approved" => "待确认上架",
+                "published" => "已上架",
+                "yanked" | "rolled_back" | "deprecated" => "已撤回",
+                _ => anyhow::bail!("无法识别审核状态"),
+            };
+            let reason = item
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .replace(char::is_control, " ");
+            println!(
+                "#{}  {} {}  {state}  {reason}",
+                item.id, item.plugin, item.version
+            );
+        }
+        if items.len() < Portal::PAGE_SIZE {
+            return Ok(());
+        }
+        before = items.last().map(|item| item.id);
+    }
+}
+
 fn credentials() -> Result<Credentials> {
     Ok(Credentials::with_prefix("Island-publisher", "cli")?)
 }
 
 fn api_slot(source: &str) -> String {
-    // CredMan 目标名不区分大小写，按规范化后的完整服务索引摘要隔离各源。
+    // 源使用完整索引，平台只用根地址；同域名的两种凭据也不会混用。
     format!("api-{}", package::sha256(source.as_bytes()))
 }
 
 fn api_key(source: &str) -> Result<String> {
     let bytes = credentials()?
         .get(&api_slot(source))
-        .context("无法读取 API 密钥")?
-        .context("此源尚未登录，请先运行 island-cli login --source URL")?;
-    String::from_utf8(bytes).map_err(|_| anyhow!("API 密钥无效，请重新登录"))
+        .context("无法读取登录凭据")?
+        .with_context(|| format!("尚未登录 {source}，请先运行 island-cli login（自建平台用 --portal，插件源用 --source）"))?;
+    String::from_utf8(bytes).map_err(|_| anyhow!("凭据无效，请重新登录"))
 }
 
 fn signing_seed() -> Result<[u8; 32]> {
@@ -144,15 +252,28 @@ fn save_package(data: &[u8], output: Option<PathBuf>) -> Result<PathBuf> {
     let release = package::verify_package(data)?.release;
     let output =
         output.unwrap_or_else(|| format!("{}-{}.island", release.id, release.version).into());
-    // 输出可能误指向源码或 --key；只创建新文件，不截断已有内容。
-    let mut file =
-        File::create_new(&output).context("无法新建插件包，请检查输出路径或文件是否已存在")?;
-    if let Err(error) = file.write_all(data).and_then(|_| file.sync_all()) {
-        drop(file);
-        let _ = fs::remove_file(&output);
-        return Err(error).context("写入插件包失败");
-    }
+    save_new(&output, || Ok(data))?;
     Ok(output)
+}
+
+fn save_new<T: AsRef<[u8]>>(output: &Path, produce: impl FnOnce() -> Result<T>) -> Result<()> {
+    // 输出可能误指向源码或 --key；只创建新文件，不截断已有内容。
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(output)
+        .context("无法新建文件，请检查输出路径或文件是否已存在")?;
+    if let Err(error) = produce().and_then(|data| {
+        file.write_all(data.as_ref())
+            .and_then(|_| file.sync_all())
+            .context("写入文件失败")
+    }) {
+        drop(file);
+        let _ = fs::remove_file(output);
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn publish_data(input: &Path, key: Option<&Path>) -> Result<Vec<u8>> {

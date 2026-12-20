@@ -6,7 +6,7 @@ fn parse(args: &[&str]) -> Result<Command> {
 
 #[test]
 fn login_and_publish_use_the_same_normalized_source() -> Result<()> {
-    let Command::Login { source } = parse(&[
+    let Command::Login(Target::Source(source)) = parse(&[
         "login",
         "--source",
         "https://EXAMPLE.invalid:443/feeds/plugins/",
@@ -37,9 +37,70 @@ fn login_and_publish_use_the_same_normalized_source() -> Result<()> {
 }
 
 #[test]
+fn credentials_are_isolated_even_on_the_same_origin() -> Result<()> {
+    let Command::Login(login) = parse(&["login", "--portal", "https://EXAMPLE.org:443/"])? else {
+        panic!("expected portal login")
+    };
+    let Command::Submit {
+        portal, source_zip, ..
+    } = parse(&[
+        "submit",
+        "demo.island",
+        "--source-zip",
+        "源码.zip",
+        "--portal",
+        "https://example.org",
+    ])?
+    else {
+        panic!("expected submit")
+    };
+    assert_eq!(source_zip.as_deref(), Some(Path::new("源码.zip")));
+    assert_eq!(api_slot(login.url()), api_slot(portal.origin()));
+    assert_ne!(
+        api_slot(login.url()),
+        api_slot(&feed::normalize(login.url())?)
+    );
+    let Command::Status(default) = parse(&["status"])? else {
+        panic!("expected status")
+    };
+    assert_eq!(default.origin(), "https://island-dev.nodelane.net");
+    Ok(())
+}
+
+#[test]
 fn invalid_commands_do_not_echo_values() {
     for args in [
         &["login", "--api-key=not-a-real-key"][..],
+        &[
+            "login",
+            "--source",
+            "https://example.org",
+            "--portal",
+            "https://example.org",
+        ],
+        &["login", "--portal", "https://not-a-real-key@example.org"],
+        &["login", "--portal", "http://example.org"],
+        &["submit", "demo.island", "--source", "https://example.org"],
+        &[
+            "submit",
+            "demo.island",
+            "--source-zip",
+            "a.zip",
+            "--source-zip",
+            "b.zip",
+        ],
+        &[
+            "publish",
+            "demo.island",
+            "--source",
+            "https://example.org",
+            "--source-zip",
+            "a.zip",
+        ],
+        &["submit", "--portal", "https://example.org"],
+        &["status", "--portal", "https://example.org/feeds/a/.."],
+        &["screenshot", "demo.png"],
+        &["publish", "--portal", "https://example.org"],
         &[
             "login",
             "--source",
@@ -74,6 +135,21 @@ fn invalid_commands_do_not_echo_values() {
         };
         assert!(!error.to_string().contains("not-a-real-key"));
     }
+}
+
+#[test]
+fn screenshot_conflict_skips_upload_and_failure_releases_path() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("island-shots-{}.json", std::process::id()));
+    let failed = save_new(&path, || -> Result<String> {
+        anyhow::bail!("上传失败")
+    });
+    assert_eq!(failed.unwrap_err().to_string(), "上传失败");
+    assert!(!path.exists());
+    save_new(&path, || Ok("原有清单"))?;
+    assert!(save_new(&path, || -> Result<String> { panic!("不应上传") }).is_err());
+    assert_eq!(fs::read_to_string(&path)?, "原有清单");
+    fs::remove_file(path)?;
+    Ok(())
 }
 
 #[test]

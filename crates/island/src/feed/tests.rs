@@ -1,4 +1,4 @@
-use crate::feed::{Feed, normalize, screenshot};
+use crate::feed::{Feed, Portal, normalize, screenshot};
 use anyhow::Result;
 use std::{io::Read, net::TcpListener, sync::mpsc, thread, time::Duration};
 #[path = "test_server.rs"]
@@ -33,6 +33,106 @@ fn canonical_index_and_rejected_aliases() -> Result<()> {
     ] {
         assert!(normalize(invalid).is_err(), "{invalid}");
     }
+    Ok(())
+}
+
+#[test]
+fn portal_requires_an_exact_pending_receipt_without_following_redirects() -> Result<()> {
+    use island_script::package;
+    use serde_json::json;
+    let dir = std::env::temp_dir().join(format!("island-submit-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let file = dir.join("demo.lua");
+    std::fs::write(
+        &file,
+        "--[[\n==IslandPlugin==\n@id demo\n@name 示例\n@version 1.0.0\n@api 1\n==/IslandPlugin==\n]]",
+    )?;
+    let data = package::pack(&file, &[7; 32], |_| unreachable!())?;
+    std::fs::remove_dir_all(dir)?;
+    let sha = package::sha256(&data);
+    let receipt = |state: &str, digest: &str| {
+        json!({
+            "id": 9, "plugin": "demo", "version": "1.0.0", "digest": digest, "state": state
+        })
+        .to_string()
+    };
+    let token = format!("kfr_{}", "a".repeat(40));
+    let (origin, requests) = server(|base| {
+        vec![
+            reply(201, &receipt("pending", &sha)),
+            reply(201, &receipt("pending", "different")),
+            reply(201, &receipt("published", &sha)),
+            format!(
+                "HTTP/1.1 307 Redirect\r\nLocation: {base}/api/v2/package\r\nContent-Length: 0\r\n\r\n"
+            )
+            .into_bytes(),
+            reply(401, &token),
+        ]
+    });
+    let portal = Portal::new(&origin)?;
+    assert_eq!(portal.submit(&token, &data, None)?.id, 9);
+    for _ in 0..3 {
+        assert!(portal.submit(&token, &data, None).is_err());
+    }
+    let Err(error) = portal.submissions(&token, None) else {
+        panic!("expected 401")
+    };
+    assert!(!error.to_string().contains(&token));
+    for method in ["POST", "POST", "POST", "POST", "GET"] {
+        let (headers, body) = requests.try_recv()?;
+        assert!(headers.starts_with(&format!("{method} /api/submissions HTTP/1.1")));
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains(&format!("authorization: bearer {token}"))
+        );
+        assert!(!headers.to_ascii_lowercase().contains("x-nuget-apikey"));
+        if method == "POST" {
+            assert_eq!(body, data);
+        }
+    }
+    // 服务端只确认原包或返回另一份附件摘要时，不能报告提审成功。
+    let zip = b"PK\x03\x04source";
+    let mut item: serde_json::Value = serde_json::from_str(&receipt("pending", &sha))?;
+    let (origin, _requests) = server(|_| {
+        let missing = reply(201, &item.to_string());
+        item["sourceDigest"] = json!(sha);
+        let wrong = reply(201, &item.to_string());
+        item["sourceDigest"] = json!(package::sha256(zip));
+        vec![missing, wrong, reply(201, &item.to_string())]
+    });
+    let portal = Portal::new(&origin)?;
+    assert!(portal.submit(&token, &data, Some(zip)).is_err());
+    assert!(portal.submit(&token, &data, Some(zip)).is_err());
+    assert_eq!(portal.submit(&token, &data, Some(zip))?.id, 9);
+    Ok(())
+}
+
+#[test]
+fn screenshot_keeps_the_original_link_but_checks_its_origin_and_digest() -> Result<()> {
+    let png = b"\x89PNG\r\n\x1a\n";
+    let token = format!("kfr_{}", "a".repeat(40));
+    let links = |base: &str| {
+        let url = format!(
+            "{base}/screenshots/{}.png",
+            island_script::package::sha256(png)
+        );
+        serde_json::json!([{"url": url, "alt": "界面+"}]).to_string()
+    };
+    let (origin, _requests) = server(|base| {
+        vec![
+            reply(201, &links(&base.replace("http:", "HTTP:"))),
+            reply(201, &links("https://example.org")),
+            reply(201, &links(base).replace(".png", "0.png")),
+        ]
+    });
+    let portal = Portal::new(&origin)?;
+    assert_eq!(
+        portal.screenshot(&token, png, "界面+")?,
+        links(&origin.replace("http:", "HTTP:"))
+    );
+    assert!(portal.screenshot(&token, png, "界面+").is_err());
+    assert!(portal.screenshot(&token, png, "界面+").is_err());
     Ok(())
 }
 

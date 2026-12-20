@@ -2,7 +2,7 @@
 
 ## 打包与发布
 
-**仓库插件**：按 `island-plugins` 的 [docs/guide/publish.md](https://github.com/Wy2926/nodelane-island-plugin/blob/main/docs/guide/publish.md) 执行，只提交 `packages/` 中联测通过的原包。
+**仓库插件**：按 `island-plugins` 的 [docs/guide/publish.md](https://github.com/Wy2926/nodelane-island-plugin/blob/main/docs/guide/publish.md) 执行，提交 `packages/` 中联测通过的原包。
 
 ### 开发者平台提审
 
@@ -23,7 +23,9 @@ $pkg = 'D:\dev\quota-1.2.0.island'
 | 独立源码 | `& $cli pack D:\dev\quota --output $pkg`。已有签名包跳过截图和打包 |
 | 验签 | `& $cli verify $pkg`，核对输出的 ID、版本。只打包到此为止 |
 
-提审原包（≤ 64 MiB）：[网页上传](https://island-dev.nodelane.net/publish)或执行：
+提审原包：[网页上传](https://island-dev.nodelane.net/publish)或执行下方命令。可附源码 ZIP，放在插件目录外，与原包合计 ≤ 64 MiB，仅投稿人和审核员可登录下载，只有原包上架。
+
+附源码时，用 `& $cli submit $pkg --source-zip D:\dev\source.zip` 替换下方首行（CLI `0.4.9-portal.2` 起）。
 
 ```powershell
 & $cli submit $pkg
@@ -31,7 +33,7 @@ if ($LASTEXITCODE) { throw '提审未确认，先查 status' }
 & $cli status
 ```
 
-`submit` 核对提交号、ID、版本、整包 SHA-256 和待审状态。每版由另一人审核。退回须升版重提；上架失败由审核员重试。平台回读原包摘要及 `listed` 后才显示**已上架**。
+`submit` 核对提交号、ID、版本、原包及附件的 SHA-256 和待审状态。每版由另一人审核。退回须升版重提；上架失败由审核员重试。平台回读原包摘要及 `listed` 后才显示**已上架**。
 
 ### 直接发布到自管插件源
 
