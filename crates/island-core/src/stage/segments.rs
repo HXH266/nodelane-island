@@ -154,8 +154,11 @@ impl<M: TextMeasurer> Stage<M> {
         let demand = (anchor == Anchor::Dock)
             .then(|| self.arbiter.on_demand().last())
             .flatten();
-        let focus = demand
-            .or_else(|| self.focus.get(&anchor))
+        // 显式唤出的来源优先。仍在展开的按需单元由 fold_tail 单独保留。
+        let focus = self
+            .focus
+            .get(&anchor)
+            .or(demand)
             .cloned()
             .map(Owner::Activity);
         // 展开单元由 fold_tail 保留；轮换时仍须把完整单元的位置让给新焦点。

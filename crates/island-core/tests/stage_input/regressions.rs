@@ -1202,17 +1202,6 @@ fn updating_a_hidden_detached_blob_during_a_settled_prominent_preserves_its_dead
     }
 }
 
-fn manual_policy() -> PluginPolicy {
-    let mut p = PluginPolicy::default();
-    p.channels.insert(
-        "manual".into(),
-        ChannelPolicy::Activity {
-            resident: Residency::OnDemand,
-        },
-    );
-    p
-}
-
 fn wheel(h: &mut Host) {
     let primary = h.center(Anchor::Dock);
     h.input(Input::Wheel {

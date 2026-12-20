@@ -25,6 +25,9 @@ impl<M: TextMeasurer> Stage<M> {
         let decision = self.arbiter.decision();
         self.arbiter.hidden()
             || self.is_transient()
+            || matches!(self.transient_anchor(), Some(TransientAnchor::Dock))
+            || matches!(self.transient_anchor(), Some(TransientAnchor::Activity(id))
+                if decision.dock.contains(&Owner::Activity(id.clone())))
             || matches!(decision.dock.first(), Some(Owner::Alert(_)))
             || decision.expanded.as_ref().is_some_and(|owner| {
                 !matches!(owner, Owner::Activity(_)) || decision.dock.contains(owner)
@@ -1107,6 +1110,21 @@ impl<M: TextMeasurer> Stage<M> {
         ready
     }
 
+    pub(super) fn reveal_activity(&mut self, id: ActivityId) -> Anchor {
+        // 按需和「更多」先切入 Dock，已脱离的活动留在原锚点。
+        let anchor = match self.anchor_for(&id) {
+            Some(a @ Anchor::Detached(_)) => a,
+            _ => Anchor::Dock,
+        };
+        let seat = WheelSeat::Activity(id);
+        if anchor == Anchor::Dock {
+            self.dock_bar = false;
+            self.arbiter.show_dock_seat(&seat, self.now);
+        }
+        self.focus_seat(anchor, seat);
+        anchor
+    }
+
     pub(super) fn open_activity(&mut self, id: ActivityId, toggle: bool) {
         // 先核对目标再交接展开位，无效快捷键不能关闭当前临时岛。
         if self.pointer_captured() || !self.arbiter.can_open_activity(&id) {
@@ -1123,17 +1141,7 @@ impl<M: TextMeasurer> Stage<M> {
             return;
         }
         self.exit_interaction();
-        // 按需和「更多」先切入 Dock，已脱离的活动留在原锚点，再按单击处理。
-        let anchor = match self.anchor_for(&id) {
-            Some(a @ Anchor::Detached(_)) => a,
-            _ => Anchor::Dock,
-        };
-        let seat = WheelSeat::Activity(id);
-        if anchor == Anchor::Dock {
-            self.dock_bar = false;
-            self.arbiter.show_dock_seat(&seat, self.now);
-        }
-        self.focus_seat(anchor, seat);
+        let anchor = self.reveal_activity(id);
         // 单击路径会立即复核原指针位置；快捷键展开时指针可能还在岛外。
         self.awaiting_pointer = Some(owner.clone());
         self.activate_hit(
@@ -1172,7 +1180,8 @@ impl<M: TextMeasurer> Stage<M> {
         let mut opened = false;
         if let Some(id) = hit.alert_action(&self.arbiter) {
             // 借用带版本的结束回执，避免同 ID 更新后旧点击打开新的目标。
-            self.arbiter.finish(id, AlertEndReason::Activated, self.now);
+            self.arbiter
+                .finish(id, AlertEndReason::Activated(self.interaction), self.now);
         } else if let (Some(owner), Some((node, path))) = (&hit.owner, hit.button) {
             // 分段选择沿用按钮路由，但调整值不代表处理完 Alert。
             let choice = matches!(node, NodeId::Stable(layout::Identity::Choice(..)));
@@ -1188,6 +1197,7 @@ impl<M: TextMeasurer> Stage<M> {
                 self.stationary_click = Some((BlobId::Anchor(anchor), p));
             }
             self.events.push(StageEvent::Click {
+                serial: self.interaction,
                 owner: owner.clone(),
                 node,
                 path,

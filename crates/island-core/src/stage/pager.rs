@@ -16,7 +16,15 @@ pub struct PageChange {
 }
 
 // 首显选项和回调不参与布局比较，单独修改它们无需重绘或重置页坐标。
-fn pager_view<'a>(arbiter: &'a Arbiter, id: &ActivityId, slot: Slot) -> Option<&'a ViewKind> {
+fn pager_view<'a>(
+    arbiter: &'a Arbiter,
+    pin: Option<&'a transient::Pin>,
+    id: &ActivityId,
+    slot: Slot,
+) -> Option<&'a ViewKind> {
+    if slot == Slot::Root {
+        return Some(&pin?.root.as_ref()?.view.kind);
+    }
     let views = &arbiter.activity(id)?.views.expanded;
     let root = match slot {
         Slot::Leading => &views.leading,
@@ -46,7 +54,7 @@ impl<M: TextMeasurer> Stage<M> {
             initial_page,
             open_from,
             ..
-        } = pager_view(&self.arbiter, id, pager.path.slot)?
+        } = pager_view(&self.arbiter, self.pin.as_ref(), id, pager.path.slot)?
         else {
             return None;
         };
@@ -148,7 +156,7 @@ impl<M: TextMeasurer> Stage<M> {
         let layout = &page.layout;
         if let Owner::Activity(id) = &page.owner
             && let Some(ViewKind::Pager { notify: true, .. }) =
-                pager_view(&self.arbiter, id, layout.path.slot)
+                pager_view(&self.arbiter, self.pin.as_ref(), id, layout.path.slot)
         {
             let key = match &layout.pages[usize::from(index)] {
                 NodeId::Stable(layout::Identity::Key(key)) => Some(key.clone()),

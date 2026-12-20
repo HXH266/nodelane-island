@@ -58,7 +58,7 @@ local steps = island.ui.text({
 
 ## 滚动正文
 
-声明 `@min_host 0.3.0` 后，将 `ui.scroll_text(text, opts)` 直接放在 Activity 或 Transient 的 M、L 或 XL `expanded.bottom`。只有正文滚动，顶行保持固定。
+声明 `@min_host 0.3.0` 后，将 `ui.scroll_text(text, opts)` 直接放在 Activity 或 Transient 的 M、L 或 XL `expanded.bottom`。只有正文滚动，顶行保持固定。支持[单根 View](../publication.md#展开布局)的宿主也可将它直接放在临时岛的 `expanded.root`，此时整块内容可滚动。
 
 ```lua
 local ui = island.ui

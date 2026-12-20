@@ -3,9 +3,9 @@ mod stepper;
 pub(super) use list::list;
 pub(super) use stepper::stepper;
 
-use super::options::Options;
+use super::options::{Finite, Options};
 use island_core::{
-    activity::{ActivityViews, ExpandedSize, ExpandedViews, Presentation},
+    activity::{ActivityViews, ExpandedSize, ExpandedViews, Extent, Presentation, TransientRoot},
     layout::{Identity, NodeId, Slot, ViewPath, segmented_cell},
     view::{
         Align, Button, ButtonHold, Common, EditorEvent, Key, MAX_PAGES, Rect, Ring, RingView,
@@ -443,6 +443,17 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    fn compact(&mut self, compact: &Options) -> Result<ActivityViews> {
+        let views = ActivityViews {
+            compact_leading: self.slot(compact, "leading", Slot::CompactLeading)?,
+            compact_trailing: self.slot(compact, "trailing", Slot::CompactTrailing)?,
+            ..Default::default()
+        };
+        // 同一胶囊内共用 Key，切换方向或展开时允许复用 Key 做形变迁移。
+        self.keys.clear();
+        Ok(views)
+    }
+
     fn slot(&mut self, opts: &Options, field: &str, slot: Slot) -> Result<Option<View>> {
         opts.get(field)?
             .map(|v| {
@@ -588,14 +599,14 @@ impl Snapshot {
             _ => {}
         }
         if matches!(element.kind, Kind::List) {
-            // 列表必须占满 bottom 或其中一整页；嵌套到栈内会压扁行高和命中区。
+            // 列表必须独占底栏、自由根或其中一整页；嵌套到栈内会压扁行高和命中区。
             let page = self.pager == Some(slot) && self.path.len() == 1;
-            if slot != Slot::Bottom
+            if !matches!(slot, Slot::Bottom | Slot::Root)
                 || !(self.path.is_empty() || page)
                 || self.actions.expanded_size == ExpandedSize::S
             {
                 return Err(Error::runtime(
-                    "ui.list requires expanded.bottom in M, L or XL",
+                    "ui.list requires expanded.bottom in M, L or XL, or Transient expanded.root",
                 ));
             }
             if self.actions.expanded_size == ExpandedSize::M
@@ -625,14 +636,14 @@ impl Snapshot {
                 if matches!(
                     kind,
                     ViewKind::ScrollText { .. } | ViewKind::TextEditor { .. }
-                ) && (slot != Slot::Bottom
+                ) && (!matches!(slot, Slot::Bottom | Slot::Root)
                     || !self.path.is_empty()
                     || self.actions.expanded_size == ExpandedSize::S
                     || self.pager.is_some()
                     || key.is_none())
                 {
                     return Err(Error::runtime(
-                        "scroll_text and text_editor require a unique key and the root of expanded.bottom in M, L or XL without pager",
+                        "scroll_text and text_editor require a unique key, no pager and expanded.bottom in M, L or XL; scroll_text also supports Transient expanded.root",
                     ));
                 }
                 // 头像已在构造时解码，不经 Lua 子树；按布局的树序占用 Key，避免后续动作误接。
@@ -733,16 +744,24 @@ impl Snapshot {
 }
 
 pub(crate) fn views(table: Table) -> Result<(ActivityViews, Actions)> {
-    let compact = Options(table.get("compact")?);
-    let expanded = Options(table.get("expanded")?);
+    let compact = table.get("compact")?;
+    let expanded: Options = table.get("expanded")?;
+    if expanded.get::<Value>("root")?.is_some() {
+        return Err(Error::runtime("expanded.root requires Transient"));
+    }
+    slot_views(table, &compact, &expanded)
+}
+
+fn slot_views(
+    table: Table,
+    compact: &Options,
+    expanded: &Options,
+) -> Result<(ActivityViews, Actions)> {
     let mut tree = Snapshot::default();
-    let compact_leading = tree.slot(&compact, "leading", Slot::CompactLeading)?;
-    let compact_trailing = tree.slot(&compact, "trailing", Slot::CompactTrailing)?;
-    // 两个方向不会同时占据同一单元，允许复用 Key 做形变迁移。
+    let mut views = tree.compact(compact)?;
+    views.compact_vertical = tree.slot(compact, "vertical", Slot::CompactVertical)?;
     tree.keys.clear();
-    let compact_vertical = tree.slot(&compact, "vertical", Slot::CompactVertical)?;
-    tree.keys.clear();
-    let minimal = tree.slot(&Options(Some(table)), "minimal", Slot::Minimal)?;
+    views.minimal = tree.slot(&Options(Some(table)), "minimal", Slot::Minimal)?;
     tree.keys.clear();
     tree.actions.expanded_size = match expanded.get::<String>("size")?.as_deref() {
         None | Some("m") => ExpandedSize::M,
@@ -751,35 +770,25 @@ pub(crate) fn views(table: Table) -> Result<(ActivityViews, Actions)> {
         Some("xl") => ExpandedSize::Xl,
         _ => return Err(Error::runtime("expanded.size must be s, m, l or xl")),
     };
-    let background = tree.slot(&expanded, "background", Slot::Background)?;
+    let background = tree.slot(expanded, "background", Slot::Background)?;
     if background.as_ref().is_some_and(|v| !v.is_background()) {
         return Err(Error::runtime(
             "expanded.background requires an image, a nonempty positive-size canvas or a flat zstack of these layers with default layout",
         ));
     }
     tree.keys.clear();
-    let expanded = ExpandedViews {
+    views.expanded = ExpandedViews {
         size: tree.actions.expanded_size,
         background,
-        leading: tree.slot(&expanded, "leading", Slot::Leading)?,
-        center: tree.slot(&expanded, "center", Slot::Center)?,
-        trailing: tree.slot(&expanded, "trailing", Slot::Trailing)?,
-        bottom: tree.slot(&expanded, "bottom", Slot::Bottom)?,
+        leading: tree.slot(expanded, "leading", Slot::Leading)?,
+        center: tree.slot(expanded, "center", Slot::Center)?,
+        trailing: tree.slot(expanded, "trailing", Slot::Trailing)?,
+        bottom: tree.slot(expanded, "bottom", Slot::Bottom)?,
     };
-    if expanded.size == ExpandedSize::S && tree.pager == Some(Slot::Bottom) {
+    if views.expanded.size == ExpandedSize::S && tree.pager == Some(Slot::Bottom) {
         return Err(Error::runtime("Expanded-S has no bottom Slot for pager"));
     }
-    Ok((
-        ActivityViews {
-            compact_leading,
-            compact_trailing,
-            compact_vertical,
-            plugin_icon: None,
-            minimal,
-            expanded,
-        },
-        tree.actions,
-    ))
+    Ok((views, tree.actions))
 }
 
 // 只验证结构，不根据颜色、透明度或文案猜测作者意图。
@@ -826,18 +835,89 @@ pub(crate) fn validate_alert(views: &ActivityViews) -> Result<()> {
             _ => {}
         }
     }
-    validate_content(views, "Alert")
+    validate_content(views, "Alert", true)
 }
 
-pub(crate) fn transient_views(table: Table) -> Result<(ActivityViews, Actions)> {
-    let (views, actions) = views(table)?;
-    validate_content(&views, "Transient")?;
-    if matches!(
-        views.expanded.bottom.as_ref().map(|v| &v.kind),
-        Some(ViewKind::TextEditor { .. })
-    ) {
-        return Err(Error::runtime("Transient does not support text_editor"));
+fn extent(size: &Options, key: &str) -> Result<Extent> {
+    match size.get::<Value>(key)? {
+        None => return Ok(Extent::Fit),
+        Some(Value::String(s)) if s == "fit" => return Ok(Extent::Fit),
+        Some(Value::String(s)) if s == "fill" => return Ok(Extent::Fraction(1.)),
+        Some(Value::String(s)) => {
+            if let Some(percent) = s.to_str()?.strip_suffix('%')
+                && let Ok(n) = percent.parse::<f32>()
+                && n > 0.
+                && n <= 100.
+            {
+                return Ok(Extent::Fraction(n / 100.));
+            }
+        }
+        Some(v) => {
+            let n = Finite::parse(v)?.0;
+            if n > 0. {
+                return Ok(Extent::Dip(n));
+            }
+        }
     }
+    Err(Error::runtime(format!(
+        "size.{key} requires a positive DIP value, fit, fill or 0–100%"
+    )))
+}
+
+pub(crate) fn transient_views(
+    table: Table,
+    compact_required: bool,
+) -> Result<(ActivityViews, Option<Box<TransientRoot>>, Actions)> {
+    let expanded: Options = table.get("expanded")?;
+    let (views, root, actions) = if let Some(value) = expanded.get("root")? {
+        for key in ["leading", "center", "trailing", "bottom", "background"] {
+            if expanded.get::<Value>(key)?.is_some() {
+                return Err(Error::runtime("expanded.root cannot be mixed with Slots"));
+            }
+        }
+        let size = Options(expanded.get("size")?);
+        let (min_w, max_w) = size.limits("min_w", "max_w")?;
+        let (min_h, max_h) = size.limits("min_h", "max_h")?;
+        if max_w < 34. || max_h < 34. {
+            return Err(Error::runtime(
+                "Transient maximum dimensions must be at least 34 DIP",
+            ));
+        }
+        let mut tree = Snapshot::default();
+        let views = tree.compact(&table.get("compact")?)?;
+        if compact_required && !has_compact(&views) {
+            return Err(Error::runtime("Transient requires compact content"));
+        }
+        // 自由根沿用 XL 的默认控件度量。
+        tree.actions.expanded_size = ExpandedSize::Xl;
+        let max = Size::new(max_w, max_h);
+        let view = tree.node(value, Slot::Root, None, max, true)?;
+        if !content(&view) || matches!(view.kind, ViewKind::TextEditor { .. }) {
+            return Err(Error::runtime(
+                "Transient requires nonempty root content without text_editor",
+            ));
+        }
+        let root = TransientRoot {
+            view,
+            width: extent(&size, "w")?,
+            height: extent(&size, "h")?,
+            min: Size::new(min_w, min_h),
+            max,
+        };
+        (views, Some(Box::new(root)), tree.actions)
+    } else {
+        // __index 可以动态生成 View，分栏与 root 判定必须使用同一次读取的展开体。
+        let compact = table.get("compact")?;
+        let (views, actions) = slot_views(table, &compact, &expanded)?;
+        validate_content(&views, "Transient", compact_required)?;
+        if matches!(
+            views.expanded.bottom.as_ref().map(|v| &v.kind),
+            Some(ViewKind::TextEditor { .. })
+        ) {
+            return Err(Error::runtime("Transient does not support text_editor"));
+        }
+        (views, None, actions)
+    };
     if actions
         .callbacks
         .iter()
@@ -845,23 +925,31 @@ pub(crate) fn transient_views(table: Table) -> Result<(ActivityViews, Actions)> 
     {
         return Err(Error::runtime("Transient compact cannot contain actions"));
     }
-    Ok((views, actions))
+    Ok((views, root, actions))
 }
 
-fn validate_content(views: &ActivityViews, kind: &str) -> Result<()> {
-    let expanded = &views.expanded;
-    let compact = [&views.compact_leading, &views.compact_trailing]
+fn has_compact(views: &ActivityViews) -> bool {
+    [&views.compact_leading, &views.compact_trailing]
         .into_iter()
         .flatten()
-        .any(content);
+        .any(content)
+}
+
+fn validate_content(views: &ActivityViews, kind: &str, compact_required: bool) -> Result<()> {
+    let expanded = &views.expanded;
     let top = [&expanded.leading, &expanded.center, &expanded.trailing]
         .into_iter()
         .flatten()
         .any(content);
     let bottom = expanded.size != ExpandedSize::S && expanded.bottom.as_ref().is_some_and(content);
-    if !compact || !(top || bottom) {
+    if compact_required && !has_compact(views) || !(top || bottom) {
+        let required = if compact_required {
+            "both compact and expanded"
+        } else {
+            "expanded"
+        };
         return Err(Error::runtime(format!(
-            "{kind} requires both compact and expanded content"
+            "{kind} requires {required} content"
         )));
     }
     Ok(())

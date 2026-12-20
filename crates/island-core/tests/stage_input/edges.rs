@@ -121,6 +121,22 @@ fn a_vertical_snapshot_falling_back_to_minimal_waits_for_a_real_dwell() {
 }
 
 #[test]
+fn dismissing_a_side_readout_does_not_cancel_a_pending_command() {
+    let mut h = Host::new(false);
+    h.input(Input::DockPosition(DockPosition::LeftCenter));
+    h.upsert(snapshot("minimal", 2));
+    h.ticks(180);
+    h.input(Input::Move(h.segment_center("minimal")));
+    h.ticks(180);
+    near(h.blob(&CARD).contour.rect().height, 34.);
+    let serial = h.stage.next_interaction();
+    h.input(Input::Leave);
+    h.ticks(180);
+    assert!(h.stage.reading_owner().is_none());
+    assert!(h.stage.take_expansion(serial));
+}
+
+#[test]
 fn side_fallback_readout_and_expansion_keep_the_other_slots_still() {
     for (pos, reduced) in [
         (DockPosition::LeftCenter, false),

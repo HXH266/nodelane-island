@@ -50,11 +50,9 @@ fn only_explicit_activation_of_the_current_alert_runs_its_main_action() {
     h.input(Input::Key(Key::Tab));
     assert!(h.stage.focused_button().is_some());
     h.input(Input::Key(Key::Enter));
-    assert!(h.stage.drain_events().eq([StageEvent::AlertEnded(
-        id("mail"),
-        3,
-        AlertEndReason::Activated
-    )]));
+    let events = h.stage.drain_events().collect::<Vec<_>>();
+    assert!(matches!(events.as_slice(),
+        [StageEvent::AlertEnded(a, 3, AlertEndReason::Activated(1..))] if *a == id("mail")));
 }
 
 fn action(name: &str, options: Button) -> View {
@@ -92,7 +90,7 @@ fn open(reduced: bool, bottom: View) -> Host {
     h
 }
 
-fn center(h: &Host) -> Point {
+pub(super) fn center(h: &Host) -> Point {
     let mut at = None;
     h.stage.draw_commands(|c| {
         if c.interactive && matches!(c.paint, Paint::Button(_)) {

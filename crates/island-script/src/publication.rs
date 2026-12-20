@@ -1,18 +1,18 @@
 //! Publication state owned by a single plugin thread.
 use crate::{
     host::{HostAction, HostActions},
-    mailbox::{Sender, TRANSIENT_PREFIX, next_revision},
+    mailbox::{CAPACITY, Sender, TRANSIENT_PREFIX, next_revision},
     ui::{self, Action, Actions},
 };
 use island_core::{
     activity::{
         ActivityId, ActivitySnapshot, AlertEndReason, AlertId, AlertSnapshot,
         DEFAULT_ACTIVITY_CHANNEL, DEFAULT_ALERT_CHANNEL, DEFAULT_ALERT_TTL, HostCommand,
-        InterruptionLevel,
+        InterruptionLevel, PublicationLifetime, TransientAnchor, TransientSnapshot, TransientStart,
     },
     arbiter::Owner,
     layout::{NodeId, ViewPath},
-    view::{Color, Key},
+    view::{Color, Key, Size},
 };
 use mlua::{Error, Function, Lua, Result, Table, UserData, UserDataFields, UserDataMethods, Value};
 use std::{
@@ -26,6 +26,8 @@ use std::{
 struct Publication<T> {
     spec: T,
     actions: Actions,
+    // 只有临时岛和被引用的 Activity 需要跨线程身份。更新沿用，结束或同 ID 重发立即失效。
+    identity: Option<Arc<()>>,
 }
 
 type Live<T> = Rc<RefCell<Publication<T>>>;
@@ -49,14 +51,29 @@ impl<T> Registry<T> {
         spec: T,
         (command, actions): (HostCommand, Actions),
     ) -> Handle<T> {
-        let live = Rc::new(RefCell::new(Publication { spec, actions }));
+        let handle = self.track(id, spec, actions, None);
+        self.out.send(command);
+        handle
+    }
+
+    fn track(
+        self: &Rc<Self>,
+        id: ActivityId,
+        spec: T,
+        actions: Actions,
+        identity: Option<Arc<()>>,
+    ) -> Handle<T> {
+        let live = Rc::new(RefCell::new(Publication {
+            spec,
+            actions,
+            identity,
+        }));
         let handle = Handle {
             id: id.clone(),
             registry: Rc::downgrade(self),
             live: Rc::downgrade(&live),
         };
         self.live.borrow_mut().insert(id, live);
-        self.out.send(command);
         handle
     }
 }
@@ -76,7 +93,10 @@ impl<T: Clone> Handle<T> {
 
     fn update(&self, spec: T, (command, actions): (HostCommand, Actions)) {
         if let (Some(live), Some(registry)) = (self.live.upgrade(), self.registry.upgrade()) {
-            live.replace(Publication { spec, actions });
+            let mut live = live.borrow_mut();
+            live.spec = spec;
+            live.actions = actions;
+            drop(live);
             registry.out.send(command);
         }
     }
@@ -107,6 +127,14 @@ fn accent(spec: &Table) -> Result<Option<Color>> {
         .transpose()
 }
 
+fn activity_channel(spec: &Table) -> Result<Arc<str>> {
+    Ok(spec
+        .get::<Option<String>>("channel")?
+        .as_deref()
+        .unwrap_or(DEFAULT_ACTIVITY_CHANNEL)
+        .into())
+}
+
 #[derive(Clone)]
 struct Activity {
     icon: Option<island_core::view::View>,
@@ -130,11 +158,7 @@ impl Activity {
             icon: lua
                 .app_data_ref::<island_core::view::View>()
                 .map(|icon| icon.clone()),
-            channel: spec
-                .get::<Option<String>>("channel")?
-                .as_deref()
-                .unwrap_or(DEFAULT_ACTIVITY_CHANNEL)
-                .into(),
+            channel: activity_channel(&spec)?,
             priority: spec
                 .get::<Option<i64>>("priority")?
                 .unwrap_or(50)
@@ -193,56 +217,129 @@ impl UserData for Handle<Activity> {
     }
 }
 
-/// 只接受本 VM 的有效 Activity。回调返回前若已结束或同 ID 被替换，撤销本次请求。
-pub(crate) fn command(lua: &Lua, callback: &Function, out: &Sender, serial: u64) -> Result<()> {
-    let request = RefCell::new(None);
-    lua.scope(|scope| {
-        let ctx = lua.create_table()?;
-        ctx.set(
-            "expand",
-            scope.create_function(|_, (_, handle): (Table, mlua::AnyUserData)| {
-                let activity = handle.borrow::<Handle<Activity>>()?;
-                if activity.live.strong_count() == 0
-                    || activity.id.plugin.as_ref() != out.state.plugin
-                {
-                    return Err(Error::runtime("只能请求展开本插件仍在发布的 Activity"));
-                }
-                let mut request = request.borrow_mut();
-                if request.is_some() {
-                    return Err(Error::runtime("一次命令只能请求展开一次"));
-                }
-                *request = Some((activity.id.clone(), activity.live.clone()));
-                Ok(())
-            })?,
-        )?;
-        callback.call::<()>(ctx)
-    })?;
-    if let Some((id, live)) = request.into_inner()
-        && live.strong_count() > 0
-    {
-        out.expand(id, serial);
-    }
-    Ok(())
+fn own_activity(
+    handle: &mlua::AnyUserData,
+    plugin: &str,
+) -> Result<(ActivityId, std::sync::Weak<()>)> {
+    let activity = handle.borrow::<Handle<Activity>>()?;
+    let live = activity
+        .live
+        .upgrade()
+        .filter(|_| activity.id.plugin.as_ref() == plugin)
+        .ok_or_else(|| Error::runtime("只能引用本插件仍在发布的 Activity"))?;
+    let token = Arc::downgrade(live.borrow_mut().identity.get_or_insert_default());
+    Ok((activity.id.clone(), token))
 }
+
+impl Publications {
+    /// 回调返回前若已结束或同 ID 被替换，撤销本次请求。
+    pub(crate) fn command(&self, lua: &Lua, callback: &Function, serial: u64) -> Result<()> {
+        let out = &self.activities.out;
+        let request = RefCell::new(None);
+        let result = lua.scope(|scope| {
+            let ctx = lua.create_table()?;
+            ctx.set(
+                "expand",
+                scope.create_function(|_, (_, handle): (Table, mlua::AnyUserData)| {
+                    let activity = own_activity(&handle, &out.state.plugin)?;
+                    if self.expansion.take().is_none() {
+                        return Err(Error::runtime("一次命令只能请求展开一次"));
+                    }
+                    request.replace(Some(activity));
+                    Ok(())
+                })?,
+            )?;
+            self.expansion.set(Some(TransientStart::Command {
+                generation: out.state.handle,
+                serial,
+            }));
+            callback.call::<()>(ctx)
+        });
+        self.finish_transient(result.is_ok());
+        result?;
+        if let Some((id, live)) = request.into_inner()
+            && live.strong_count() > 0
+        {
+            out.expand(id, serial, live);
+        }
+        Ok(())
+    }
+}
+
+fn transient_anchor(value: Value) -> Result<TransientAnchor> {
+    match value {
+        Value::Nil => Ok(TransientAnchor::Pointer),
+        Value::String(s) if s == "pointer" => Ok(TransientAnchor::Pointer),
+        Value::String(s) if s == "dock" => Ok(TransientAnchor::Dock),
+        Value::String(s) if s == "work_area" => Ok(TransientAnchor::WorkArea { x: 0.5, y: 0.5 }),
+        Value::Table(t) => {
+            // __index 可能逐次生成坐标，不能先探测字段再读值。
+            let align = |key| match t.get::<Value>(key)? {
+                Value::Nil => Ok(None),
+                Value::Integer(n @ 0..=1) => Ok(Some(n as f32)),
+                Value::Number(n) if (0.0..=1.0).contains(&n) => Ok(Some(n as f32)),
+                _ => Err(Error::runtime("work area alignment must be 0–1")),
+            };
+            let (x, y) = (align("align_x")?, align("align_y")?);
+            if x.is_some() || y.is_some() {
+                return Ok(TransientAnchor::WorkArea {
+                    x: x.unwrap_or(0.5),
+                    y: y.unwrap_or(0.5),
+                });
+            }
+            // 屏幕矩形来自外部应用；拒绝隐式取整和越界加法。
+            let pixel = |key| match t.get::<Value>(key)? {
+                Value::Integer(n) => i32::try_from(n).map_err(Error::external),
+                _ => Err(Error::runtime("screen rectangle requires integer pixels")),
+            };
+            let (left, top, w, h) = (pixel("x")?, pixel("y")?, pixel("w")?, pixel("h")?);
+            if w <= 0 || h <= 0 {
+                return Err(Error::runtime("screen rectangle requires positive w and h"));
+            }
+            Ok(TransientAnchor::ScreenRect {
+                left,
+                top,
+                right: left
+                    .checked_add(w)
+                    .ok_or_else(|| Error::runtime("rectangle exceeds screen coordinates"))?,
+                bottom: top
+                    .checked_add(h)
+                    .ok_or_else(|| Error::runtime("rectangle exceeds screen coordinates"))?,
+            })
+        }
+        _ => Err(Error::runtime("invalid Transient anchor")),
+    }
+}
+
+type PendingTransient = Rc<RefCell<Option<Box<TransientSnapshot>>>>;
 
 #[derive(Clone)]
 struct Transient {
     channel: Arc<str>,
+    lifetime: PublicationLifetime,
     accent: Option<Color>,
+    anchor: TransientAnchor,
+    initial: TransientStart,
+    pending: PendingTransient,
+    on_layout: Option<Function>,
     on_expand: Option<Function>,
     on_end: Option<Function>,
 }
 
 impl Transient {
-    fn snapshot(&self, id: &ActivityId, spec: &Table) -> Result<(Box<ActivitySnapshot>, Actions)> {
-        let (views, actions) = ui::transient_views(spec.get("view")?)?;
-        let snapshot = ActivitySnapshot {
+    fn snapshot(&self, id: &ActivityId, spec: &Table) -> Result<(Box<TransientSnapshot>, Actions)> {
+        let (views, root, actions) =
+            ui::transient_views(spec.get("view")?, self.initial == TransientStart::Compact)?;
+        let snapshot = TransientSnapshot {
             id: id.clone(),
+            lifetime: self.lifetime.clone(),
             channel: self.channel.clone(),
-            priority: 50,
-            active: false,
             accent: self.accent,
+            anchor: self.anchor.clone(),
+            initial: self.initial,
+            notify_layout: self.on_layout.is_some(),
             views,
+            root,
         };
         Ok((Box::new(snapshot), actions))
     }
@@ -253,11 +350,32 @@ impl UserData for Handle<Transient> {
         methods.add_method("update", |_, this, patch: Table| {
             if let Some(spec) = this.spec() {
                 let (snapshot, actions) = spec.snapshot(&this.id, &patch)?;
-                this.update(spec, (HostCommand::UpdateTransient(snapshot), actions));
+                if let Some(draft) = spec.pending.borrow_mut().as_mut()
+                    && draft.id == this.id
+                {
+                    *draft = snapshot;
+                    if let Some(live) = this.live.upgrade() {
+                        live.borrow_mut().actions = actions;
+                    }
+                } else {
+                    this.update(spec, (HostCommand::UpdateTransient(snapshot), actions));
+                }
             }
             Ok(())
         });
         methods.add_method("dismiss", |_, this, ()| {
+            if let Some(spec) = this.spec()
+                && spec
+                    .pending
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.id == this.id)
+                && let Some(registry) = this.registry.upgrade()
+            {
+                spec.pending.take();
+                registry.live.borrow_mut().remove(&this.id);
+                return Ok(());
+            }
             this.withdraw(HostCommand::End);
             Ok(())
         });
@@ -373,6 +491,8 @@ impl UserData for Handle<Alert> {
 pub(crate) struct Publications {
     activities: Rc<Registry<Activity>>,
     transients: Rc<Registry<Transient>>,
+    pending: PendingTransient,
+    expansion: Rc<Cell<Option<TransientStart>>>,
     alerts: Rc<Registry<Alert>>,
     pub(crate) user_action: Rc<Cell<bool>>,
 }
@@ -380,36 +500,43 @@ pub(crate) struct Publications {
 impl Publications {
     pub(crate) fn action(
         &self,
-        owner: &Owner,
-        node: &NodeId,
-        path: &ViewPath,
+        (owner, node, path): (&Owner, &NodeId, &ViewPath),
         action: Action,
+        serial: Option<u64>,
         args: impl mlua::IntoLuaMulti,
     ) -> Result<()> {
-        self.dispatch_action(owner, node, path, action, false, args)
+        let Some(callback) = self.callback(owner, node, path, action, false) else {
+            return Ok(());
+        };
+        // 翻页与编辑通知只有数据，不携带用户操作授权。
+        match serial {
+            Some(serial) => self.invoke(callback, serial, args),
+            None => callback.call(args),
+        }
     }
 
     pub(crate) fn canvas_hover(&self, hover: &island_core::stage::CanvasHover) -> Result<()> {
-        self.dispatch_action(
+        if let Some(callback) = self.callback(
             &hover.owner,
             &hover.node,
             &hover.path,
             Action::CanvasHover,
             hover.point.is_none(),
-            hover.point.unzip(),
-        )
+        ) {
+            callback.call::<()>(hover.point.unzip())?;
+        }
+        Ok(())
     }
 
-    fn dispatch_action(
+    fn callback(
         &self,
         owner: &Owner,
         node: &NodeId,
         path: &ViewPath,
         action: Action,
         leaving: bool,
-        args: impl mlua::IntoLuaMulti,
-    ) -> Result<()> {
-        let callback = match owner {
+    ) -> Option<Function> {
+        match owner {
             Owner::Activity(id) if id.id.starts_with(TRANSIENT_PREFIX) => self
                 .transients
                 .live
@@ -448,26 +575,43 @@ impl Publications {
                 alert.actions.get(node, path, action, prominent)
             }),
             Owner::Overflow(_) => None,
-        };
-        let Some(callback) = callback else {
-            return Ok(());
-        };
-        // 翻页、画布悬停和编辑通知都不授予打开设置或激活系统通知的权限。
-        if matches!(
-            action,
-            Action::PageChanged | Action::CanvasHover | Action::Editor(_)
-        ) {
-            return callback.call(args);
         }
-        self.invoke(callback, args)
     }
 
-    fn invoke(&self, callback: Function, args: impl mlua::IntoLuaMulti) -> Result<()> {
+    fn invoke(&self, callback: Function, serial: u64, args: impl mlua::IntoLuaMulti) -> Result<()> {
         // 仅限岛上用户操作，回调报错也要收回，避免后台唤起窗口。
+        self.expansion.set(Some(TransientStart::Expanded(serial)));
         self.user_action.set(true);
         let result = callback.call(args);
         self.user_action.set(false);
+        self.finish_transient(result.is_ok());
         result
+    }
+
+    fn finish_transient(&self, success: bool) {
+        self.expansion.set(None);
+        let Some(snapshot) = self.pending.take() else {
+            return;
+        };
+        // 同 ID 重新发布也会撤销原句柄，不能把请求转给另一份活动。
+        if !success || !snapshot.lifetime.active() {
+            self.transients.live.borrow_mut().remove(&snapshot.id);
+            return;
+        }
+        self.transients.out.send(HostCommand::Transient(snapshot));
+    }
+
+    pub(crate) fn transient_layout(&self, lua: &Lua, id: &ActivityId, size: Size) -> Result<()> {
+        let callback = self
+            .transients
+            .live
+            .borrow()
+            .get(id)
+            .and_then(|t| t.borrow().spec.on_layout.clone());
+        if let Some(callback) = callback {
+            callback.call::<()>(lua.create_table_from([("w", size.width), ("h", size.height)])?)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn transient_expanded(&self, id: &ActivityId) -> Result<()> {
@@ -483,9 +627,10 @@ impl Publications {
         Ok(())
     }
 
-    pub(crate) fn transient_ended(&self, id: &ActivityId) -> Result<()> {
+    pub(crate) fn transient_ended(&self, id: &ActivityId, replaced: bool) -> Result<()> {
         let retired = self.transients.live.borrow_mut().remove(id);
-        if let Some(callback) = retired.and_then(|t| t.borrow_mut().spec.on_end.take()) {
+        if !replaced && let Some(callback) = retired.and_then(|t| t.borrow_mut().spec.on_end.take())
+        {
             callback.call::<()>(())?;
         }
         Ok(())
@@ -505,16 +650,17 @@ impl Publications {
             (spec.on_click.take(), spec.on_end.take())
         };
         // 普通错误仍回传结束；原生异常必须立即停代，不能再调用 Lua。
-        let result = on_click
-            .filter(|_| reason == AlertEndReason::Activated)
-            .map_or(Ok(()), |click| self.invoke(click, ()));
+        let result = match (reason, on_click) {
+            (AlertEndReason::Activated(serial), Some(click)) => self.invoke(click, serial, ()),
+            _ => Ok(()),
+        };
         if result.as_ref().is_err_and(crate::pump::native_exception) {
             return result;
         }
         if let Some(on_end) = on_end {
             on_end.call::<()>(match reason {
                 AlertEndReason::Timeout => "timeout",
-                AlertEndReason::User | AlertEndReason::Activated => "user",
+                AlertEndReason::User | AlertEndReason::Activated(_) => "user",
                 AlertEndReason::Preempted => "preempted",
                 AlertEndReason::Suppressed => "suppressed",
                 AlertEndReason::Expired => "expired",
@@ -572,6 +718,10 @@ pub(crate) fn install(
         })?,
     )?;
 
+    let pending = PendingTransient::default();
+    let draft = pending.clone();
+    let expansion = Rc::new(Cell::new(None));
+    let grant = expansion.clone();
     let registry = Rc::downgrade(&transients);
     island.set(
         "transient",
@@ -583,22 +733,48 @@ pub(crate) fn install(
                 &registry.out.state.plugin,
                 &format!("{TRANSIENT_PREFIX}{}", next_revision()),
             );
+            let (anchor, source) = match spec.get("anchor")? {
+                Value::UserData(handle) => {
+                    let (id, token) = own_activity(&handle, &registry.out.state.plugin)?;
+                    (TransientAnchor::Activity(id), Some(token))
+                }
+                value => (transient_anchor(value)?, None),
+            };
+            let identity = Arc::new(());
             let transient = Transient {
-                channel: spec
-                    .get::<Option<String>>("channel")?
-                    .as_deref()
-                    .unwrap_or(DEFAULT_ACTIVITY_CHANNEL)
-                    .into(),
+                lifetime: registry.out.lifetime(Arc::downgrade(&identity), source),
+                channel: activity_channel(&spec)?,
                 accent: accent(&spec)?,
+                anchor,
+                initial: match spec.get::<Option<String>>("initial")?.as_deref() {
+                    None | Some("compact") => TransientStart::Compact,
+                    Some("expanded") => grant
+                        .get()
+                        .ok_or_else(|| Error::runtime("直接展开需要本次岛上操作或快捷命令"))?,
+                    _ => return Err(Error::runtime("initial must be compact or expanded")),
+                },
+                pending: draft.clone(),
+                on_layout: spec.get("on_layout")?,
                 on_expand: spec.get("on_expand")?,
                 on_end: spec.get("on_end")?,
             };
             let (snapshot, actions) = transient.snapshot(&id, &spec)?;
-            // Validate the replacement before revoking the old handle and its pending actions.
-            for (old, _) in registry.live.borrow_mut().drain() {
-                registry.out.send(HostCommand::End(old));
+            if registry.live.borrow().len() >= CAPACITY {
+                return Err(Error::runtime("too many pending Transient requests"));
             }
-            Ok(registry.insert(id, transient, (HostCommand::Transient(snapshot), actions)))
+            // 校验完成才消费本次操作。快捷键与 ctx:expand 共用一次授权。
+            let direct = transient.initial != TransientStart::Compact;
+            if draft.borrow().is_some() || direct && grant.take().is_none() {
+                return Err(Error::runtime("一次操作只能请求展开一次"));
+            }
+            let handle = registry.track(id, transient, actions, Some(identity));
+            if direct {
+                draft.replace(Some(snapshot));
+            } else {
+                // 胶囊立即发布，和直达一样等宿主确认交接后再撤销旧句柄。
+                registry.out.send(HostCommand::Transient(snapshot));
+            }
+            Ok(handle)
         })?,
     )?;
 
@@ -630,6 +806,8 @@ pub(crate) fn install(
     Ok(Publications {
         activities,
         transients,
+        pending,
+        expansion,
         alerts,
         user_action,
     })

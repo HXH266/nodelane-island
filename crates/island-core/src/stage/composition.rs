@@ -20,23 +20,28 @@ fn at_attachment_edge(mut slot: Rect, expansion: Rect, anchor: Point, side: bool
 
 impl<M: TextMeasurer> Stage<M> {
     pub(super) fn expanded_limits(&self) -> Size {
-        // 宽度交给档位扣除屏幕留白；工作区四边各留 8，非临时岛还要给锚点及净距留 34 + 6。
+        if let Some(pin) = &self.pin {
+            let mut limits = pin.available(self.viewport);
+            if pin.root.is_none() {
+                // 档位按屏宽再扣 32 DIP，补回这部分，避免重复扣除来源和工作区边距。
+                limits.width = (limits.width + 32.).min(self.viewport.monitor.width);
+            }
+            return limits;
+        }
+        // 宽度交给档位扣除屏幕留白；工作区四边各留 8，给锚点及净距留 34 + 6。
         let anchor = match &self.arbiter.decision().expanded {
             Some(Owner::Activity(id)) => self.anchor_for(id).unwrap_or(Anchor::Dock),
             _ => Anchor::Dock,
         };
         let viewport = self.anchor_viewport(anchor);
         let work = viewport.work;
-        if !self.is_transient() && self.vertical(anchor) {
-            return Size::new(
-                viewport.monitor.width.min(work.width - 24.),
-                work.height - 16.,
-            );
-        }
-        Size::new(
-            viewport.monitor.width.min(work.width + 16.),
-            work.height - if self.is_transient() { 16. } else { 56. },
-        )
+        // 主岛的 Activity 和 Alert 仍允许与锚点重叠，保留原来的最小分栏高度。
+        let (width, height) = if self.vertical(anchor) {
+            (work.width - 24., work.height - 16.)
+        } else {
+            (work.width + 16., work.height - 56.)
+        };
+        Size::new(viewport.monitor.width.min(width), height.max(100.))
     }
 
     pub(super) fn layout(
@@ -85,16 +90,18 @@ impl<M: TextMeasurer> Stage<M> {
         };
         let prune = expanded.as_deref();
         let layout = Arc::new(match form {
-            Form::Expanded(tier) => layout::expanded_with_scroll(
-                v,
-                tier,
-                limits,
-                &self.measurer,
-                self.content
+            Form::Expanded(tier) => {
+                let scroll = self
+                    .content
                     .scroll()
                     .filter(|s| &s.owner == owner)
-                    .map(|s| &s.item),
-            ),
+                    .map(|s| &s.item);
+                if let Some(root) = self.pin.as_ref().and_then(|pin| pin.root.as_deref()) {
+                    layout::transient_root(root, limits, &self.measurer, scroll)
+                } else {
+                    layout::expanded_with_scroll(v, tier, limits, &self.measurer, scroll)
+                }
+            }
             Form::Compact(kind, limit) => {
                 layout::compact(v, f32::from_bits(limit), kind, prune, &self.measurer)
             }
@@ -214,8 +221,8 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     fn targets(&mut self) -> Vec<Target> {
-        if let Some((_, origin)) = self.pin {
-            return self.transient_targets(origin);
+        if self.is_transient() {
+            return self.transient_targets();
         }
         let expanded = self.arbiter.decision().expanded.clone().and_then(|owner| {
             let (anchor, tier, stroke) = match &owner {
@@ -751,7 +758,7 @@ impl<M: TextMeasurer> Stage<M> {
                         && !self.reduced
                         && let Some(origin) = self.last_targets.first().and_then(|t| t.origin)
                     {
-                        b.geom.target(origin, origin.height * 0.5);
+                        b.geom.target(origin, origin.capsule_radius());
                         b.exponent.target = 2.;
                     }
                     b.shape = Preset::MORPH_COLLAPSE;
@@ -950,11 +957,20 @@ impl<M: TextMeasurer> Stage<M> {
         let expansion = |targets: &[Target]| {
             targets
                 .iter()
-                .find(|t| matches!(t.id, BlobId::Expanded(_)))
+                // 侧边悬停读数复用展开体的几何，但不占展开位，也不能撤销操作授权。
+                .find(|t| {
+                    matches!(t.id, BlobId::Expanded(_))
+                        && matches!(t.segments[0].form, Form::Expanded(_))
+                })
                 .map(|t| (t.id, t.segments[0].owner.clone()))
         };
         let next_expansion = expansion(&targets);
-        if next_expansion != expansion(&self.last_targets) {
+        let previous = expansion(&self.last_targets);
+        if next_expansion != previous {
+            // 自动收起或被抢占也会结束原 Activity 的交互。提醒激活本身则会关闭提醒。
+            if matches!(previous, Some((_, Owner::Activity(_)))) || !anchor_click {
+                self.next_interaction();
+            }
             self.departing = next_expansion.and_then(|(id, owner)| {
                 let anchor = *id.anchor();
                 (matches!(owner, Owner::Activity(_))

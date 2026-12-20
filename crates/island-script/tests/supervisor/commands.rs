@@ -141,13 +141,112 @@ fn documented_counter_runs_in_the_background_and_expands_only_on_reset() {
     run("increment", 1);
     rt.until(|i| value(i, "1"));
     run("reset", 2);
-    let seen = rt.until(|i| matches!(i, Input::ExpandCommand(id, _, 2) if &*id.id == "main"));
+    let seen = rt.until(|i| matches!(i, Input::ExpandCommand(id, _, 2, _) if &*id.id == "main"));
     assert!(seen.iter().any(|i| value(i, "0")));
     assert!(
         !seen
             .iter()
-            .any(|i| matches!(i, Input::ExpandCommand(_, _, 1)))
+            .any(|i| matches!(i, Input::ExpandCommand(_, _, 1, _)))
     );
+}
+
+#[test]
+fn direct_transient_and_activity_share_one_command_grant_and_abort_on_error() {
+    use island_core::activity::{TransientAnchor, TransientStart};
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    write_entry_with_header(
+        &root.0.join("config/plugins"),
+        "t.lua",
+        "t",
+        HEADER,
+        r#"
+        local n, ui = 0, island.ui
+        local act = island.activity {}
+        local spec = {anchor={x=-900,y=50,w=42,h=26},initial="expanded",
+            view={expanded={root=ui.text("detail"),size={w="fill",h="fit"}}}}
+        island.commands {start=function(ctx)
+            n = n + 1
+            if n == 1 then
+                ctx:expand(act)
+                assert(not pcall(island.transient, spec))
+                return
+            end
+            if n == 4 then
+                spec.anchor = act
+                island.transient(spec)
+                act = island.activity {}
+                return
+            end
+            if n == 5 then
+                spec.anchor = act
+                local t = island.transient(spec)
+                t:dismiss()
+                t:update {view=spec.view}
+                assert(not pcall(ctx.expand, ctx, act))
+                island.activity {id="checked"}
+                return
+            end
+            local t = island.transient(spec)
+            assert(not pcall(ctx.expand, ctx, act))
+            t:update {view=spec.view}
+            if n == 2 then error("abort panel") end
+        end}
+    "#,
+    );
+    let rt = Runtime::open(&root.0);
+    let seen = rt.until(|i| matches!(i, Input::Commands(_, _, c) if c.len() == 2));
+    let Input::Commands(plugin, generation, _) = seen.last().unwrap() else {
+        unreachable!()
+    };
+    let run = |serial| {
+        assert!(rt.routes.route(StageEvent::Command {
+            plugin: plugin.clone(),
+            generation: *generation,
+            id: "start".into(),
+            serial
+        }))
+    };
+    run(1);
+    rt.until(|i| matches!(i, Input::ExpandCommand(_, _, 1, _)));
+    run(2);
+    let seen = rt.until(|i| banner(i, &["abort panel"]));
+    assert!(
+        !seen
+            .iter()
+            .any(|i| matches!(i, Input::Command(HostCommand::Transient(_))))
+    );
+    run(3);
+    let seen = rt.until(|i| matches!(i, Input::Command(HostCommand::Transient(_))));
+    let Input::Command(HostCommand::Transient(t)) = seen.last().unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(
+        t.initial,
+        TransientStart::Command {
+            generation: *generation,
+            serial: 3
+        }
+    );
+    assert_eq!(
+        t.anchor,
+        TransientAnchor::ScreenRect {
+            left: -900,
+            top: 50,
+            right: -858,
+            bottom: 76
+        }
+    );
+    run(4);
+    run(5);
+    let seen =
+        rt.until(|i| matches!(i, Input::Command(HostCommand::Upsert(a)) if &*a.id.id == "checked"));
+    assert!(!seen.iter().any(|i| matches!(
+        i,
+        Input::Command(
+            HostCommand::Transient(_) | HostCommand::UpdateTransient(_) | HostCommand::End(_)
+        )
+    )));
 }
 
 #[test]
@@ -224,13 +323,17 @@ fn command_context_is_single_use_and_generations_recover_after_failure() {
     assert!(!seen.iter().any(|i| matches!(i, Input::ExpandCommand(..))));
     assert!(trigger(generation, 2));
     let seen = rt.until(
-        |i| matches!(i, Input::ExpandCommand(id, g, 2) if *g == generation && &*id.id == "timer"),
+        |i| matches!(i, Input::ExpandCommand(id, g, 2, _) if *g == generation && &*id.id == "timer"),
     );
+    let Input::ExpandCommand(_, _, _, lifetime) = seen.last().unwrap() else {
+        unreachable!()
+    };
+    assert!(lifetime.active());
     assert!(seen.iter().any(|i| upsert(i, "t", 81)));
     assert!(
         !seen
             .iter()
-            .any(|i| matches!(i, Input::ExpandCommand(_, _, 1)))
+            .any(|i| matches!(i, Input::ExpandCommand(_, _, 1, _)))
     );
 
     fs::write(
@@ -246,6 +349,7 @@ fn command_context_is_single_use_and_generations_recover_after_failure() {
     rt.wait_for_diagnostics(|s| s.globals.hotkey.get(&key).is_some_and(|v| v.enabled));
     write("island.commands {}");
     let seen = rt.until(|i| banner(i, &["启动失败", "start"]));
+    assert!(!lifetime.active());
     assert!(
         seen.iter()
             .any(|i| matches!(i, Input::Commands(_, _, c) if c.is_empty()))

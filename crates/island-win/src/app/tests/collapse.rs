@@ -137,6 +137,40 @@ fn on_desktop(inputs: Vec<Input>, test: impl FnOnce(&Desktop)) -> Result<(), Err
     desktop_fixture(inputs, |_, _| Ok(()), test)
 }
 
+fn on_demand(channel: &str) -> Input {
+    let mut policy = PluginPolicy::default();
+    policy.channels.insert(
+        channel.into(),
+        ChannelPolicy::Activity {
+            resident: Residency::OnDemand,
+        },
+    );
+    Input::Configure("region".into(), policy)
+}
+
+fn assert_nonactivating(input: HWND) {
+    // SAFETY: 只读取私有桌面上测试窗口的样式和当前线程焦点。
+    unsafe {
+        assert_ne!(
+            GetWindowLongPtrW(input, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0,
+            0
+        );
+        assert_ne!(GetFocus(), input);
+    }
+}
+
+fn post_escape(activation: usize) -> windows::core::Result<()> {
+    // SAFETY: 仅向私有桌面当前线程投递本代钩子的按键标量。
+    unsafe {
+        PostThreadMessageW(
+            GetCurrentThreadId(),
+            hook::MENU_KEY,
+            WPARAM(activation),
+            LPARAM(VK_ESCAPE.0 as isize),
+        )
+    }
+}
+
 fn desktop_fixture<G>(
     inputs: Vec<Input>,
     prepare: impl FnOnce(&mut App, &str) -> Result<G, Error> + Send,
@@ -219,15 +253,7 @@ fn untracked_dock_releases_on_demand_after_leave_even_if_the_pixel_still_hits() 
         vec![],
         |app, _| {
             let mut now = Duration::ZERO;
-            let mut policy = PluginPolicy::default();
-            policy.channels.insert(
-                "default".into(),
-                ChannelPolicy::Activity {
-                    resident: Residency::OnDemand,
-                },
-            );
-            app.stage
-                .handle(Input::Configure("region".into(), policy), now);
+            app.stage.handle(on_demand("default"), now);
             app.stage.handle(activity("first", 1), now);
             settle(&mut app.stage, &mut now);
             app.draw(false, now)?;
@@ -653,15 +679,7 @@ fn shortcuts_open_on_demand_without_activating_keyboard_navigation() -> Result<(
             );
             let mut now = Duration::ZERO;
             app.stage.handle(Input::AutoHideDock(true), now);
-            let mut policy = PluginPolicy::default();
-            policy.channels.insert(
-                "default".into(),
-                ChannelPolicy::Activity {
-                    resident: Residency::OnDemand,
-                },
-            );
-            app.stage
-                .handle(Input::Configure("region".into(), policy), now);
+            app.stage.handle(on_demand("default"), now);
             now += Duration::from_secs(5);
             settle(&mut app.stage, &mut now);
             app.draw(false, now)?;
@@ -784,7 +802,12 @@ fn shortcuts_open_on_demand_without_activating_keyboard_navigation() -> Result<(
             };
             let serial = action(app)?;
             let target = ActivityId::new("region", "third");
-            tx.send(Input::ExpandCommand(target.clone(), 5, serial))?;
+            tx.send(Input::ExpandCommand(
+                target.clone(),
+                5,
+                serial,
+                Default::default(),
+            ))?;
             app.messages(&rx, start, &mut |_| {})?;
             let third = Some(Owner::Activity(target));
             assert_eq!(app.stage.arbiter().decision().expanded, third);
@@ -792,14 +815,7 @@ fn shortcuts_open_on_demand_without_activating_keyboard_navigation() -> Result<(
                 assert!(app.keyboard_focus.is_none() && !app.stage.navigating());
                 assert!(app.stage.focus_ring().is_none());
                 assert_eq!(keyboard::foreground_window(), external.window);
-                // SAFETY: 核对私有桌面上的实际输入焦点和窗口样式。
-                unsafe {
-                    assert_ne!(GetFocus(), input);
-                    assert_ne!(
-                        GetWindowLongPtrW(input, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0,
-                        0
-                    );
-                }
+                assert_nonactivating(input);
             };
             assert_passive(app);
             // 岛内点击不改变前台，仍须阻止先前的回调把用户正在看的内容换走。
@@ -822,9 +838,64 @@ fn shortcuts_open_on_demand_without_activating_keyboard_navigation() -> Result<(
                 ActivityId::new("region", "first"),
                 5,
                 serial,
+                Default::default(),
             ))?;
             app.messages(&rx, start, &mut |_| {})?;
             assert_eq!(app.stage.arbiter().decision().expanded, third);
+            assert_passive(app);
+            // 命令完成前指针已移走，仍使用触发点；已核销的序号和离屏矩形不得替换它。
+            let point = app.display.screen(app.display.viewport().work.midpoint());
+            CURSOR.set(Some(Some(point)));
+            let serial = action(app)?;
+            CURSOR.set(Some(None));
+            let mut panel = transient::snapshot("direct", "完成");
+            panel.initial = TransientStart::Command {
+                generation: 5,
+                serial,
+            };
+            tx.send(Input::Command(HostCommand::Transient(panel.clone())))?;
+            app.messages(&rx, start, &mut |_| {})?;
+            assert_eq!(app.stage.transient(), Some(&panel.id));
+            let input_window = transient::window(app).input_window.0;
+            assert_passive(app);
+            for mut late in [
+                transient::snapshot("late", "迟到"),
+                transient::snapshot("offscreen", "离屏"),
+            ] {
+                late.initial = panel.initial;
+                if late.id.id.as_ref() == "offscreen" {
+                    late.initial = TransientStart::Expanded(app.stage.next_interaction());
+                    late.anchor = island_core::activity::TransientAnchor::ScreenRect {
+                        left: -999999,
+                        top: 0,
+                        right: -999990,
+                        bottom: 10,
+                    };
+                }
+                let ended = StageEvent::TransientEnded(late.id.clone());
+                tx.send(Input::Command(HostCommand::Transient(late)))?;
+                app.messages(&rx, start, &mut |_| {})?;
+                assert!(app.stage.drain_events().any(|e| e == ended));
+                assert_eq!(app.stage.transient(), Some(&panel.id));
+                assert_eq!(transient::window(app).input_window.0, input_window);
+            }
+            // Esc 和迟到的首帧在同一轮消息泵中到达。不能先换钩子再丢弃旧代 Esc。
+            let serial = action(app)?;
+            post_escape(app.hook.as_ref().unwrap().activation())?;
+            let mut delayed = transient::snapshot("cancelled", "已关闭");
+            delayed.initial = TransientStart::Command {
+                generation: 5,
+                serial,
+            };
+            delayed.anchor = island_core::activity::TransientAnchor::Dock;
+            tx.send(Input::Command(HostCommand::Transient(delayed)))?;
+            app.messages(&rx, start, &mut |_| {})?;
+            assert!(app.stage.transient().is_none());
+            assert!(
+                app.stage
+                    .drain_events()
+                    .any(|e| e == StageEvent::TransientEnded(panel.id.clone()))
+            );
             assert_passive(app);
             let activity: Arc<str> = "region.activity@test/second".into();
             tx.send(Input::Hotkeys(Bindings::from([(activity.clone(), config)])))?;
@@ -1567,14 +1638,7 @@ fn fullscreen_deadline_releases_press_or_drag_and_old_region_while_prominent_sta
 
 #[test]
 fn dock_selector_is_nonactivating_and_sleeps_with_more_open() -> Result<(), Error> {
-    let mut policy = PluginPolicy::default();
-    policy.channels.insert(
-        "default".into(),
-        ChannelPolicy::Activity {
-            resident: Residency::OnDemand,
-        },
-    );
-    let mut inputs = vec![Input::Configure("region".into(), policy)];
+    let mut inputs = vec![on_demand("default")];
     inputs.extend((1..=20).map(|i| activity(&i.to_string(), 21 - i)));
     on_desktop(inputs, |desktop| {
         const DOCK: BlobId = BlobId::Anchor(Anchor::Dock);

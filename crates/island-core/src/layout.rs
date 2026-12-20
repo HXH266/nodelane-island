@@ -1,6 +1,6 @@
 //! Slot-constrained View layout. All rectangles are local to the Blob's top-left.
 use crate::{
-    activity::{ActivityViews, ExpandedSize, Presentation},
+    activity::{ActivityViews, ExpandedSize, Extent, Presentation, TransientRoot},
     geometry::{Contour, MIN_COMPACT, Point},
     view::*,
 };
@@ -119,6 +119,7 @@ pub enum Slot {
     Center,
     Trailing,
     Bottom,
+    Root,
     Background,
 }
 
@@ -131,7 +132,7 @@ impl Slot {
                 Size::new(w, h)
             }
             Self::Minimal => square(22.),
-            Self::Leading | Self::Center | Self::Trailing | Self::Bottom => {
+            Self::Leading | Self::Center | Self::Trailing | Self::Bottom | Self::Root => {
                 square(tier_metrics(tier).row)
             }
             _ => square(20.),
@@ -145,9 +146,12 @@ impl Slot {
             | Slot::CompactVertical
             | Slot::Overflow => Presentation::Compact,
             Slot::Minimal => Presentation::Minimal,
-            Slot::Leading | Slot::Center | Slot::Trailing | Slot::Bottom | Slot::Background => {
-                Presentation::Expanded
-            }
+            Slot::Leading
+            | Slot::Center
+            | Slot::Trailing
+            | Slot::Bottom
+            | Slot::Root
+            | Slot::Background => Presentation::Expanded,
         }
     }
 }
@@ -870,7 +874,7 @@ impl<'a> Measure<'a> {
             }
             ViewKind::Text(t) => self.text.measure_text(t, width, self.lines(t)),
             ViewKind::ScrollText { .. } | ViewKind::TextEditor { .. } => {
-                if slot != Slot::Bottom || !path.is_empty() || top.is_none() {
+                if !matches!(slot, Slot::Bottom | Slot::Root) || !path.is_empty() || top.is_none() {
                     return None;
                 }
                 flex_y = true;
@@ -1058,7 +1062,7 @@ impl<'a> Measure<'a> {
                 }
                 // 只占用展开体原有右内边距，给滑块端点和按钮焦点环留出空间。
                 let size = indicator_size(count);
-                let height = size.height.min(out.size.height - 32.);
+                let height = size.height.min((out.size.height - 32.).max(0.));
                 rect = Rect::new(
                     out.size.width - 11.,
                     (out.size.height - height) * 0.5,
@@ -1101,8 +1105,19 @@ impl<'a> Measure<'a> {
             }
             ViewKind::Spacer { .. } => return,
             ViewKind::ScrollText { content, .. } | ViewKind::TextEditor { content, .. } => {
+                if n.path.slot == Slot::Root {
+                    // 让首末行和滚动条避开圆角，否则视口四角在形变期间始终无法进入轮廓。
+                    // 已有的 padding 和居中留白计入安全距离。
+                    let safe = out.radius * 0.5;
+                    let right = rect.right().min(out.size.width - safe);
+                    let bottom = rect.bottom().min(out.size.height - safe);
+                    rect.x = rect.x.max(safe);
+                    rect.y = rect.y.max(safe);
+                    rect.width = right - rect.x;
+                    rect.height = bottom - rect.y;
+                }
                 let width = rect.width - SCROLL_GUTTER;
-                if width <= 0. || opacity <= 0. || out.pager.is_some() {
+                if width <= 0. || rect.height <= 0. || opacity <= 0. || out.pager.is_some() {
                     return;
                 }
                 let (content, style, color, editor) = match &n.view.kind {
@@ -1750,6 +1765,84 @@ pub fn expanded(
     expanded_with_scroll(views, tier, Size::new(monitor_width, f32::MAX), text, None)
 }
 
+pub(crate) fn transient_root(
+    root: &TransientRoot,
+    limits: Size,
+    text: &dyn TextMeasurer,
+    previous_scroll: Option<&Primitive>,
+) -> Layout {
+    fn resolve(extent: Extent, natural: f32, min: f32, max: f32, available: f32) -> f32 {
+        let preferred = match extent {
+            Extent::Fit if natural > 0. => natural,
+            Extent::Fit => available,
+            Extent::Dip(value) => value,
+            Extent::Fraction(ratio) => available * ratio,
+        };
+        preferred.max(min).min(max).max(34.).min(available)
+    }
+    // 仅借用 XL 的控件度量。先定宽、重排换行，再按实际内容决定高度。
+    let mut m = Measure::new(text, Some(ExpandedSize::Xl), None);
+    m.previous_scroll = previous_scroll;
+    // 分栏已有右内边距；单根分页器须在测量、换行和命中时都给页码留出位置。
+    let gutter = match &root.view.kind {
+        ViewKind::Pager { pages, .. } if pages.len() > 1 => {
+            (18. - root.view.common.padding.right).max(0.)
+        }
+        _ => 0.,
+    };
+    let mut node = m.root(
+        Some(&root.view),
+        Slot::Root,
+        (limits.width.min(root.max.width) - gutter).max(0.),
+    );
+    // 弹性控件的零基宽不含轨道。内边距和栈间距不能单独充当它的自然宽度。
+    let natural = node.as_ref().map_or(0., |n| {
+        if n.flex(Axis::Horizontal) {
+            n.max.width
+        } else {
+            n.size.width
+        }
+    });
+    let w = resolve(
+        root.width,
+        if natural > 0. { natural + gutter } else { 0. },
+        root.min.width,
+        root.max.width,
+        limits.width,
+    );
+    let content_width = (w - gutter).max(0.);
+    let natural = node.as_mut().map_or(0., |n| {
+        n.fit_width(content_width, &m);
+        match &n.view.kind {
+            // 滚动正文没有自然高度，内边距不能独占整个视口。
+            ViewKind::ScrollText { .. } => n.max.height.min(limits.height),
+            ViewKind::Pager { .. } if n.children.len() > 1 => n
+                .size
+                .height
+                .max(indicator_size(n.children.len() as u8).height + 32.),
+            _ => n.size.height,
+        }
+    });
+    let h = resolve(
+        root.height,
+        natural,
+        root.min.height,
+        root.max.height,
+        limits.height,
+    );
+    let mut out = blank(Size::new(w, h), 40f32.min(w.min(h) * 0.5));
+    if let Some(n) = node {
+        let rect = aligned(
+            &n,
+            Rect::new(0., 0., content_width, h),
+            Align::Center,
+            Align::Center,
+        );
+        m.draw(&n, rect, 1., None, &mut out);
+    }
+    out
+}
+
 pub(crate) fn expanded_with_scroll(
     views: &ActivityViews,
     tier: ExpandedSize,
@@ -1759,17 +1852,22 @@ pub(crate) fn expanded_with_scroll(
 ) -> Layout {
     let v = &views.expanded;
     let (w, height, r) = tier.dimensions(limits.width);
-    let h = height.min(limits.height.max(100.));
+    let h = height.min(limits.height.max(1.));
     let mut spec = tier_metrics(tier);
     // 矮屏先收紧内边距和行距，再按剩余高度排版正文，不能仅裁掉底部控件。
     let trim = ((height - h) * 0.5).min(spec.y - 12.);
     spec.y -= trim;
     spec.gap = (spec.gap - (height - h - 2. * trim)).max(4.);
+    // 极矮的来源侧可能不足最小分栏高度。等比压缩纵向度量，保留底栏且不越过锚点。
+    let ratio = (h / height.min(100.)).min(1.);
+    spec.row *= ratio;
+    spec.y *= ratio;
+    spec.gap *= ratio;
     let x = spec.x.min(w * 0.5);
     let width = w - 2. * x;
     let mut m = Measure::new(text, Some(tier), None);
     m.previous_scroll = previous_scroll;
-    let mut out = blank(Size::new(w, h), r);
+    let mut out = blank(Size::new(w, h), r.min(w.min(h) * 0.5));
     let background = v.background.as_ref().filter(|v| v.is_background());
     if let Some(layer) = m.root(background, Slot::Background, w) {
         m.draw(&layer, Rect::new(0., 0., w, h), 1., None, &mut out);

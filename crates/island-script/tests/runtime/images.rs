@@ -324,6 +324,7 @@ fn avatar_group_caps_work_before_loading_and_keeps_member_keys_and_round_bounds(
     let b = expanded.buttons().next().unwrap();
     assert!(matches!(b.id, NodeId::Path(_)));
     assert!(host.route(StageEvent::Click {
+        serial: 1,
         owner: Owner::Activity(ActivityId::new("avatars", "main")),
         node: b.id.clone(),
         path: b.path.clone(),

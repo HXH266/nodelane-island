@@ -345,7 +345,11 @@ fn transient_scroll_is_local_and_escape_releases_layout_and_capture() {
     let mut h = Host::new(false);
     let mut child = Host::new(true);
     let origin = Point::new(240., 400.);
-    let mut a = Box::new(article("one", &"正文\n".repeat(24)));
+    let article = article("one", &"正文\n".repeat(24));
+    let mut a = Box::new(island_core::activity::TransientSnapshot::new(
+        article.id,
+        article.views,
+    ));
     a.views.expanded.background = Some(super::progress::scrolling(false, 900).key("one"));
     h.input(Input::Command(HostCommand::Transient(a.clone())));
     assert!(transient::sync(&mut h, &mut child, origin));

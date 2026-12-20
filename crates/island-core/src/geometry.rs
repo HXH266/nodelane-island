@@ -393,7 +393,7 @@ impl Viewport {
     // 沿锚点主轴至少重叠一个端盖直径，以便液桥连续。
     fn align_attachment(start: f32, span: f32, center: f32, length: f32) -> f32 {
         let overlap = 34.0f32.min(span).min(length);
-        (center - length * 0.5).clamp(start + overlap - length, start + span - overlap)
+        (center - length * 0.5).clamp(start - (length - overlap), start + (span - overlap))
     }
 
     // 侧边只改变附着方向，展开体和更多行内部仍按正常阅读方向布局。
@@ -440,10 +440,12 @@ impl Viewport {
 
     pub(crate) fn fit_rect(self, x: f32, y: f32, size: Size) -> Rect {
         fn axis(start: f32, length: f32, size: f32, at: f32) -> f32 {
-            if length >= size + 16. {
-                at.clamp(start + 8., start + length - size - 8.)
+            // 分数 DPI 下先求余量再加原点，铺满时两端不会因舍入而倒置。
+            let free = length - size;
+            if free >= 16. {
+                at.clamp(start + 8., start + (free - 8.))
             } else {
-                start + (length - size) * 0.5
+                start + free * 0.5
             }
         }
         Rect::new(

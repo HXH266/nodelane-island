@@ -322,6 +322,13 @@ fn mixed_dpi_parking_keeps_gpu_and_hwnd_hits_on_the_drop_screen() -> Result<(), 
         let area = display.viewport().work;
         let dock = display.screen(Point::new(area.midpoint().x, area.y + 8. + 12.));
         check_widths(&app, &[(drop, 252), (dock, (96. * display.scale) as usize)])?;
+        // 临时岛的物理锚点须与 150% 副屏上的实际 GPU 和输入窗一致，不能随主岛换屏。
+        let source =
+            island_core::activity::TransientAnchor::Activity(ActivityId::new("region", "park"));
+        let r = app.project_source(app.stage.transient_source(&source).unwrap());
+        assert_eq!(r.right - r.left, 252);
+        assert!(((r.right + r.left) / 2 - drop.x).abs() <= 1);
+        assert!(((r.top + r.bottom) / 2 - drop.y).abs() <= 1);
     }
     // 右拖 Idle 到副屏左侧 20% 处：预览跟随副屏 DPI，松手后按主屏策略定位。
     app.stage.handle(Input::ReducedMotion(true), now);

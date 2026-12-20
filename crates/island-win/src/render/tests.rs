@@ -24,6 +24,13 @@ mod preview;
 mod regressions;
 
 const SCALES: [f32; 5] = [1., 1.25, 1.5, 2., 2.5];
+const VIEWPORT: Viewport = {
+    let work = Rect::new(0., 0., 952., 512.);
+    Viewport {
+        monitor: work,
+        work,
+    }
+};
 
 fn bgra(color: Color) -> [u8; 4] {
     [color.b, color.g, color.r, color.a]
@@ -42,7 +49,7 @@ struct Desktop {
 impl Desktop {
     fn new(scale: f32, reduced: bool) -> Result<Self> {
         let apartment = init_desktop()?;
-        let area = Rect::new(0., 0., 952., 512.);
+        let area = VIEWPORT.monitor;
         let extent = ((area.width * scale) as u32, (area.height * scale) as u32);
         let window = Window::new(
             w!("Island readback"),
@@ -55,14 +62,7 @@ impl Desktop {
         )?;
         let layouts = TextLayouts::new()?;
         let gpu = Renderer::new(window.0, scale, layouts.clone(), true)?;
-        let stage = Stage::new(
-            Viewport {
-                monitor: area,
-                work: area,
-            },
-            reduced,
-            layouts,
-        );
+        let stage = Stage::new(VIEWPORT, reduced, layouts);
         Ok(Self {
             gpu,
             stage,

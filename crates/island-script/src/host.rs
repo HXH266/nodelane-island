@@ -16,7 +16,7 @@ use island_core::{
     layout::{Identity, NodeId, ViewPath},
     prefs::{PrefsActionEvent, PreviewRequest},
     stage::{ButtonRepeat, CanvasHover, Input, PageChange, StageEvent, TextEdit},
-    view::ButtonHold,
+    view::{ButtonHold, Size},
 };
 use std::{
     collections::HashMap,
@@ -55,12 +55,14 @@ pub enum HostError {
 pub enum PluginEvent {
     Command(Arc<str>, u64),
     Click {
+        serial: u64,
         owner: Owner,
         node: NodeId,
         path: ViewPath,
         toggle: Option<bool>,
     },
     ButtonHold {
+        serial: u64,
         owner: Owner,
         node: NodeId,
         path: ViewPath,
@@ -68,6 +70,7 @@ pub enum PluginEvent {
         repeat: Option<ButtonRepeat>,
     },
     SliderCommit {
+        serial: u64,
         owner: Owner,
         node: NodeId,
         path: ViewPath,
@@ -78,7 +81,9 @@ pub enum PluginEvent {
     TextEditor(TextEdit),
     AlertEnded(AlertId, u64, AlertEndReason),
     TransientExpanded(ActivityId),
+    TransientLayout(ActivityId, Size),
     TransientEnded(ActivityId),
+    TransientReplaced(ActivityId),
     Presentation(Arc<str>, Option<Presentation>),
     /// 只投递按目标代次 Header 合并并校验过的完整 Settings，不能直接传入配置覆盖表。
     Settings(toml::Table),
@@ -589,6 +594,7 @@ impl PluginRouter {
                 return true;
             }
             StageEvent::Click {
+                serial,
                 owner,
                 node,
                 path,
@@ -596,6 +602,7 @@ impl PluginRouter {
             } => (
                 control(&owner),
                 PluginEvent::Click {
+                    serial,
                     owner,
                     node,
                     path,
@@ -603,6 +610,7 @@ impl PluginRouter {
                 },
             ),
             StageEvent::ButtonHold {
+                serial,
                 owner,
                 node,
                 path,
@@ -611,6 +619,7 @@ impl PluginRouter {
             } => (
                 control(&owner),
                 PluginEvent::ButtonHold {
+                    serial,
                     owner,
                     node,
                     path,
@@ -619,6 +628,7 @@ impl PluginRouter {
                 },
             ),
             StageEvent::SliderCommit {
+                serial,
                 owner,
                 node,
                 path,
@@ -626,6 +636,7 @@ impl PluginRouter {
             } => (
                 control(&owner),
                 PluginEvent::SliderCommit {
+                    serial,
                     owner,
                     node,
                     path,
@@ -648,8 +659,15 @@ impl PluginRouter {
             StageEvent::TransientExpanded(id) => {
                 (self.sender(&id.plugin), PluginEvent::TransientExpanded(id))
             }
+            StageEvent::TransientLayout(id, size) => (
+                self.sender(&id.plugin),
+                PluginEvent::TransientLayout(id, size),
+            ),
             StageEvent::TransientEnded(id) => {
                 (self.sender(&id.plugin), PluginEvent::TransientEnded(id))
+            }
+            StageEvent::TransientReplaced(id) => {
+                (self.sender(&id.plugin), PluginEvent::TransientReplaced(id))
             }
             StageEvent::UndeclaredChannel(id) => {
                 tracing::warn!(plugin = %id.plugin, channel = %id.channel, "undeclared Channel");

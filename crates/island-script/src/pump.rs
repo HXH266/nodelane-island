@@ -8,7 +8,8 @@ use crate::{
     prefs::{ConfigWriter, Preferences},
     publication::{self, Publications},
     subscriptions::Subscriptions,
-    trusted_vm, ui,
+    trusted_vm,
+    ui::{self, Action},
 };
 use island_core::{
     arbiter::Owner,
@@ -472,10 +473,11 @@ impl Pump<'_> {
     }
 
     fn dispatch(&self, event: PluginEvent) -> mlua::Result<Flow> {
+        let publications = &self.publications;
         Ok(match event {
             PluginEvent::Command(id, serial) => self.worker.call(|| {
                 if let Some(callback) = self.handlers.get().and_then(|h| h.get(id.as_ref())) {
-                    publication::command(self.lua, callback, &self.worker.out, serial)?;
+                    publications.command(self.lua, callback, serial)?;
                 }
                 Ok(())
             }),
@@ -535,27 +537,26 @@ impl Pump<'_> {
             PluginEvent::PrefsClose(_) => self.worker.call(|| self.prefs.close_revoked()),
             PluginEvent::Preview(job) => self.worker.call(|| self.prefs.preview(self.lua, job)),
             PluginEvent::Click {
+                serial,
                 owner,
                 node,
                 path,
                 toggle,
-            } => self.worker.call(|| match (toggle, &node) {
-                (Some(value), _) => {
-                    self.publications
-                        .action(&owner, &node, &path, ui::Action::Toggle(value), value)
+            } => self.worker.call(|| {
+                let target = (&owner, &node, &path);
+                let serial = Some(serial);
+                match (toggle, &node) {
+                    (Some(value), _) => {
+                        publications.action(target, Action::Toggle(value), serial, value)
+                    }
+                    (None, NodeId::Stable(Identity::Choice(_, key))) => {
+                        publications.action(target, Action::Choice, serial, key.0.as_ref())
+                    }
+                    _ => publications.action(target, Action::Button, serial, ()),
                 }
-                (None, NodeId::Stable(Identity::Choice(_, key))) => self.publications.action(
-                    &owner,
-                    &node,
-                    &path,
-                    ui::Action::Choice,
-                    key.0.as_ref(),
-                ),
-                _ => self
-                    .publications
-                    .action(&owner, &node, &path, ui::Action::Button, ()),
             }),
             PluginEvent::ButtonHold {
+                serial,
                 owner,
                 node,
                 path,
@@ -565,51 +566,54 @@ impl Pump<'_> {
                 if repeat.is_some_and(|r| !r.active()) {
                     return Ok(());
                 }
-                self.publications
-                    .action(&owner, &node, &path, ui::Action::Hold(hold), ())
+                publications.action((&owner, &node, &path), Action::Hold(hold), Some(serial), ())
             }),
             PluginEvent::SliderCommit {
+                serial,
                 owner,
                 node,
                 path,
                 value,
             } => self.worker.call(|| {
-                self.publications
-                    .action(&owner, &node, &path, ui::Action::Slider, value)
+                publications.action((&owner, &node, &path), Action::Slider, Some(serial), value)
             }),
             PluginEvent::CanvasHover(hover) => {
-                self.worker.call(|| self.publications.canvas_hover(&hover))
+                self.worker.call(|| publications.canvas_hover(&hover))
             }
             PluginEvent::TextEditor(edit) => self.worker.call(|| {
                 let selection = self.lua.create_table_from([
                     ("start", edit.selection.start),
                     ("length", edit.selection.length),
                 ])?;
-                self.publications.action(
-                    &Owner::Activity(edit.id),
-                    &edit.node,
-                    &edit.path,
-                    ui::Action::Editor(edit.kind),
+                publications.action(
+                    (&Owner::Activity(edit.id), &edit.node, &edit.path),
+                    Action::Editor(edit.kind),
+                    None,
                     (edit.text.as_ref(), selection),
                 )
             }),
             PluginEvent::PageChanged(page) => self.worker.call(|| {
-                self.publications.action(
-                    &Owner::Activity(page.id),
-                    &page.node,
-                    &page.path,
-                    ui::Action::PageChanged,
+                publications.action(
+                    (&Owner::Activity(page.id), &page.node, &page.path),
+                    Action::PageChanged,
+                    None,
                     (page.index + 1, page.key.as_ref().map(|key| key.0.as_ref())),
                 )
             }),
             PluginEvent::AlertEnded(id, revision, reason) => self
                 .worker
-                .call(|| self.publications.ended(&id, revision, reason)),
-            PluginEvent::TransientExpanded(id) => self
+                .call(|| publications.ended(&id, revision, reason)),
+            PluginEvent::TransientLayout(id, size) => self
                 .worker
-                .call(|| self.publications.transient_expanded(&id)),
-            PluginEvent::TransientEnded(id) => {
-                self.worker.call(|| self.publications.transient_ended(&id))
+                .call(|| publications.transient_layout(self.lua, &id, size)),
+            PluginEvent::TransientExpanded(id) => {
+                self.worker.call(|| publications.transient_expanded(&id))
+            }
+            PluginEvent::TransientEnded(id) => self
+                .worker
+                .call(|| publications.transient_ended(&id, false)),
+            PluginEvent::TransientReplaced(id) => {
+                self.worker.call(|| publications.transient_ended(&id, true))
             }
             PluginEvent::Unload => Flow::Break(()),
         })

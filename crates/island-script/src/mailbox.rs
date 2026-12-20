@@ -8,14 +8,14 @@ use crate::{
 use island_core::{
     activity::{
         ActivityId, ActivityViews, AlertEndReason, AlertId, AlertSnapshot, ExpandedViews,
-        HOST_ALERT_CHANNEL, HostCommand, PREVIEW_ALERT_PREFIX,
+        HOST_ALERT_CHANNEL, HostCommand, PREVIEW_ALERT_PREFIX, PublicationLifetime,
     },
     arbiter::Owner,
     hotkey::CommandTargets,
     layout::{Identity, NodeId},
     prefs::{PreviewResponse, PreviewUnavailable},
     stage::{Input, TextEdit},
-    view::{EditorEvent, Key, TextStyle, View, ViewKind, Width},
+    view::{EditorEvent, Key, Size, TextStyle, View, ViewKind, Width},
 };
 use std::{
     collections::{HashMap, VecDeque, hash_map},
@@ -32,7 +32,7 @@ use windows::Win32::{
     System::Threading::{CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForSingleObject},
 };
 
-const CAPACITY: usize = 256;
+pub(crate) const CAPACITY: usize = 256;
 pub(crate) const INBOX_FULL: &str = "plugin inbox is full";
 pub(crate) const TRANSIENT_PREFIX: &str = "\0island/transient/";
 
@@ -133,8 +133,11 @@ struct Incoming {
     next_order: u64,
     alerts: HashMap<AlertId, AlertSlot>,
     ended: VecDeque<(u64, AlertId, u64, AlertEndReason)>,
-    transient: Option<ActivityId>,
-    transient_event: Option<(u64, PluginEvent)>,
+    // 直达候选与旧发布可同时在途，但只有当前可见的一个需要展开和布局通知。
+    transients: Vec<ActivityId>,
+    transient_ends: VecDeque<(ActivityId, bool)>,
+    transient_expand: Option<(u64, ActivityId)>,
+    transient_layout: Option<(u64, ActivityId, Size)>,
     executing_preview: Weak<PreviewSlot>,
     closed: bool,
     selected: Option<Arc<PageSlot>>,
@@ -147,7 +150,19 @@ impl Incoming {
         self.queue.is_empty()
             && self.edits.is_empty()
             && self.ended.is_empty()
-            && self.transient_event.is_none()
+            && self.transient_ends.is_empty()
+            && self.transient_expand.is_none()
+            && self.transient_layout.is_none()
+    }
+
+    fn forget_transient(&mut self, id: &ActivityId) -> bool {
+        self.transient_expand.take_if(|(_, a)| a == id);
+        self.transient_layout.take_if(|(_, a, _)| a == id);
+        let Some(i) = self.transients.iter().position(|a| a == id) else {
+            return false;
+        };
+        self.transients.swap_remove(i);
+        true
     }
 
     // 迟到或已被覆盖的通知不入队，也不唤醒插件。
@@ -229,12 +244,29 @@ impl Incoming {
         let ordinary = self.queue.front().map_or(self.next_order, |e| e.0);
         let edit = self.edits.front().map_or(self.next_order, |e| e.0);
         let ended = self.ended.front().map_or(self.next_order, |e| e.0);
+        let layout = self
+            .transient_layout
+            .as_ref()
+            .map_or(self.next_order, |e| e.0);
         // 先撤销已关闭的 Transient，避免积压的异步结果继续发送用户内容。
-        if let Some((first, event)) = &self.transient_event
-            && (matches!(event, PluginEvent::TransientEnded(_))
-                || *first < ordinary.min(edit).min(ended))
+        if let Some((id, replaced)) = self.transient_ends.pop_front() {
+            return Some(if replaced {
+                PluginEvent::TransientReplaced(id)
+            } else {
+                PluginEvent::TransientEnded(id)
+            });
+        }
+        if let Some((_, id)) = self
+            .transient_expand
+            .take_if(|(first, _)| *first < ordinary.min(edit).min(ended).min(layout))
         {
-            return self.transient_event.take().map(|(_, event)| event);
+            return Some(PluginEvent::TransientExpanded(id));
+        }
+        if layout < ordinary.min(edit).min(ended) {
+            return self
+                .transient_layout
+                .take()
+                .map(|(_, id, size)| PluginEvent::TransientLayout(id, size));
         }
         // 共用投递序号，确保按钮点击先于同一次操作产生的 Alert 结局。
         if ended < ordinary.min(edit) {
@@ -295,11 +327,19 @@ impl Inbox {
         }
     }
 
-    fn track_transient(&self, id: Option<&ActivityId>) {
+    fn track_transient(&self, id: &ActivityId, publish: bool) {
         let mut inbox = self.pending.lock().expect("inbox lock");
-        if !inbox.closed {
-            inbox.transient = id.cloned();
-            inbox.transient_event = None;
+        if inbox.closed {
+            return;
+        }
+        if publish {
+            inbox.transients.push(id.clone());
+            // 每个在途请求至多一个结局，在发布线程预留回执空间。
+            let count = inbox.transients.len();
+            inbox.transient_ends.reserve(count);
+        } else {
+            inbox.forget_transient(id);
+            inbox.transient_ends.retain(|(a, _)| a != id);
         }
     }
 
@@ -446,18 +486,32 @@ impl Inbox {
                 // 路由仍有效，迟到或重复的回执不入队，也不唤醒插件。
                 return true;
             }
-        } else if let PluginEvent::TransientExpanded(id) | PluginEvent::TransientEnded(id) = &event
+        } else if let PluginEvent::TransientLayout(id, size) = event {
+            if !inbox.transients.contains(&id) {
+                return true;
+            }
+            // 只更新尺寸，保留首次布局在展开回调之前的投递顺序。
+            if let Some((_, current, pending)) = &mut inbox.transient_layout
+                && *current == id
+            {
+                *pending = size;
+                return true;
+            }
+            inbox.transient_layout = Some((order, id, size));
+        } else if let PluginEvent::TransientExpanded(id) = event {
+            if !inbox.transients.contains(&id) || inbox.transient_expand.is_some() {
+                return true;
+            }
+            inbox.transient_expand = Some((order, id));
+        } else if let PluginEvent::TransientEnded(id) | PluginEvent::TransientReplaced(id) = &event
         {
-            if inbox.transient.as_ref() != Some(id) {
+            if !inbox.forget_transient(id) {
                 return true;
             }
-            // 结束覆盖尚未消费的展开，避免插件恢复后才为已关闭的 Transient 发起工作。
-            if matches!(event, PluginEvent::TransientEnded(_)) {
-                inbox.transient = None;
-            } else if inbox.transient_event.is_some() {
-                return true;
-            }
-            inbox.transient_event = Some((order, event));
+            inbox.transient_ends.push_back((
+                id.clone(),
+                matches!(event, PluginEvent::TransientReplaced(_)),
+            ));
         } else if let PluginEvent::TextEditor(edit) = event {
             if !inbox.enqueue_edit(edit) {
                 return true;
@@ -555,8 +609,10 @@ impl Inbox {
         inbox.closed = true;
         inbox.editors.clear();
         inbox.edits.clear();
-        inbox.transient = None;
-        inbox.transient_event = None;
+        inbox.transients.clear();
+        inbox.transient_ends.clear();
+        inbox.transient_expand = None;
+        inbox.transient_layout = None;
         if let Some(slot) = inbox.selected.take() {
             slot.publish(PrefsUpdate::Closed);
         }
@@ -595,7 +651,9 @@ impl Inbox {
         (inbox.queue.len()
             + inbox.edits.len()
             + inbox.ended.len()
-            + usize::from(inbox.transient_event.is_some()))
+            + inbox.transient_ends.len()
+            + usize::from(inbox.transient_expand.is_some())
+            + usize::from(inbox.transient_layout.is_some()))
         .min(CAPACITY)
     }
 
@@ -664,7 +722,7 @@ struct Outgoing {
     // 每个插件只保留最新的代次声明；全岛只有最后一次按键可请求展开。
     commands: VecDeque<Input>,
     command_batch: Option<usize>,
-    expansion: Option<(ActivityId, u64, u64)>,
+    expansion: Option<(ActivityId, u64, u64, PublicationLifetime)>,
     // Only the lifecycle coordinator writes here. Policies and retirement must
     // reach the Stage before the first snapshot from a successor.
     controls: VecDeque<Input>,
@@ -689,7 +747,7 @@ impl Outgoing {
     }
 
     fn discard_generation(&mut self, generation: u64, keep_host_alert: bool) {
-        self.expansion.take_if(|(_, g, _)| *g == generation);
+        self.expansion.take_if(|(_, g, ..)| *g == generation);
         self.watchdog.retain(|b| b.generation != generation);
         self.order.retain(|key| {
             if !(keep_host_alert && key.is_host())
@@ -704,13 +762,13 @@ impl Outgoing {
     }
 
     fn expansion(&mut self) -> Option<Input> {
-        let (id, _, _) = self.expansion.as_ref()?;
+        let (id, ..) = self.expansion.as_ref()?;
         // 同一次回调可能刚刚创建或更新目标，先送达它的快照。
         if self.pending.contains_key(&Subject::Activity(id.clone())) {
             return None;
         }
-        let (id, generation, serial) = self.expansion.take()?;
-        Some(Input::ExpandCommand(id, generation, serial))
+        let (id, generation, serial, lifetime) = self.expansion.take()?;
+        Some(Input::ExpandCommand(id, generation, serial, lifetime))
     }
 
     fn queue_commands(&mut self, plugin: &str, generation: u64, targets: Arc<CommandTargets>) {
@@ -954,7 +1012,15 @@ impl Sender {
         }
     }
 
-    pub(crate) fn expand(&self, id: ActivityId, serial: u64) {
+    pub(crate) fn lifetime(
+        &self,
+        target: Weak<()>,
+        source: Option<Weak<()>>,
+    ) -> PublicationLifetime {
+        PublicationLifetime::new(self.retired.clone(), target, source)
+    }
+
+    pub(crate) fn expand(&self, id: ActivityId, serial: u64, target: Weak<()>) {
         if self.commands
             && let Some(out) = self.out.upgrade()
         {
@@ -963,9 +1029,9 @@ impl Sender {
                 && !self.retired.load(Ordering::Acquire)
                 && q.expansion
                     .as_ref()
-                    .is_none_or(|(_, _, last)| *last < serial)
+                    .is_none_or(|(_, _, last, _)| *last < serial)
             {
-                q.expansion = Some((id, self.state.handle, serial));
+                q.expansion = Some((id, self.state.handle, serial, self.lifetime(target, None)));
                 signal(&out.ready);
             }
         }
@@ -986,7 +1052,7 @@ impl Sender {
                     out.ended(self.state.handle, Subject::Alert(id.clone()), *revision);
                 }
             }
-            PluginEvent::TransientEnded(id) => {
+            PluginEvent::TransientEnded(id) | PluginEvent::TransientReplaced(id) => {
                 if let Some(out) = self.out.upgrade() {
                     out.ended(self.state.handle, Subject::Transient(id.clone()), 0);
                 }
@@ -1052,9 +1118,9 @@ impl Sender {
                 self.state.inbox.track_alert(&a.id, Some(a.revision));
             }
             HostCommand::Dismiss(id) => self.state.inbox.track_alert(id, None),
-            HostCommand::Transient(a) => self.state.inbox.track_transient(Some(&a.id)),
-            HostCommand::End(_) if matches!(key, Subject::Transient(_)) => {
-                self.state.inbox.track_transient(None);
+            HostCommand::Transient(a) => self.state.inbox.track_transient(&a.id, true),
+            HostCommand::End(id) if matches!(key, Subject::Transient(_)) => {
+                self.state.inbox.track_transient(id, false);
             }
             HostCommand::Upsert(a) => {
                 let document = a.views.expanded.bottom.as_ref().and_then(|v| match v.kind {
@@ -1260,6 +1326,7 @@ mod tests {
         let post = |text: &str| emit(EditorEvent::Commit, text);
         let save = || {
             inbox.push(PluginEvent::Click {
+                serial: 1,
                 owner: Owner::Activity(id.clone()),
                 node: NodeId::Path(path.clone()),
                 path: path.clone(),
@@ -1416,12 +1483,31 @@ mod tests {
         let inbox = Inbox::new().unwrap();
         let id = ActivityId::new("test", "first");
         let other = ActivityId::new("test", "next");
-        inbox.track_transient(Some(&id));
+        inbox.track_transient(&id, true);
         let expand = PluginEvent::TransientExpanded(id.clone());
         let end = PluginEvent::TransientEnded(id.clone());
+        for width in [300., 430., 610.] {
+            assert!(inbox.push(PluginEvent::TransientLayout(
+                id.clone(),
+                Size::new(width, 200.)
+            )));
+            assert!(inbox.push(expand.clone()));
+        }
+        assert!(
+            matches!(inbox.pop(), Some(PluginEvent::TransientLayout(_, size)) if size.width == 610.)
+        );
+        assert!(matches!(
+            inbox.pop(),
+            Some(PluginEvent::TransientExpanded(_))
+        ));
+        assert!(inbox.pop().is_none());
         for _ in 0..2 {
             assert!(inbox.push(expand.clone()));
         }
+        assert!(inbox.push(PluginEvent::TransientLayout(
+            id.clone(),
+            Size::new(440., 200.)
+        )));
         assert!(inbox.push(PluginEvent::Settings(Default::default())));
         assert!(inbox.push(end.clone()));
         assert!(inbox.push(end.clone()));
@@ -1432,10 +1518,11 @@ mod tests {
         assert!(matches!(inbox.pop(), Some(PluginEvent::TransientEnded(current)) if current == id));
         assert!(matches!(inbox.pop(), Some(PluginEvent::Settings(_))));
         assert_eq!(std::iter::from_fn(|| inbox.pop()).count(), CAPACITY - 1);
-        inbox.track_transient(Some(&id));
+        inbox.track_transient(&id, true);
         assert!(inbox.push(expand.clone()));
         assert!(inbox.push(end.clone()));
-        inbox.track_transient(Some(&other));
+        inbox.track_transient(&id, false);
+        inbox.track_transient(&other, true);
         assert!(inbox.push(expand));
         assert!(inbox.push(end));
         assert!(inbox.pop().is_none());

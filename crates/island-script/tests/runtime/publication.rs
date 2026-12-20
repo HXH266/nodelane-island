@@ -36,13 +36,6 @@ fn alert(host: &PluginHost) -> AlertSnapshot {
     }
 }
 
-fn transient(host: &PluginHost) -> ActivitySnapshot {
-    match next(host) {
-        HostCommand::Transient(snapshot) => *snapshot,
-        other => panic!("expected Transient, received {other:?}"),
-    }
-}
-
 fn text(view: &Option<View>) -> &str {
     let ViewKind::Text(text) = &view.as_ref().expect("text Slot").kind else {
         panic!("expected text in {view:?}");
@@ -54,6 +47,7 @@ fn button(owner: Owner, views: &ActivityViews, index: usize) -> StageEvent {
     let layout = layout::expanded(views, views.expanded.size, 1280., &Monospace);
     let b = layout.buttons().nth(index).expect("button in Expanded");
     StageEvent::Click {
+        serial: 1,
         owner,
         toggle: None,
         node: b.id.clone(),
@@ -196,7 +190,7 @@ fn activity_active_comes_from_the_view_and_a_bad_update_keeps_the_live_state() {
     let first = activity(&host);
     assert!(!first.active);
     assert_eq!(text(&alert(&host).views.expanded.center), "shared");
-    assert!(!transient(&host).active);
+    assert_eq!(text(&transient(&host).views.expanded.center), "shared");
     let click = button(Owner::Activity(first.id), &first.views, 0);
     assert!(host.route(click.clone()));
     assert!(activity(&host).active);
@@ -428,6 +422,105 @@ fn expanded_stage(command: HostCommand, reduced: bool) -> Stage<Monospace> {
 }
 
 #[test]
+fn direct_transient_validates_before_consuming_the_click_and_routes_its_root() {
+    use island_core::activity::{TransientAnchor, TransientStart};
+    let f = Fixture::new();
+    f.plugin("panel", r#"
+        local ui, source, t = island.ui
+        local function content(label)
+            return {expanded={root=ui.button(ui.text(label), function()
+                t:dismiss()
+                island.activity {id="clicked"}
+            end, {key="go"}), size={w="75%", h=300, max_w=740}}}
+        end
+        local function open()
+            for _,size in ipairs {{w=0}, {w="125%"}, {h=0/0}, {w=1/0}, {min_w=70,max_w=50}} do
+                assert(not pcall(island.transient, {initial="expanded", view={expanded={root=ui.text("x"), size=size}}}))
+            end
+            for _,anchor in ipairs {"unknown", {align_x=-1}, {x=1,y=2,w=0,h=6}, {x=2147483647,y=0,w=1,h=1}} do
+                assert(not pcall(island.transient, {initial="expanded", anchor=anchor, view=content("bad")}))
+            end
+            assert(not pcall(island.transient, {initial="expanded", view={expanded={root=ui.text("x"),center=ui.text("y")}}}))
+            t = island.transient {initial="expanded",anchor=source, view=content("draft"),
+                on_layout=function(s)
+                    assert(s.w > 740 and s.h > 300)
+                    assert(not pcall(island.transient, {initial="expanded", view=content("late")}))
+                    t:update {view=content("ready")}
+                end,
+                on_expand=function() island.activity {id="expanded"} end}
+            t:update {view=content("first")}
+            assert(not pcall(island.transient, {initial="expanded",view=content("again")}))
+        end
+        assert(not pcall(island.transient, {initial="expanded", view=content("background")}))
+        source = island.activity {view=function()
+            return {compact={leading=ui.text("source")},expanded={center=ui.button(ui.text("open"),open)}}
+        end}
+    "#);
+    let host = f.start();
+    let source = activity(&host);
+    assert!(host.route(button(Owner::Activity(source.id.clone()), &source.views, 0)));
+    let t = transient(&host);
+    assert_eq!(t.initial, TransientStart::Expanded(1));
+    assert_eq!(t.anchor, TransientAnchor::Activity(source.id.clone()));
+    let (mut main, mut child) = (test_stage(false), test_stage(false));
+    let mut now = Duration::ZERO;
+    main.handle(Input::Command(HostCommand::Upsert(Box::new(source))), now);
+    let origin = main.transient_source(&t.anchor).unwrap();
+    main.handle(Input::Command(HostCommand::Transient(t)), now);
+    assert!(main.sync_transient(&mut child, origin, now));
+    for event in main.drain_events() {
+        assert!(host.route(event));
+    }
+    let update = next(&host);
+    assert!(matches!(update, HostCommand::UpdateTransient(_)));
+    main.handle(Input::Command(update), now);
+    assert_eq!(&*activity(&host).id.id, "expanded");
+    assert!(main.sync_transient(&mut child, origin, now));
+    settle_stage(&mut child, &mut now);
+    let card = child.frame().blobs[0].contour.rect();
+    assert_eq!((card.width, card.height), (740., 300.));
+    child.handle(Input::Down(card.midpoint(), Gesture::Left), now);
+    child.handle(Input::Up(card.midpoint()), now);
+    assert!(main.sync_transient(&mut child, origin, now));
+    assert!(host.route(stage_event(&mut main)));
+    assert!(matches!(next(&host), HostCommand::End(_)));
+    assert_eq!(&*activity(&host).id.id, "clicked");
+}
+
+#[test]
+fn direct_transient_keeps_the_previous_handle_until_the_host_accepts() {
+    let f = Fixture::new();
+    f.plugin("replace", r#"
+        local ui = island.ui
+        local old
+        local view = {compact={leading=ui.text("A")}, expanded={center=ui.text("A")}}
+        old = island.transient {view=view, on_end=function() error("unexpected end") end}
+        island.activity {view=function() return {expanded={center=ui.button(ui.text("open"),function()
+            island.transient {initial="expanded", anchor="work_area", view={expanded={root=ui.text("B")}},
+                on_end=function() old:update {view=view} end}
+        end)}} end}
+        island.on("check",function()
+            old:update {view=view}
+            island.activity {id="checked"}
+        end)
+    "#);
+    let host = f.start();
+    let old = transient(&host);
+    let a = activity(&host);
+    let click = button(Owner::Activity(a.id), &a.views, 0);
+    assert!(host.route(click.clone()));
+    let rejected = transient(&host);
+    assert!(host.route(StageEvent::TransientEnded(rejected.id)));
+    assert!(matches!(next(&host), HostCommand::UpdateTransient(t) if t.id == old.id));
+    assert!(host.route(click));
+    let accepted = transient(&host);
+    assert!(host.route(StageEvent::TransientReplaced(old.id)));
+    assert!(host.route(StageEvent::TransientExpanded(accepted.id)));
+    send_event(&host, "replace", "check");
+    assert_eq!(&*activity(&host).id.id, "checked");
+}
+
+#[test]
 fn transient_validates_before_replacement_and_stops_actions_at_end() {
     let f = Fixture::new();
     f.plugin(
@@ -456,8 +549,17 @@ fn transient_validates_before_replacement_and_stops_actions_at_end() {
                 size = "xl", bottom = body, background = ui.zstack{sky, ui.canvas(4, 6, draw, {opacity=.5})}
             }}}
         end
+        -- 每次读取都会消费值，判型和解析必须使用同一份快照。
+        local function once(fields)
+            return setmetatable({}, {__index = function(_, key)
+                local value = fields[key]
+                fields[key] = nil
+                return value
+            end})
+        end
         t = island.transient {
-            view = {compact = compact, expanded = {size = "xl", bottom = ui.pager {label, ui.text("more")}}},
+            anchor = once {align_y = 0.75},
+            view = once {compact = compact, expanded = {size = "xl", bottom = ui.pager {label, ui.text("more")}}},
             accent = "#ff9f0a",
             on_expand = function()
                 ready()
@@ -476,6 +578,8 @@ fn transient_validates_before_replacement_and_stops_actions_at_end() {
             {compact = compact},
             {compact = {leading = ui.spacer()}, expanded = {center = label}},
             {compact = {leading = ui.button(label, ready)}, expanded = {center = label}},
+            {compact = {leading = ui.button(label, ready)}, expanded = {root = label}},
+            {expanded = {root = label}},
             {compact = compact, expanded = {size = "s", bottom = label}},
         } do assert(not pcall(island.transient, {view = v})) end
         island.on("late", function() ready(); island.activity {id = "ack"} end)
@@ -484,6 +588,10 @@ fn transient_validates_before_replacement_and_stops_actions_at_end() {
     let host = f.start();
     let first = transient(&host);
     assert_eq!(first.channel.as_ref(), "default");
+    assert_eq!(
+        first.anchor,
+        island_core::activity::TransientAnchor::WorkArea { x: 0.5, y: 0.75 }
+    );
     assert_eq!(first.accent, Some(Color::rgb(0xff9f0a)));
     let expanded = StageEvent::TransientExpanded(first.id.clone());
     assert!(host.route(expanded.clone()));
@@ -560,25 +668,27 @@ fn transient_replacement_dismiss_and_reload_revoke_old_callbacks() {
         r#"
         local label = island.ui.text("open")
         local view = {compact = {leading = label}, expanded = {center = label}}
-        local t
+        local old, t
         local function publish()
-            local old = t
+            old = t
             t = island.transient {
                 view = view, on_expand = function() island.activity {id = "live"} end,
                 on_end = function() error("stale end") end,
             }
-            if old then old:update {view = view}; old:dismiss() end
         end
         publish()
         island.on("replace", publish)
-        island.on("dismiss", function() t:dismiss(); t:update {view = view} end)
+        island.on("dismiss", function()
+            old:update {view = view}; old:dismiss()
+            t:dismiss(); t:update {view = view}
+        end)
     "#,
     );
     let mut host = f.start();
     let first = transient(&host).id;
     send_event(&host, "fly", "replace");
-    assert_eq!(next(&host), HostCommand::End(first.clone()));
     let second = transient(&host).id;
+    assert!(host.route(StageEvent::TransientReplaced(first.clone())));
     assert_ne!(first, second);
     assert!(host.route(StageEvent::TransientExpanded(first.clone())));
     assert!(host.route(StageEvent::TransientEnded(first)));
@@ -636,7 +746,7 @@ fn transient_channel_off_cleans_up_before_a_failing_end_callback() {
         Duration::ZERO,
     );
     stage.handle(
-        Input::Command(HostCommand::Transient(Box::new(first))),
+        Input::Command(HostCommand::Transient(first)),
         Duration::ZERO,
     );
     assert_eq!(
@@ -892,12 +1002,12 @@ fn each_alert_reports_its_end_reason_once_to_the_latest_callback() {
         (AlertEndReason::Preempted, "preempted"),
         (AlertEndReason::Suppressed, "suppressed"),
         (AlertEndReason::Expired, "expired"),
-        (AlertEndReason::Activated, "user"),
+        (AlertEndReason::Activated(1), "user"),
     ];
     for ((id, revision), (reason, expected)) in published.into_iter().zip(reasons) {
         let ended = StageEvent::AlertEnded(id, revision, reason);
         assert!(host.route(ended.clone()));
-        if reason == AlertEndReason::Activated {
+        if matches!(reason, AlertEndReason::Activated(_)) {
             assert_eq!(activity(&host).id, ActivityId::new("reasons", "clicked"));
         }
         assert_eq!(activity(&host).id, ActivityId::new("reasons", expected));
@@ -1045,6 +1155,7 @@ fn toggle_requests_use_the_latest_callback_and_drop_stale_or_mismatched_actions(
     let first = activity(&host);
     let owner = Owner::Activity(first.id.clone());
     let click = |p: &layout::Primitive, toggle| StageEvent::Click {
+        serial: 1,
         owner: owner.clone(),
         node: p.id.clone(),
         path: p.path.clone(),
@@ -1060,6 +1171,7 @@ fn toggle_requests_use_the_latest_callback_and_drop_stale_or_mismatched_actions(
     let initial = target(&activity(&host));
     let enable = click(&initial, Some(true));
     let slider = StageEvent::SliderCommit {
+        serial: 1,
         owner: owner.clone(),
         node: initial.id.clone(),
         path: initial.path.clone(),
@@ -1192,6 +1304,18 @@ fn alert_bottom_toggle_and_slider_follow_the_effective_channel_on_delivery() {
 fn list_reorders_with_keyboard_focus_and_recovers_after_a_rejected_update() {
     use island_core::{layout::Slot, stage::NavigationKey as Key};
 
+    // 键盘操作的序号由 Stage 分配；夹具只提供预期的按钮和路径。
+    let clicked = |stage: &mut Stage<Monospace>, mut expected: StageEvent| {
+        let actual = stage_event(stage);
+        if let (StageEvent::Click { serial, .. }, StageEvent::Click { serial: want, .. }) =
+            (&actual, &mut expected)
+        {
+            assert!(stage.take_expansion(*serial));
+            *want = *serial;
+        }
+        assert_eq!(actual, expected);
+        actual
+    };
     let f = Fixture::new();
     f.plugin(
         "list",
@@ -1231,7 +1355,7 @@ fn list_reorders_with_keyboard_focus_and_recovers_after_a_rejected_update() {
     let now = Duration::from_secs(2);
     let y = stage.focus_ring().unwrap().contour.center.y;
     stage.handle(Input::Key(Key::Space), now);
-    assert_eq!(stage.drain_events().next(), Some(read.clone()));
+    let read = clicked(&mut stage, read);
     assert!(host.route(read.clone()));
     assert!(text(&alert(&host).views.expanded.center).contains("ui.list"));
     assert!(host.route(read.clone()));
@@ -1258,7 +1382,7 @@ fn list_reorders_with_keyboard_focus_and_recovers_after_a_rejected_update() {
     });
     assert!(rolling && replaced);
     stage.handle(Input::Key(Key::Enter), now);
-    assert_eq!(stage.drain_events().next(), Some(moved));
+    clicked(&mut stage, moved);
     // 迟到的旧路径仍应命中最新闭包；变为只读后，再投递同一事件则必须丢弃。
     assert!(host.route(read.clone()));
     let done = activity(&host);
@@ -1328,6 +1452,7 @@ fn stack_limits_recover_from_invalid_bounds_and_drop_actions_in_zero_area_subtre
     );
     assert!(host.route(click));
     assert!(host.route(StageEvent::SliderCommit {
+        serial: 1,
         owner: owner.clone(),
         node: bar.id.clone(),
         path: bar.path.clone(),
@@ -1376,6 +1501,7 @@ fn button_hold_recovers_and_rejects_old_gestures_and_inert_clicks() {
             unreachable!()
         };
         StageEvent::ButtonHold {
+            serial: 1,
             owner,
             node,
             path,
@@ -1504,6 +1630,7 @@ fn actions_keep_three_equal_columns_and_one_target_per_icon_label_pair() {
         |p| matches!(&p.paint, Paint::Text(run) if run.text.color==Some(Color::TEXT_DISABLED))
     ));
     assert!(host.route(StageEvent::Click {
+        serial: 1,
         owner: Owner::Activity(first.id),
         node: button.id.clone(),
         path: button.path.clone(),
@@ -1798,6 +1925,7 @@ fn slider_recovers_after_an_error_and_rejects_stale_generation_and_button_events
             .find(|p| matches!(p.paint, layout::Paint::Slider(_)))
             .unwrap();
         StageEvent::SliderCommit {
+            serial: 1,
             owner: Owner::Activity(a.id.clone()),
             node: bar.id.clone(),
             path: bar.path.clone(),
@@ -2001,6 +2129,7 @@ fn timeline_seeks_in_seconds_and_rejects_commits_for_the_previous_target() {
     let action = l.buttons().next().unwrap();
     assert_eq!(action.rect, Rect::new(20., 148., 340., 38.));
     let seek = StageEvent::SliderCommit {
+        serial: 1,
         owner: owner.clone(),
         node: bar.id.clone(),
         path: bar.path.clone(),

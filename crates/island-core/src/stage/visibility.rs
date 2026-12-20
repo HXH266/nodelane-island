@@ -113,6 +113,7 @@ impl<M: TextMeasurer> Stage<M> {
         if changed {
             self.last_targets.clear();
             if visibility != Visibility::Visible {
+                self.next_interaction();
                 self.button_press = None;
                 self.exit_interaction();
                 self.release(false);

@@ -284,6 +284,17 @@ fn alert(name: &str, channel: &str) -> Input {
     })))
 }
 
+fn manual_policy() -> PluginPolicy {
+    let mut policy = PluginPolicy::default();
+    policy.channels.insert(
+        "manual".into(),
+        ChannelPolicy::Activity {
+            resident: Residency::OnDemand,
+        },
+    );
+    policy
+}
+
 fn with_peek(mut policy: PluginPolicy) -> Input {
     policy.channels.insert(
         "brief".into(),
@@ -1037,10 +1048,14 @@ fn alert_and_expanded_anchor_cannot_be_dragged_and_clicking_a_banner_button_ends
     assert!(pressed);
     h.input(Input::Up(button));
     let events: Vec<_> = h.stage.drain_events().collect();
+    let StageEvent::Click { serial, .. } = events[0] else {
+        panic!("missing click")
+    };
     assert_eq!(
         events,
         [
             StageEvent::Click {
+                serial,
                 owner: Owner::Alert(id("banner")),
                 toggle: None,
                 node: NodeId::Stable(Identity::Key("next".into())),
@@ -1188,9 +1203,13 @@ fn updates_while_holding_a_keyed_button_route_click_to_the_latest_view_path() {
     h.upsert(a);
     h.input(Input::Up(point));
     let events: Vec<_> = h.stage.drain_events().collect();
+    let StageEvent::Click { serial, .. } = events[0] else {
+        panic!("missing click")
+    };
     assert_eq!(
         events,
         [StageEvent::Click {
+            serial,
             owner: Owner::Activity(id("owner")),
             toggle: None,
             node: NodeId::Stable(Identity::Key("action".into())),

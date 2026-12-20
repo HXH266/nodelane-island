@@ -4,8 +4,14 @@
 //! Display rules follow ADR-0008 and ADR-0010: plugins publish intent, users override per Channel,
 //! and the Arbiter decides what is shown.
 
-use crate::view::{Color, View};
-use std::{sync::Arc, time::Duration};
+use crate::view::{Color, Size, View};
+use std::{
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 /// Default stay of a `banner` Alert. Hovering the Expanded Blob pauses it.
 pub const BANNER_DURATION: Duration = Duration::from_millis(3000);
@@ -247,6 +253,117 @@ pub struct ActivitySnapshot {
     pub views: ActivityViews,
 }
 
+/// 锚点在首发时解析，更新内容不会重新采样指针或跟随前台窗口。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum TransientAnchor {
+    #[default]
+    Pointer,
+    Activity(ActivityId),
+    Dock,
+    /// 两轴在工作区剩余空间中的对齐比例。
+    WorkArea {
+        x: f32,
+        y: f32,
+    },
+    /// 外部应用提供的虚拟桌面物理像素边界；窗口层选屏后才转换为本屏 DIP。
+    ScreenRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TransientStart {
+    #[default]
+    Compact,
+    /// 岛上操作的序号。用户已关闭或切换界面时，迟到的首帧失效。
+    Expanded(u64),
+    /// 快捷命令异步返回时仍需窗口层核销该次操作。
+    Command { generation: u64, serial: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Extent {
+    Fit,
+    Dip(f32),
+    Fraction(f32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransientRoot {
+    pub view: View,
+    pub width: Extent,
+    pub height: Extent,
+    pub min: Size,
+    pub max: Size,
+}
+
+/// 已出箱的请求仍可撤销。只观察代次、目标发布和可选的 Activity 锚点，不延长其寿命。
+#[derive(Clone, Debug, Default)]
+pub struct PublicationLifetime {
+    retired: Option<Arc<AtomicBool>>,
+    target: Option<Weak<()>>,
+    source: Option<Weak<()>>,
+}
+
+impl PublicationLifetime {
+    pub fn new(retired: Arc<AtomicBool>, target: Weak<()>, source: Option<Weak<()>>) -> Self {
+        Self {
+            retired: Some(retired),
+            target: Some(target),
+            source,
+        }
+    }
+
+    pub fn active(&self) -> bool {
+        self.retired
+            .as_ref()
+            .is_none_or(|flag| !flag.load(Ordering::Acquire))
+            && self.target.as_ref().is_none_or(|t| t.strong_count() != 0)
+            && self.source.as_ref().is_none_or(|s| s.strong_count() != 0)
+    }
+}
+
+impl PartialEq for PublicationLifetime {
+    fn eq(&self, other: &Self) -> bool {
+        self.retired.as_ref().map(Arc::as_ptr) == other.retired.as_ref().map(Arc::as_ptr)
+            && self.target.as_ref().map(Weak::as_ptr) == other.target.as_ref().map(Weak::as_ptr)
+            && self.source.as_ref().map(Weak::as_ptr) == other.source.as_ref().map(Weak::as_ptr)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransientSnapshot {
+    pub id: ActivityId,
+    pub lifetime: PublicationLifetime,
+    pub channel: Arc<str>,
+    pub accent: Option<Color>,
+    pub anchor: TransientAnchor,
+    pub initial: TransientStart,
+    pub notify_layout: bool,
+    /// 复用胶囊和旧版分栏。自由根独占整个展开体，不经过分栏布局。
+    pub views: ActivityViews,
+    pub root: Option<Box<TransientRoot>>,
+}
+
+impl TransientSnapshot {
+    pub fn new(id: ActivityId, views: ActivityViews) -> Self {
+        Self {
+            id,
+            lifetime: PublicationLifetime::default(),
+            channel: DEFAULT_ACTIVITY_CHANNEL.into(),
+            accent: None,
+            anchor: TransientAnchor::Pointer,
+            initial: TransientStart::Compact,
+            notify_layout: false,
+            views,
+            root: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AlertSnapshot {
     pub id: AlertId,
@@ -291,7 +408,7 @@ pub enum AlertEndReason {
     /// 用户主动关闭提醒或点击提醒中的按钮。
     User,
     /// 明确激活提醒本体，不能用关闭回执代替。
-    Activated,
+    Activated(u64),
     /// A `peek` Alert was replaced in place by a new `peek` on the same Channel with a different `id`.
     Preempted,
     /// Dropped because the Channel is disabled, display is paused, fullscreen suppresses the Alert,
@@ -305,9 +422,9 @@ pub enum AlertEndReason {
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostCommand {
     Upsert(Box<ActivitySnapshot>),
-    /// 首次发布锁定指针位置；更新不得重开已退出的临时岛。
-    Transient(Box<ActivitySnapshot>),
-    UpdateTransient(Box<ActivitySnapshot>),
+    /// 首次发布锁定锚点；更新不得重开已退出的临时岛。
+    Transient(Box<TransientSnapshot>),
+    UpdateTransient(Box<TransientSnapshot>),
     End(ActivityId),
     Alert(Box<AlertSnapshot>),
     Dismiss(AlertId),

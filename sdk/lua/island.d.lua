@@ -312,12 +312,12 @@
 ---@field hstack fun(children: IslandStack): IslandView
 ---@field vstack fun(children: IslandStack): IslandView
 ---@field zstack fun(children: IslandStack): IslandView
----@field pager fun(pages: IslandPager): IslandView # Activity 或 Transient 的一个 Expanded Slot 的根节点，含右侧页码。
+---@field pager fun(pages: IslandPager): IslandView # Expanded Slot 的根节点或 Transient 的 expanded.root，含右侧页码。
 ---@field page_indicator fun(page: integer, count: integer, opts?: IslandViewOptions): IslandView # Read-only, 1 <= page <= count <= 8. Hidden for one page.
----@field list fun(spec: IslandList): IslandView # Directly in expanded.bottom or as a whole page in its pager.
+---@field list fun(spec: IslandList): IslandView # 直接放在 expanded.bottom、临时岛的 expanded.root 或其中的分页器整页。
 ---@field spacer fun(min?: number, opts?: IslandViewOptions): IslandView
 ---@field text fun(content: string|(string|IslandTextSpan)[], opts?: IslandTextOptions): IslandView # 1–64 个连续片段，按原样拼接为一个 View。
----@field scroll_text fun(text: string, opts: IslandScrollTextOptions): IslandView # 0.3.0 起，仅限 Activity 和 Transient 的 M/L/XL expanded.bottom 根节点，与 pager 互斥。
+---@field scroll_text fun(text: string, opts: IslandScrollTextOptions): IslandView # M/L/XL 的 expanded.bottom 根节点或临时岛的 expanded.root，与 pager 互斥。
 ---@field text_editor fun(text: string, opts: IslandTextEditorOptions): IslandView # 0.4.7 起，仅限 Activity 的 M/L/XL expanded.bottom 根节点，与 pager 互斥。按 CRLF 计最多 32767 个 UTF-16 单元。
 ---@field image_source fun(src: IslandImageSource): IslandImageResource # 0.4.7 起，同步拷贝，失败抛错。
 ---@field image fun(src: IslandImageSource|nil, opts?: IslandImageOptions): IslandView # nil requires a placeholder.
@@ -374,7 +374,7 @@
 ---@field finish fun(self: IslandActivity)
 
 ---@class IslandCommandContext
----@field expand fun(self: IslandCommandContext, activity: IslandActivity) # 仅在本次回调中可调用一次，请求展开本插件正在发布的 Activity。
+---@field expand fun(self: IslandCommandContext, activity: IslandActivity) # 展开本插件正在发布的 Activity，与直达临时岛共用本次回调的一次展开机会。
 
 ---@class IslandAlertPatch
 ---@field channel? string # Defaults to "alert".
@@ -399,15 +399,35 @@
 ---@field update fun(self: IslandAlert, spec: IslandAlertPatch)
 ---@field dismiss fun(self: IslandAlert)
 
+---@alias IslandTransientAnchor "pointer"|"dock"|"work_area"|IslandActivity|{align_x?: number, align_y?: number}|{x: integer, y: integer, w: integer, h: integer}
+---@alias IslandTransientExtent number|"fit"|"fill"|string # 正数 DIP、按内容、用满可用空间或百分比字符串（如 "75%"）。
+
+---@class IslandTransientSize
+---@field w? IslandTransientExtent # 默认 fit。
+---@field h? IslandTransientExtent # 默认 fit。
+---@field min_w? number
+---@field max_w? number
+---@field min_h? number
+---@field max_h? number
+
+---@class IslandTransientRootViews
+---@field compact? { leading?: IslandView, trailing?: IslandView }
+---@field expanded {root: IslandView, size?: IslandTransientSize} # 单根 View 独占展开体，与固定 Slot 和 background 互斥。
+
+---@alias IslandTransientViews IslandViews|IslandTransientRootViews
+
 ---@class IslandTransientSpec
 ---@field channel? string # Activity 渠道，默认 default。off 时抑制。
 ---@field accent? IslandColor
----@field view IslandViews # compact 和 expanded 均需有内容。整个 compact 用于展开。
----@field on_expand? fun() # 点按展开时最多调用一次。关闭会取消尚未处理的展开。
+---@field anchor? IslandTransientAnchor # 默认 pointer。工作区对齐比例 0–1；矩形使用虚拟桌面物理像素。
+---@field initial? "compact"|"expanded" # 默认 compact。仅岛上操作或快捷命令回调可直接展开。
+---@field view IslandTransientViews # expanded 必填；直接展开时可省略 compact。
+---@field on_layout? fun(available: {w: number, h: number}) # 首次和可用宽高变化时异步通知（DIP）。
+---@field on_expand? fun() # 点按或直接展开时最多一次。关闭取消未处理的通知。
 ---@field on_end? fun() # 宿主关闭或抑制时调用。主动撤回、同插件替换和卸载不触发。
 
 ---@class IslandTransient
----@field update fun(self: IslandTransient, spec: {view: IslandViews}) # 整份替换，关闭后失效。
+---@field update fun(self: IslandTransient, spec: {view: IslandTransientViews}) # 整份替换视图和尺寸，关闭后失效。
 ---@field dismiss fun(self: IslandTransient)
 
 ---@class IslandSubscription
@@ -687,7 +707,7 @@ function island.command_hotkey(id) end
 ---@return IslandAlert
 function island.alert(spec) end
 
----宿主 0.2.0 起，在触发时的指针附近显示临时岛。同一插件再次发布会替换原临时岛。
+---发布临时岛。默认在指针旁显示胶囊，接受新发布时替换原临时岛。
 ---@param spec IslandTransientSpec
 ---@return IslandTransient
 function island.transient(spec) end

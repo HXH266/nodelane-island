@@ -159,8 +159,8 @@ pub enum Input {
     Hotkeys(crate::hotkey::Bindings),
     /// 初始化后发布本代操作和正在发布的 Activity；空表撤销全部路由。
     Commands(Arc<str>, u64, Arc<crate::hotkey::CommandTargets>),
-    /// 操作回调申请展开；窗口线程核对触发序号及代次。
-    ExpandCommand(ActivityId, u64, u64),
+    /// 操作回调申请展开；窗口线程核对代次、触发序号和发布身份。
+    ExpandCommand(ActivityId, u64, u64, PublicationLifetime),
     /// 自动入口切换展开状态，插件操作只展开；两者都不启动键盘导航。
     OpenActivity(ActivityId, bool),
     Viewport(Viewport),
@@ -209,9 +209,12 @@ pub enum StageEvent {
     HostAlertShown(Arc<str>),
     AlertEnded(AlertId, u64, AlertEndReason),
     TransientExpanded(ActivityId),
+    TransientLayout(ActivityId, Size),
     TransientEnded(ActivityId),
+    TransientReplaced(ActivityId),
     UndeclaredChannel(ChannelId),
     Click {
+        serial: u64,
         owner: Owner,
         node: NodeId,
         path: ViewPath,
@@ -219,6 +222,7 @@ pub enum StageEvent {
         toggle: Option<bool>,
     },
     ButtonHold {
+        serial: u64,
         owner: Owner,
         node: NodeId,
         path: ViewPath,
@@ -226,6 +230,7 @@ pub enum StageEvent {
         repeat: Option<ButtonRepeat>,
     },
     SliderCommit {
+        serial: u64,
         owner: Owner,
         node: NodeId,
         path: ViewPath,
@@ -456,8 +461,8 @@ pub struct Stage<M> {
     dock_exit_point: Option<Point>,
     /// 偏好窗口指定静态预览；桌面单元仍按可用长度决定呈现。
     preview: Option<Presentation>,
-    /// 临时窗口以首发指针为锚点，保持独立的工作区和 DPI。
-    pin: Option<(ActivityId, Point)>,
+    /// 临时窗口固定首发锚点，保持独立的工作区和 DPI。
+    pin: Option<transient::Pin>,
     cache: HashMap<LayoutKey, Arc<Layout>>,
     more: Arc<Layout>,
     // 文件顺序就是停放顺序，与插件上线顺序及临时的绘制层级无关。
@@ -468,6 +473,7 @@ pub struct Stage<M> {
     content: Content,
     frame: Frame,
     events: Vec<StageEvent>,
+    interaction: u64,
     presentations: Presentations,
     canvas_hover: Option<HoveredCanvas>,
     emitted_canvas_hover: Option<HoveredCanvas>,
@@ -546,6 +552,7 @@ impl<M: TextMeasurer> Stage<M> {
             frame: Frame::default(),
             // 首次命中与跨画布切换复用预留容量，动画帧不为悬停事件分配内存。
             events: Vec::with_capacity(2),
+            interaction: 0,
             presentations: Presentations::default(),
             canvas_hover: None,
             emitted_canvas_hover: None,
@@ -611,6 +618,20 @@ impl<M: TextMeasurer> Stage<M> {
     pub fn queue_command(&mut self, event: StageEvent) {
         self.events.push(event);
     }
+
+    /// 主岛和临时岛共用一个操作序号，插件异步返回时只认最后一次。
+    pub fn next_interaction(&mut self) -> u64 {
+        self.interaction += 1;
+        self.interaction
+    }
+
+    pub fn take_expansion(&mut self, serial: u64) -> bool {
+        if serial == 0 || serial != self.interaction {
+            return false;
+        }
+        self.next_interaction();
+        true
+    }
     /// The Activity's Presentation in the current layout target, before motion settles.
     pub fn presentation(&self, id: &ActivityId) -> Option<Presentation> {
         self.presentations.get(id)
@@ -668,6 +689,19 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub fn handle(&mut self, input: Input, at: Duration) {
+        if matches!(
+            input,
+            Input::OutsideDown
+                | Input::CancelInteraction
+                | Input::EndNavigation
+                | Input::OpenActivity(..)
+                | Input::Down(..)
+                | Input::Key(_)
+                | Input::BeginNavigation
+                | Input::Wheel { .. }
+        ) {
+            self.next_interaction();
+        }
         // 新操作优先于尚未兑现的悬停和自动聚焦，包含菜单、翻页等提前消费的输入。
         if matches!(
             input,
@@ -730,14 +764,26 @@ impl<M: TextMeasurer> Stage<M> {
                 | Input::Hidden(_)
         );
         match input {
+            Input::Command(HostCommand::Transient(snapshot)) => {
+                // 只有宿主已经备好窗口并通过仲裁的发布才能改变按需单元与展开位。
+                let id = snapshot.id.clone();
+                self.arbiter.command(HostCommand::Transient(snapshot), now);
+                if self.transient() == Some(&id) {
+                    self.next_interaction();
+                    self.reveal_transient_source();
+                    self.sync(None);
+                }
+            }
             Input::Command(command @ HostCommand::UpdateTransient(_)) => {
                 self.arbiter.command(command, now);
             }
             Input::Command(command) => {
+                if matches!(&command, HostCommand::End(id) if self.transient() == Some(id)) {
+                    self.next_interaction();
+                }
                 let owner = match &command {
-                    HostCommand::Upsert(a)
-                    | HostCommand::Transient(a)
-                    | HostCommand::UpdateTransient(a) => Owner::Activity(a.id.clone()),
+                    HostCommand::Upsert(a) => Owner::Activity(a.id.clone()),
+                    HostCommand::Transient(_) | HostCommand::UpdateTransient(_) => unreachable!(),
                     HostCommand::End(id) => Owner::Activity(id.clone()),
                     HostCommand::Alert(a) => Owner::Alert(a.id.clone()),
                     HostCommand::Dismiss(id) => Owner::Alert(id.clone()),
@@ -1034,6 +1080,10 @@ impl<M: TextMeasurer> Stage<M> {
                 Notice::TransientEnded(id) => {
                     forget(&Owner::Activity(id.clone()));
                     self.events.push(StageEvent::TransientEnded(id));
+                }
+                Notice::TransientReplaced(id) => {
+                    forget(&Owner::Activity(id.clone()));
+                    self.events.push(StageEvent::TransientReplaced(id));
                 }
                 Notice::UndeclaredChannel(c) => {
                     self.events.push(StageEvent::UndeclaredChannel(c));
@@ -1434,12 +1484,12 @@ impl<M: TextMeasurer> Stage<M> {
             b.advance(dt, self.reduced, self.now, fading_ink);
             // 降动效的宽高弹簧可能先触及限速，按实时尺寸贴边，避免旧胶囊从展开体后露出。
             if self.reduced
-                && let Some((_, origin)) = self.pin
+                && let Some(pin) = &self.pin
                 && matches!(b.id, BlobId::Expanded(_))
                 && !b.geom.settled()
             {
                 let size = Size::new(b.geom.width.value, b.geom.height.value);
-                let center = transient::place(self.viewport, origin, size).midpoint();
+                let center = pin.place(self.viewport, size).midpoint();
                 b.geom.x.value = center.x;
                 b.geom.y.value = center.y;
             }
