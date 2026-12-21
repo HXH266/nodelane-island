@@ -546,7 +546,7 @@ impl Panel {
                         Some("已保存插件源".into())
                     }
                     Action::Discover(query, _) => {
-                        self.market.query = query.trim().to_lowercase();
+                        self.market.searched(&query);
                         None
                     }
                     Action::Choose { .. } => {

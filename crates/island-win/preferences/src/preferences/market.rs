@@ -1,7 +1,9 @@
+mod categories;
+
 use super::{Command, Panel, panel::Page, sources::Sources, ui::*};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Disableable,
+    Disableable, ElementExt,
     button::ButtonVariants,
     checkbox::Checkbox,
     input::{InputEvent, InputState},
@@ -42,6 +44,9 @@ pub(super) struct Market {
     search: [Entity<InputState>; 3],
     pub query: String,
     queued: Option<String>,
+    category: usize,
+    // 上次自动翻页时的（分类、卡片数）。没有进展时不重复请求。
+    last_auto: Option<(usize, usize)>,
     layer: Option<(Layer, DrawerState)>,
     pub sources: Sources,
     pub shot: usize,
@@ -84,6 +89,8 @@ impl Market {
             query: String::new(),
             // 从设置或诊断直达后，等真正返回发现列表再发起首次查询。
             queued: Some(String::new()),
+            category: 0,
+            last_auto: None,
             layer: None,
             sources: Sources::default(),
             shot: 0,
@@ -95,11 +102,17 @@ impl Market {
         self.layer.is_some()
     }
 
+    pub fn searched(&mut self, query: &str) {
+        self.query = query.trim().to_lowercase();
+        self.last_auto = None;
+    }
+
     // 切换来源后旧词和排队的查询都作废，回到「发现」时只加载默认列表。
     pub fn reset_search(&mut self, w: &mut Window, cx: &mut App) {
         self.search[DISCOVER].update(cx, |s, cx| s.set_value("", w, cx));
         self.query.clear();
         self.queued = Some(String::new());
+        self.category = 0;
     }
 
     fn checked(&self, item: &Item) -> bool {
@@ -422,15 +435,11 @@ impl Panel {
         let input = self.market.search[tab].read(cx);
         let composing = self.market.welcome.is_some() && input.is_composing();
         let query = input.text().to_string();
+        let failed = catalog.error.is_some()
+            || !catalog.search_errors.is_empty()
+            || !catalog.check_errors.is_empty();
         let (label, refresh) = if self.market.welcome.is_some() {
-            let label = if catalog.error.is_some()
-                || !catalog.search_errors.is_empty()
-                || !catalog.check_errors.is_empty()
-            {
-                "重试"
-            } else {
-                "刷新"
-            };
+            let label = if failed { "重试" } else { "刷新" };
             let search = Action::Discover(query.clone(), catalog.filter.clone());
             (label, Command::Store(search))
         } else {
@@ -491,6 +500,7 @@ impl Panel {
             .justify_between()
             .child(div().w(layout::MARKET_TABS).flex_shrink_0().child(tabs));
         let search = search_box(&self.market.search[tab], "搜索插件");
+        let compact = width < layout::TOOLBAR_WRAP_AT;
         if tab != INSTALLED {
             let list: Vec<_> = catalog.sources.iter().filter(|s| s.enabled).collect();
             let index = list
@@ -515,7 +525,7 @@ impl Panel {
                     });
                 },
             );
-            if width < layout::TOOLBAR_WRAP_AT {
+            if compact {
                 filters = filters
                     .flex_wrap()
                     .child(row().w_full().justify_between().child(source).child(search));
@@ -526,6 +536,8 @@ impl Panel {
             filters = filters.child(search);
         }
         let query = query.trim().to_lowercase();
+        let submitted = tab == DISCOVER && self.market.query == query;
+        let contains = |text: &str| text.to_lowercase().contains(&query);
         let matches = |id: &str, name: &str, author: Option<&str>, description: Option<&str>| {
             query.is_empty()
                 || [
@@ -534,8 +546,8 @@ impl Panel {
                     author.unwrap_or_default(),
                     description.unwrap_or_default(),
                 ]
-                .iter()
-                .any(|text| text.to_lowercase().contains(&query))
+                .into_iter()
+                .any(contains)
         };
         let mut cards = grid(width, tile::PLUGIN_MIN);
         let mut ids = Vec::new();
@@ -559,24 +571,29 @@ impl Panel {
                 &catalog.items
             };
             for item in items {
-                if (tab == UPDATES || self.market.query != query)
+                if !submitted
                     && !matches(
                         &item.id,
                         &item.name,
                         item.author.as_deref(),
                         item.description.as_deref(),
                     )
+                    // 发现搜索也命中标签，按 Enter 前的本地预筛不能提前丢掉这些勾选。
+                    && (tab != DISCOVER || !item.tags.iter().any(|tag| contains(tag)))
                 {
                     continue;
                 }
-                cards = cards.child(self.store_card(item, cx));
-                ids.push(Some((item.id.clone(), item.ticket.clone())));
-                // 批量动作只携带当前筛选可见的确定版本；冲突项仍需单独选源。
+                // 分类只切换视图，首装时允许跨分类勾选，搜索和换版仍需裁剪失效票据。
                 if tab == UPDATES && item.status == Status::Update
                     || self.market.checked(item) && selectable(item)
                 {
                     tickets.push(item.ticket.clone());
                 }
+                if tab == DISCOVER && !categories::matches(item, self.market.category) {
+                    continue;
+                }
+                cards = cards.child(self.store_card(item, cx));
+                ids.push(Some((item.id.clone(), item.ticket.clone())));
             }
         }
         if tab == UPDATES {
@@ -602,6 +619,31 @@ impl Panel {
         {
             // 预编辑拼音和处理中的 Busy 都是临时状态，等选词或最终回执再裁剪。
             *selected = tickets;
+        }
+        let shown = ids.len();
+        let searching = self.market.queued.is_some()
+            || matches!(self.store_request, Some((_, Action::Discover(..))));
+        // 未提交的输入只筛选本地结果，不能触发旧查询的分页。
+        let more = submitted && catalog.more && !searching && !input.is_composing();
+        if tab == DISCOVER {
+            // totalHits 是单源原始命中数；有本地筛选时只数卡片。
+            let summary = match catalog.total_hits {
+                _ if searching => "正在搜索…".into(),
+                Some(total) if more && self.market.category == 0 => {
+                    format!("已显示 {shown} / {total}")
+                }
+                _ if !submitted || failed || catalog.more => format!("已显示 {shown} 个"),
+                _ => format!("共 {shown} 个"),
+            };
+            let tags = row()
+                .items_start()
+                .child(self.category_tags(compact, cx))
+                .child(
+                    caption(c, summary)
+                        .line_height(control::HEIGHT)
+                        .flex_shrink_0(),
+                );
+            filters = column().gap(space::MD).child(filters).child(tags);
         }
         let mut body = column().gap(space::SECTION).child(header).child(filters);
         if !self.market.open()
@@ -633,9 +675,11 @@ impl Panel {
         if ids.is_empty() {
             let message = match tab {
                 _ if busy => "正在检查插件…",
+                DISCOVER if catalog.more || failed => "已加载的插件中没有匹配项",
                 _ if !query.is_empty() => "没有匹配的插件",
                 INSTALLED => "还没有安装插件",
                 _ if !catalog.sources.iter().any(|s| s.enabled) => "请先在插件源中添加或启用来源",
+                DISCOVER if self.market.category != 0 => "该分类暂无插件",
                 UPDATES => "暂无可用更新",
                 _ => "暂无可用插件",
             };
@@ -653,15 +697,39 @@ impl Panel {
         } else {
             body = body.child(self.icon_grid(cards, ids, cx));
         }
-        if tab == DISCOVER && catalog.more {
-            body = body.child(
-                row().justify_center().child(
-                    self.action("more", "加载更多", Command::Store(Action::More), cx)
-                        .disabled(busy),
-                ),
-            );
+        if more {
+            body = body.child(self.discover_footer(shown, cx));
         }
         body
+    }
+
+    fn discover_footer(&self, shown: usize, cx: &Context<Self>) -> Div {
+        let footer = row().justify_center().min_h(control::HEIGHT);
+        if matches!(self.store_request, Some((_, Action::More))) {
+            return footer.child(
+                LiveRegion::new("more", "正在加载更多插件…").text_color(self.colors.secondary),
+            );
+        }
+        let page = (self.market.category, shown);
+        if self.market.last_auto == Some(page) {
+            return footer.child(
+                self.action("more", "加载更多", Command::Store(Action::More), cx)
+                    .disabled(self.store_busy()),
+            );
+        }
+        if self.store_busy() || self.market.open() {
+            return footer;
+        }
+        footer.on_prepaint(cx.processor(move |p, bounds: Bounds<Pixels>, w, cx| {
+            // 剩一行时预取。预绘制期间的 notify 会被丢弃，下一帧再显示加载状态。
+            if w.is_visible()
+                && bounds.top() <= w.content_mask().bounds.bottom() + tile::STORE_HEIGHT
+            {
+                p.market.last_auto = Some(page);
+                p.send(Command::Store(Action::More), cx);
+                cx.on_next_frame(w, |_, _, cx| cx.notify());
+            }
+        }))
     }
 
     fn installed_card(&self, p: &Plugin, cx: &Context<Self>) -> Stateful<Div> {

@@ -476,6 +476,7 @@ fn catalog_only_rechecks_changed_or_failed_ids_and_never_installs_or_alerts() ->
     let (store, alerts) = start()?;
     let before = send(&store, Action::Discover("用户搜索".into(), None))?;
     assert!(before.more && before.auto_update && before.updates.is_empty());
+    assert_eq!(before.total_hits, Some(3));
     assert_eq!(requests.try_iter().count(), 7);
     let page = "/v3/catalog/pages/1.json";
     let next = "/v3/catalog/pages/2.json";
@@ -510,7 +511,9 @@ fn catalog_only_rechecks_changed_or_failed_ids_and_never_installs_or_alerts() ->
         assert_eq!(view.update_count, pending);
     }
     let view = store.snapshot();
-    assert_eq!(view.items[0].ticket, view.updates[0].ticket);
+    // probe 首次搜索时没有可用版本，静默补查成功后应追加在已展示的 spare 后面。
+    assert_eq!(view.items[0].ticket, before.items[0].ticket);
+    assert_eq!(view.items[1].ticket, view.updates[0].ticket);
     assert_eq!(view.updates[0].installed.as_deref(), Some("1.0.0"));
     assert!(alerts.try_recv().is_err());
     send(&store, Action::AutoUpdate(false))?;
@@ -870,6 +873,7 @@ fn failed_lookups_keep_their_cache_and_do_not_block_other_updates() -> Result<()
     state.publish(false, None);
     let reset = state.shared.lock().catalog.clone();
     assert!(reset.filter.is_none() && reset.items.is_empty() && !reset.more);
+    assert_eq!(reset.total_hits, None);
     assert_eq!(checks.try_iter().count(), 2);
     // 在单源筛选中重新启用另一源，立即计入其签名缓存并补查。
     state.configure(vec![mirror.clone()]);

@@ -357,6 +357,7 @@ record!(
     search_errors,
     check_errors,
     filter,
+    total_hits,
     items,
     updates,
     update_count,

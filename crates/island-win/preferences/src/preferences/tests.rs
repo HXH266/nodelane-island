@@ -446,7 +446,14 @@ fn plugins() {
     click(&prefs, 400., 102.);
     shot(&prefs, "discover");
     assert!(searches(&rx).is_empty());
-    click(&prefs, 320., 188.);
+    // 计时器声明了「效率」，今日待办按名称命中。
+    click(&prefs, 362., 147.);
+    shot(&prefs, "discover-efficiency");
+    assert!(rx.try_iter().any(|c| matches!(c,
+        Command::Store(Action::Visible(ids)) if ids == ["timer", "task"]
+    )));
+    click(&prefs, 250., 147.);
+    click(&prefs, 320., 232.);
     shot(&prefs, "store-detail");
     assert!(drive(&prefs, |p, _, _| p.market.open()));
     click(&prefs, 1062., 537.);
@@ -528,10 +535,10 @@ fn plugins() {
     });
     settle(&prefs);
     assert!(searches(&rx).is_empty());
-    type_input(&prefs, "专注");
+    type_input(&prefs, "专注时钟");
     keypress(&prefs, "enter");
     store_receipt(&prefs);
-    assert_eq!(searches(&rx), [("专注".into(), Some(mirror.url))]);
+    assert_eq!(searches(&rx), [("专注时钟".into(), Some(mirror.url))]);
     click(&prefs, 280., 102.);
     receipt(&prefs, |p, cx| {
         p.post(Command::Store(Action::RefreshAll), cx)
@@ -660,6 +667,11 @@ fn discover_open() {
     let (tx, rx) = mpsc::channel();
     let prefs = Preferences::new(move || {
         let mut snapshot = data::catalog();
+        // 首屏不足一行，「正在播放」在自动加载的下一页。
+        let store = Arc::make_mut(&mut snapshot.store);
+        store.total_hits = Some(store.items.len());
+        store.items.truncate(2);
+        store.more = true;
         let music = Arc::make_mut(&mut snapshot.plugins)
             .iter_mut()
             .find(|p| &*p.id == "music")
@@ -687,7 +699,12 @@ fn discover_open() {
     });
     settle(&prefs);
     click(&prefs, 86., 124.);
+    store_receipt(&prefs);
     shot(&prefs, "discover-after");
+    assert!(
+        rx.try_iter()
+            .any(|c| matches!(c, Command::Store(Action::More)))
+    );
     let on_card = |p: &mut Panel, w: &mut Window, _: &mut Context<Panel>| {
         p.detail.is_none()
             && !p.market.open()
@@ -697,7 +714,7 @@ fn discover_open() {
     };
     for drawer in [false, true] {
         if drawer {
-            click(&prefs, 885., 188.);
+            click(&prefs, 885., 232.);
             shot(&prefs, "discover-detail");
             assert!(drive(&prefs, |p, _, _| p.market.open()));
         }
@@ -705,7 +722,7 @@ fn discover_open() {
         if drawer {
             click(&prefs, 1045., 704.);
         } else {
-            click(&prefs, 1025., 301.);
+            click(&prefs, 1025., 345.);
         }
         assert!(drive(&prefs, |p, _, _| !p.market.open()
             && p.detail
@@ -755,7 +772,7 @@ fn discover_open() {
     type_input(&prefs, "正在播放");
     keypress(&prefs, "enter");
     store_receipt(&prefs);
-    click(&prefs, 450., 300.);
+    click(&prefs, 450., 344.);
     assert!(drive(&prefs, |p, _, _| p
         .detail
         .as_ref()
@@ -780,7 +797,7 @@ fn discover_open() {
         type_input(&prefs, "music");
         let hold = gate.lock().unwrap();
         keypress(&prefs, "enter");
-        click(&prefs, 450., 300.);
+        click(&prefs, 450., 344.);
         let opened = drive(&prefs, |p, _, _| {
             p.store_busy() && p.detail.as_ref().is_some_and(|d| &*d.id == "music")
         });
@@ -821,8 +838,8 @@ fn welcome_skip() {
     prefs.open(Target::Welcome).unwrap();
     settle(&prefs);
     store_receipt(&prefs);
-    click(&prefs, 450., 300.);
-    click(&prefs, 740., 300.);
+    click(&prefs, 450., 344.);
+    click(&prefs, 740., 344.);
     click(&prefs, 946., 99.);
     drive(&prefs, |_, w, cx| {
         let input = w.focused_input(cx).unwrap().as_input().unwrap().clone();
@@ -834,6 +851,8 @@ fn welcome_skip() {
     assert_eq!(checked_tickets(&prefs), ["timer:1.2.0", "clock:1.2.0"]);
     click(&prefs, 1010., 708.);
     type_input(&prefs, "专注");
+    assert_eq!(checked_tickets(&prefs), ["timer:1.2.0", "clock:1.2.0"]);
+    type_input(&prefs, "时钟");
     assert_eq!(checked_tickets(&prefs), ["clock:1.2.0"]);
     // 同一个插件的发行票据已换，新版本不能自动续选。
     drive(&prefs, |p, _, cx| {
@@ -872,8 +891,8 @@ fn welcome_install() {
     shot(&prefs, "welcome-unselected");
     click(&prefs, 1010., 708.);
     assert!(checked_tickets(&prefs).is_empty());
-    click(&prefs, 450., 300.);
-    click(&prefs, 640., 188.);
+    click(&prefs, 450., 344.);
+    click(&prefs, 640., 232.);
     shot(&prefs, "welcome-detail");
     assert!(drive(&prefs, |p, _, _| p.market.open()));
     keypress(&prefs, "tab");
@@ -913,7 +932,7 @@ fn welcome_install() {
         cx.notify();
     });
     settle(&prefs);
-    click(&prefs, 450., 300.);
+    click(&prefs, 450., 344.);
     assert!(drive(&prefs, |p, _, _| p.error.is_none() && p.detail.is_none()));
     assert_eq!(checked_tickets(&prefs), ["clock:1.2.0"]);
     click(&prefs, 1010., 708.);
@@ -929,7 +948,7 @@ fn welcome_install() {
     assert_eq!(batches.next().unwrap(), ["clock:1.2.0"]);
     assert!(batches.next().is_none());
     click(&prefs, 717., 700.);
-    click(&prefs, 740., 300.);
+    click(&prefs, 740., 344.);
     idle(&prefs);
     shot(&prefs, "welcome-settings");
     assert!(drive(&prefs, |p, _, _| p

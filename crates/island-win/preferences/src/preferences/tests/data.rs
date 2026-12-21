@@ -442,7 +442,12 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
         Command::Store(Action::Discover(query, _)) if !query.is_empty() => {
             Arc::make_mut(&mut s.store)
                 .items
-                .retain(|i| i.name.contains(query));
+                .retain(|i| i.name.contains(query) || i.tags.iter().any(|t| t.contains(query)));
+        }
+        Command::Store(Action::More) => {
+            let store = Arc::make_mut(&mut s.store);
+            store.items = catalog().store.items.clone();
+            store.more = false;
         }
         Command::Store(Action::InstallSelected(tickets)) => {
             let store = Arc::make_mut(&mut s.store);

@@ -101,6 +101,9 @@ pub(super) fn edit(
 #[derive(Default)]
 pub(super) struct Search {
     pub visible: BTreeSet<String>,
+    /// 只记录本页新命中，等所有源返回后按配置顺序合并。
+    pub page: Vec<String>,
+    pub total_hits: Option<usize>,
     pub more: bool,
     pub error: Option<String>,
     skip: usize,
@@ -192,12 +195,14 @@ impl Origin {
             }
         };
         self.search.error = None;
+        self.search.total_hits = Some(page.total);
         self.search.skip += page.items.len();
         self.search.more = !page.items.is_empty() && self.search.skip < page.total;
         for hit in page.items {
             let id = hit.id.to_ascii_lowercase();
             if package::validate_id(&id).is_ok() && self.search.visible.insert(id.clone()) {
                 self.lookup(source, &id, hit.downloads, false, &keep);
+                self.search.page.push(id);
             }
         }
         if self.search.skip != skip {
@@ -218,6 +223,7 @@ impl Origin {
                 || r.tags.iter().any(matches)
             {
                 self.search.visible.insert(id.clone());
+                self.search.page.push(id.clone());
             }
         }
     }

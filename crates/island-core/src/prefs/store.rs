@@ -73,6 +73,8 @@ pub struct Catalog {
     /// 个别插件查询失败时，源内其他插件仍可用。
     pub check_errors: Vec<String>,
     pub filter: Option<String>,
+    /// 单源查询返回的 totalHits，尚未去重或筛选分类。多源不能直接相加。
+    pub total_hits: Option<usize>,
     pub items: Vec<Item>,
     pub updates: Vec<Item>,
     /// 侧栏按全部启用源计数，列表和批量操作仍遵循当前筛选。
@@ -95,6 +97,7 @@ impl Default for Catalog {
             search_errors: vec![],
             check_errors: vec![],
             filter: None,
+            total_hits: None,
             items: vec![],
             updates: vec![],
             update_count: 0,

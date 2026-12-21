@@ -312,6 +312,7 @@ struct State {
     origins: BTreeMap<String, Origin>,
     records: BTreeMap<String, Record>,
     query: String,
+    discovery_order: Vec<String>,
     filter: Option<String>,
     detail: Option<Detail>,
     icons: BTreeMap<String, Option<Arc<DecodedImage>>>,
@@ -341,6 +342,7 @@ impl State {
             origins: BTreeMap::new(),
             records: BTreeMap::new(),
             query: String::new(),
+            discovery_order: vec![],
             filter: None,
             detail: None,
             icons: BTreeMap::new(),
@@ -491,13 +493,34 @@ impl State {
         })
     }
 
-    fn publish(&self, busy: bool, ticket: Option<&str>) {
+    fn discovery_items(&mut self) -> Vec<Item> {
+        let mut order = std::mem::take(&mut self.discovery_order);
+        for source in &self.sources {
+            if let Some(origin) = self.origins.get_mut(&source.url) {
+                order.append(&mut origin.search.page);
+            }
+        }
+        // 按首次展示顺序去重，补查恢复的 ID 追加到末尾，缺少可用版本时不占位。
+        let mut visible: BTreeSet<_> = self.filtered().flat_map(|o| &o.search.visible).collect();
+        order.retain(|id| visible.remove(id));
+        order.extend(visible.into_iter().cloned());
+        let mut items = Vec::with_capacity(order.len());
+        order.retain(|id| {
+            let Some((_, item)) = self.selected(id, None) else {
+                return false;
+            };
+            items.push(item);
+            true
+        });
+        self.discovery_order = order;
+        items
+    }
+
+    fn publish(&mut self, busy: bool, ticket: Option<&str>) {
+        let items = self.discovery_items();
         let installed = self.records.values().filter_map(|r| r.current.as_ref());
         let managed: BTreeSet<_> = installed.clone().map(|r| r.id.clone()).collect();
-        let visible = self
-            .filtered()
-            .flat_map(|s| s.search.visible.iter())
-            .collect::<BTreeSet<_>>();
+        let origins: Vec<_> = self.filtered().collect();
         let decorate = |mut item: Item| {
             if let Some(image) = self.icons.get(&item.ticket) {
                 item.image.clone_from(image);
@@ -510,11 +533,6 @@ impl State {
             }
             item
         };
-        let items = visible
-            .iter()
-            .filter_map(|id| self.selected(id, None))
-            .map(|(_, i)| decorate(i))
-            .collect();
         let updates: Vec<_> = managed
             .iter()
             .filter_map(|id| self.selected(id, None))
@@ -542,12 +560,12 @@ impl State {
                 .iter()
                 .filter_map(|(url, o)| Some((url.clone(), o.error.clone()?)))
                 .collect(),
-            search_errors: self
-                .filtered()
+            search_errors: origins
+                .iter()
                 .filter_map(|o| o.search.error.clone())
                 .collect(),
-            check_errors: self
-                .filtered()
+            check_errors: origins
+                .iter()
                 .flat_map(|o| o.lookup_errors.values().cloned())
                 .chain(
                     self.auto_update
@@ -556,14 +574,18 @@ impl State {
                 )
                 .collect(),
             filter: self.filter.clone(),
-            items,
+            total_hits: match origins.as_slice() {
+                [origin] => origin.search.total_hits,
+                _ => None,
+            },
+            items: items.into_iter().map(decorate).collect(),
             updates,
             update_count,
             auto_update: self.auto_update == Some(true),
             managed,
             detail: self.detail.as_ref().map(|d| decorate(d.item.clone())),
             last_install: self.last_install.clone(),
-            more: self.filtered().any(|o| o.search.more),
+            more: origins.iter().any(|o| o.search.more),
             busy,
             error: self.error.clone(),
         };
@@ -582,6 +604,9 @@ impl State {
     }
 
     fn check(&mut self, check: Check) -> bool {
+        if matches!(check, Check::Discover { more: false }) {
+            self.discovery_order.clear();
+        }
         let shared = &self.shared;
         let silent = check == Check::Background;
         // 仅在请求之间确实让路时补查；最后一个请求返回 304 时无需重查。
