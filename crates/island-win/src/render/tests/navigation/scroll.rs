@@ -84,34 +84,55 @@ fn editor_hides_cached_reading_text_only_while_the_native_window_is_active() -> 
 }
 
 #[test]
+fn transient_root_scroll_text_fades_in_above_the_anchor_before_settling() -> TestResult {
+    let mut d = Desktop::new(1.5, false)?;
+    let mut t = TransientSnapshot::new(ActivityId::new("test", "reader"), ActivityViews::default());
+    t.initial = TransientStart::Expanded(1);
+    let text = "海边的早晨\n沿着海岸线向北，灯塔的白墙刚刚被晨光照亮。\n海浪漫过礁石，远处的渔船正缓缓入港。\n\n";
+    t.root = Some(Box::new(TransientRoot {
+        view: reader(&text.repeat(5), "body").expanded.bottom.unwrap(),
+        width: Extent::Dip(480.),
+        height: Extent::Fit,
+        min: Size::default(),
+        max: Size::new(VIEWPORT.work.width, VIEWPORT.work.height),
+    }));
+    let origin = Rect::new(476., 280., 0., 0.);
+    publish_transient(&mut d, t, origin);
+    // 形变时正文已实际写入像素，不能等最后一帧才跳出。
+    let mut visible = false;
+    while d.advance(Duration::from_millis(7)) {
+        d.stage.draw_commands(|c| {
+            visible |= matches!(c.paint, Paint::ScrollText(_)) && (0.5..0.95).contains(&c.opacity);
+        });
+        if visible {
+            break;
+        }
+    }
+    assert!(visible && !d.stage.is_settled());
+    let during = d.capture(None)?;
+    let pixels = during.bgra.as_chunks::<4>().0;
+    assert!(pixels.iter().filter(|p| p[1] > 50).count() > 100);
+    d.settle();
+    let settled = d.capture(None)?;
+    let card = d.blob(BlobId::Expanded(Anchor::Dock)).contour.rect();
+    assert_eq!((card.y, card.bottom()), (8., origin.y - 12.));
+    assert_eq!(body(&d).0.y, card.y + 20.);
+    export_dpi(
+        "ISLAND_EXPORT_TRANSIENT_FRAMES",
+        d.scale,
+        vec![("scroll-entering", during), ("scroll", settled)],
+    )
+}
+
+#[test]
 fn scroll_text_transient_keeps_static_pixels_during_hover_and_wheel() -> TestResult {
     let mut d = Desktop::new(1.25, false)?;
-    let area = Rect::new(0., 0., 952., 512.);
-    let mut host = Stage::new(
-        Viewport {
-            monitor: area,
-            work: area,
-        },
-        false,
-        d.gpu.layouts.clone(),
-    );
     let mut views = reader(&"沿海岸线前行\n".repeat(24), "article");
     views.expanded.trailing = Some(View::button(View::symbol("Copy")));
-    let article = ActivitySnapshot {
-        id: ActivityId::new("test", "reading"),
-        channel: "default".into(),
-        priority: 1,
-        active: false,
-        accent: None,
-        views,
-    };
-    host.handle(
-        Input::Command(HostCommand::Transient(Box::new(article))),
-        d.now,
-    );
+    let article = TransientSnapshot::new(ActivityId::new("test", "reading"), views);
     // 故意传入半像素点，覆盖非整数缩放下取整与亚像素采样之间的跳变。
-    let origin = Point::new(600.5 / d.scale, 160.5 / d.scale);
-    assert!(host.sync_transient(&mut d.stage, origin, d.now));
+    let origin = Rect::new(600.5 / d.scale, 160.5 / d.scale, 0., 0.);
+    publish_transient(&mut d, article, origin);
     d.settle();
     d.open();
     d.settle();

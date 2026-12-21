@@ -8,14 +8,14 @@ use crate::{
 use island_core::{
     activity::{
         ActivityId, ActivityViews, AlertEndReason, AlertId, AlertSnapshot, ExpandedViews,
-        HOST_ALERT_CHANNEL, HostCommand, PREVIEW_ALERT_PREFIX,
+        HOST_ALERT_CHANNEL, HostCommand, PREVIEW_ALERT_PREFIX, PublicationLifetime,
     },
     arbiter::Owner,
     hotkey::CommandTargets,
     layout::{Identity, NodeId},
     prefs::{PreviewResponse, PreviewUnavailable},
     stage::{Input, TextEdit},
-    view::{EditorEvent, Key, TextStyle, View, ViewKind, Width},
+    view::{EditorEvent, Key, Size, TextStyle, View, ViewKind, Width},
 };
 use std::{
     collections::{HashMap, VecDeque, hash_map},
@@ -32,7 +32,7 @@ use windows::Win32::{
     System::Threading::{CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForSingleObject},
 };
 
-const CAPACITY: usize = 256;
+pub(crate) const CAPACITY: usize = 256;
 pub(crate) const INBOX_FULL: &str = "plugin inbox is full";
 pub(crate) const TRANSIENT_PREFIX: &str = "\0island/transient/";
 
@@ -124,17 +124,25 @@ enum AlertSlot {
     Ended { order: u64 },
 }
 
+struct EditorSlot {
+    document: (Key, u64),
+    missed_step: Option<Arc<str>>,
+}
+
 #[derive(Default)]
 struct Incoming {
     queue: VecDeque<(u64, PluginEvent)>,
     // 正文与偏好输入互不挤占。历史提交有上限，每个在途编辑框仍能交付最后一份全文。
-    editors: HashMap<ActivityId, (Key, u64)>,
+    editors: HashMap<ActivityId, EditorSlot>,
     edits: VecDeque<(u64, TextEdit)>,
     next_order: u64,
     alerts: HashMap<AlertId, AlertSlot>,
     ended: VecDeque<(u64, AlertId, u64, AlertEndReason)>,
-    transient: Option<ActivityId>,
-    transient_event: Option<(u64, PluginEvent)>,
+    // 直达候选与旧发布可同时在途，但只有当前可见的一个需要展开和布局通知。
+    transients: Vec<ActivityId>,
+    transient_ends: VecDeque<(ActivityId, bool)>,
+    transient_expand: Option<(u64, ActivityId)>,
+    transient_layout: Option<(u64, ActivityId, Size)>,
     executing_preview: Weak<PreviewSlot>,
     closed: bool,
     selected: Option<Arc<PageSlot>>,
@@ -147,18 +155,47 @@ impl Incoming {
         self.queue.is_empty()
             && self.edits.is_empty()
             && self.ended.is_empty()
-            && self.transient_event.is_none()
+            && self.transient_ends.is_empty()
+            && self.transient_expand.is_none()
+            && self.transient_layout.is_none()
+    }
+
+    fn forget_transient(&mut self, id: &ActivityId) -> bool {
+        self.transient_expand.take_if(|(_, a)| a == id);
+        self.transient_layout.take_if(|(_, a, _)| a == id);
+        let Some(i) = self.transients.iter().position(|a| a == id) else {
+            return false;
+        };
+        self.transients.swap_remove(i);
+        self.forget_editor(id);
+        true
+    }
+
+    fn forget_editor(&mut self, id: &ActivityId) {
+        // 切换文档或撤回时一并清掉待处理的草稿和确认。
+        if self.editors.remove(id).is_some() {
+            self.edits.retain(|(_, edit)| &edit.id != id);
+        }
     }
 
     // 迟到或已被覆盖的通知不入队，也不唤醒插件。
     fn enqueue_edit(&mut self, edit: TextEdit) -> bool {
         use EditorEvent::*;
 
-        if !matches!((self.editors.get(&edit.id), &edit.node),
-            (Some((key, generation)), NodeId::Stable(Identity::Key(node)))
-            if node == key && edit.path.generation == *generation)
+        let Some(slot) = self.editors.get_mut(&edit.id) else {
+            return false;
+        };
+        if !matches!(&edit.node, NodeId::Stable(Identity::Key(node)) if *node == slot.document.0)
+            || edit.path.generation != slot.document.1
         {
             return false;
+        }
+        // 上下键缺一步就不能确认旧选项。Change 和 Blur 可不订阅，须按实际草稿核对。
+        if edit.kind == Submit && slot.missed_step.take().as_ref() == Some(&edit.text) {
+            return false;
+        }
+        if matches!(edit.kind, Change | Focus | Cancel | Blur) {
+            slot.missed_step = None;
         }
         // 只合并相邻的同类快照，不能跨过按钮、焦点交接或显式确认。
         if matches!(edit.kind, Change | SelectionChange | Commit)
@@ -171,6 +208,9 @@ impl Incoming {
             let transient = |kind| matches!(kind, SelectionChange | Focus);
             if let Some(i) = self.edits.iter().position(|(_, e)| transient(e.kind)) {
                 self.edits.remove(i);
+            } else if matches!(edit.kind, Previous | Next) {
+                slot.missed_step = Some(edit.text);
+                return false;
             } else if transient(edit.kind) {
                 return false;
             } else if let Some(group) = self.superseded_edit(&edit.id, edit.kind) {
@@ -204,6 +244,10 @@ impl Incoming {
             if &old.id != id {
                 continue;
             }
+            // 不淘汰已接收的步进及其前置草稿。步进本身受 CAPACITY 限制。
+            if matches!(old.kind, Previous | Next) {
+                break;
+            }
             if !matches!(
                 (old.kind, next),
                 (Change, Commit | Submit | Cancel | Blur)
@@ -229,12 +273,29 @@ impl Incoming {
         let ordinary = self.queue.front().map_or(self.next_order, |e| e.0);
         let edit = self.edits.front().map_or(self.next_order, |e| e.0);
         let ended = self.ended.front().map_or(self.next_order, |e| e.0);
+        let layout = self
+            .transient_layout
+            .as_ref()
+            .map_or(self.next_order, |e| e.0);
         // 先撤销已关闭的 Transient，避免积压的异步结果继续发送用户内容。
-        if let Some((first, event)) = &self.transient_event
-            && (matches!(event, PluginEvent::TransientEnded(_))
-                || *first < ordinary.min(edit).min(ended))
+        if let Some((id, replaced)) = self.transient_ends.pop_front() {
+            return Some(if replaced {
+                PluginEvent::TransientReplaced(id)
+            } else {
+                PluginEvent::TransientEnded(id)
+            });
+        }
+        if let Some((_, id)) = self
+            .transient_expand
+            .take_if(|(first, _)| *first < ordinary.min(edit).min(ended).min(layout))
         {
-            return self.transient_event.take().map(|(_, event)| event);
+            return Some(PluginEvent::TransientExpanded(id));
+        }
+        if layout < ordinary.min(edit).min(ended) {
+            return self
+                .transient_layout
+                .take()
+                .map(|(_, id, size)| PluginEvent::TransientLayout(id, size));
         }
         // 共用投递序号，确保按钮点击先于同一次操作产生的 Alert 结局。
         if ended < ordinary.min(edit) {
@@ -295,25 +356,39 @@ impl Inbox {
         }
     }
 
-    fn track_transient(&self, id: Option<&ActivityId>) {
+    fn track_transient(&self, id: &ActivityId, publish: bool) {
         let mut inbox = self.pending.lock().expect("inbox lock");
-        if !inbox.closed {
-            inbox.transient = id.cloned();
-            inbox.transient_event = None;
+        if inbox.closed {
+            return;
+        }
+        if publish {
+            inbox.transients.push(id.clone());
+            // 每个在途请求至多一个结局，在发布线程预留回执空间。
+            let count = inbox.transients.len();
+            inbox.transient_ends.reserve(count);
+        } else {
+            inbox.forget_transient(id);
+            inbox.transient_ends.retain(|(a, _)| a != id);
         }
     }
 
     fn track_editor(&self, id: &ActivityId, document: Option<(Key, u64)>) {
         let mut inbox = self.pending.lock().expect("inbox lock");
-        if inbox.closed || inbox.editors.get(id) == document.as_ref() {
+        if inbox.closed || inbox.editors.get(id).map(|s| &s.document) == document.as_ref()
+            // 关闭回执可能在异步更新前抵达，不能重新登记已结束的输入框。
+            || id.id.starts_with(TRANSIENT_PREFIX) && !inbox.transients.contains(id)
+        {
             return;
         }
-        // 文档切换或撤回后，不把旧草稿留到同名编辑框再次出现时交付。
-        if inbox.editors.remove(id).is_some() {
-            inbox.edits.retain(|(_, edit)| &edit.id != id);
-        }
+        inbox.forget_editor(id);
         if let Some(document) = document {
-            inbox.editors.insert(id.clone(), document);
+            inbox.editors.insert(
+                id.clone(),
+                EditorSlot {
+                    document,
+                    missed_step: None,
+                },
+            );
         }
     }
 
@@ -446,18 +521,32 @@ impl Inbox {
                 // 路由仍有效，迟到或重复的回执不入队，也不唤醒插件。
                 return true;
             }
-        } else if let PluginEvent::TransientExpanded(id) | PluginEvent::TransientEnded(id) = &event
+        } else if let PluginEvent::TransientLayout(id, size) = event {
+            if !inbox.transients.contains(&id) {
+                return true;
+            }
+            // 只更新尺寸，保留首次布局在展开回调之前的投递顺序。
+            if let Some((_, current, pending)) = &mut inbox.transient_layout
+                && *current == id
+            {
+                *pending = size;
+                return true;
+            }
+            inbox.transient_layout = Some((order, id, size));
+        } else if let PluginEvent::TransientExpanded(id) = event {
+            if !inbox.transients.contains(&id) || inbox.transient_expand.is_some() {
+                return true;
+            }
+            inbox.transient_expand = Some((order, id));
+        } else if let PluginEvent::TransientEnded(id) | PluginEvent::TransientReplaced(id) = &event
         {
-            if inbox.transient.as_ref() != Some(id) {
+            if !inbox.forget_transient(id) {
                 return true;
             }
-            // 结束覆盖尚未消费的展开，避免插件恢复后才为已关闭的 Transient 发起工作。
-            if matches!(event, PluginEvent::TransientEnded(_)) {
-                inbox.transient = None;
-            } else if inbox.transient_event.is_some() {
-                return true;
-            }
-            inbox.transient_event = Some((order, event));
+            inbox.transient_ends.push_back((
+                id.clone(),
+                matches!(event, PluginEvent::TransientReplaced(_)),
+            ));
         } else if let PluginEvent::TextEditor(edit) = event {
             if !inbox.enqueue_edit(edit) {
                 return true;
@@ -555,8 +644,10 @@ impl Inbox {
         inbox.closed = true;
         inbox.editors.clear();
         inbox.edits.clear();
-        inbox.transient = None;
-        inbox.transient_event = None;
+        inbox.transients.clear();
+        inbox.transient_ends.clear();
+        inbox.transient_expand = None;
+        inbox.transient_layout = None;
         if let Some(slot) = inbox.selected.take() {
             slot.publish(PrefsUpdate::Closed);
         }
@@ -595,7 +686,9 @@ impl Inbox {
         (inbox.queue.len()
             + inbox.edits.len()
             + inbox.ended.len()
-            + usize::from(inbox.transient_event.is_some()))
+            + inbox.transient_ends.len()
+            + usize::from(inbox.transient_expand.is_some())
+            + usize::from(inbox.transient_layout.is_some()))
         .min(CAPACITY)
     }
 
@@ -664,7 +757,7 @@ struct Outgoing {
     // 每个插件只保留最新的代次声明；全岛只有最后一次按键可请求展开。
     commands: VecDeque<Input>,
     command_batch: Option<usize>,
-    expansion: Option<(ActivityId, u64, u64)>,
+    expansion: Option<(ActivityId, u64, u64, PublicationLifetime)>,
     // Only the lifecycle coordinator writes here. Policies and retirement must
     // reach the Stage before the first snapshot from a successor.
     controls: VecDeque<Input>,
@@ -689,7 +782,7 @@ impl Outgoing {
     }
 
     fn discard_generation(&mut self, generation: u64, keep_host_alert: bool) {
-        self.expansion.take_if(|(_, g, _)| *g == generation);
+        self.expansion.take_if(|(_, g, ..)| *g == generation);
         self.watchdog.retain(|b| b.generation != generation);
         self.order.retain(|key| {
             if !(keep_host_alert && key.is_host())
@@ -704,13 +797,13 @@ impl Outgoing {
     }
 
     fn expansion(&mut self) -> Option<Input> {
-        let (id, _, _) = self.expansion.as_ref()?;
+        let (id, ..) = self.expansion.as_ref()?;
         // 同一次回调可能刚刚创建或更新目标，先送达它的快照。
         if self.pending.contains_key(&Subject::Activity(id.clone())) {
             return None;
         }
-        let (id, generation, serial) = self.expansion.take()?;
-        Some(Input::ExpandCommand(id, generation, serial))
+        let (id, generation, serial, lifetime) = self.expansion.take()?;
+        Some(Input::ExpandCommand(id, generation, serial, lifetime))
     }
 
     fn queue_commands(&mut self, plugin: &str, generation: u64, targets: Arc<CommandTargets>) {
@@ -954,7 +1047,15 @@ impl Sender {
         }
     }
 
-    pub(crate) fn expand(&self, id: ActivityId, serial: u64) {
+    pub(crate) fn lifetime(
+        &self,
+        target: Weak<()>,
+        source: Option<Weak<()>>,
+    ) -> PublicationLifetime {
+        PublicationLifetime::new(self.retired.clone(), target, source)
+    }
+
+    pub(crate) fn expand(&self, id: ActivityId, serial: u64, target: Weak<()>) {
         if self.commands
             && let Some(out) = self.out.upgrade()
         {
@@ -963,9 +1064,9 @@ impl Sender {
                 && !self.retired.load(Ordering::Acquire)
                 && q.expansion
                     .as_ref()
-                    .is_none_or(|(_, _, last)| *last < serial)
+                    .is_none_or(|(_, _, last, _)| *last < serial)
             {
-                q.expansion = Some((id, self.state.handle, serial));
+                q.expansion = Some((id, self.state.handle, serial, self.lifetime(target, None)));
                 signal(&out.ready);
             }
         }
@@ -986,7 +1087,7 @@ impl Sender {
                     out.ended(self.state.handle, Subject::Alert(id.clone()), *revision);
                 }
             }
-            PluginEvent::TransientEnded(id) => {
+            PluginEvent::TransientEnded(id) | PluginEvent::TransientReplaced(id) => {
                 if let Some(out) = self.out.upgrade() {
                     out.ended(self.state.handle, Subject::Transient(id.clone()), 0);
                 }
@@ -1052,9 +1153,14 @@ impl Sender {
                 self.state.inbox.track_alert(&a.id, Some(a.revision));
             }
             HostCommand::Dismiss(id) => self.state.inbox.track_alert(id, None),
-            HostCommand::Transient(a) => self.state.inbox.track_transient(Some(&a.id)),
-            HostCommand::End(_) if matches!(key, Subject::Transient(_)) => {
-                self.state.inbox.track_transient(None);
+            HostCommand::Transient(a) | HostCommand::UpdateTransient(a) => {
+                if matches!(command, HostCommand::Transient(_)) {
+                    self.state.inbox.track_transient(&a.id, true);
+                }
+                self.state.inbox.track_editor(&a.id, a.editor.clone());
+            }
+            HostCommand::End(id) if matches!(key, Subject::Transient(_)) => {
+                self.state.inbox.track_transient(id, false);
             }
             HostCommand::Upsert(a) => {
                 let document = a.views.expanded.bottom.as_ref().and_then(|v| match v.kind {
@@ -1260,6 +1366,7 @@ mod tests {
         let post = |text: &str| emit(EditorEvent::Commit, text);
         let save = || {
             inbox.push(PluginEvent::Click {
+                serial: 1,
                 owner: Owner::Activity(id.clone()),
                 node: NodeId::Path(path.clone()),
                 path: path.clone(),
@@ -1355,6 +1462,36 @@ mod tests {
         assert!(post("同 Key 旧代迟到的原文"));
         assert!(inbox.pop().is_none());
         inbox.track_editor(&id, Some((key.clone(), 1)));
+        // 满队列也不能挤掉一步选择再确认；若新方向键根本放不下，撤销依赖它的确认。
+        for (extra, draft) in [(false, ""), (true, ""), (true, "新搜索")] {
+            for _ in 0..CAPACITY {
+                assert!(emit(EditorEvent::Next, ""));
+            }
+            if extra {
+                assert!(emit(EditorEvent::Previous, ""));
+            }
+            if draft.is_empty() {
+                assert!(emit(Submit, draft));
+            }
+            for _ in 0..CAPACITY {
+                assert!(
+                    matches!(inbox.pop(), Some(PluginEvent::TextEditor(e)) if e.kind == EditorEvent::Next)
+                );
+            }
+            // 仅订阅方向键和确认时，Tab 后重进同一文档也没有 Change 或 Blur。
+            if !draft.is_empty() {
+                assert!(emit(Submit, draft));
+            }
+            if !extra || !draft.is_empty() {
+                assert!(
+                    matches!(inbox.pop(), Some(PluginEvent::TextEditor(e)) if e.kind == Submit && &*e.text == draft)
+                );
+            }
+            assert!(inbox.pop().is_none());
+        }
+        assert!(emit(Change, "新搜索") && emit(Submit, "新搜索"));
+        assert!(matches!(inbox.pop(), Some(PluginEvent::TextEditor(e)) if e.kind == Change));
+        assert!(matches!(inbox.pop(), Some(PluginEvent::TextEditor(e)) if e.kind == Submit));
         assert!(post("撤回"));
         inbox.track_editor(&id, None);
         assert!(inbox.pop().is_none());
@@ -1416,12 +1553,31 @@ mod tests {
         let inbox = Inbox::new().unwrap();
         let id = ActivityId::new("test", "first");
         let other = ActivityId::new("test", "next");
-        inbox.track_transient(Some(&id));
+        inbox.track_transient(&id, true);
         let expand = PluginEvent::TransientExpanded(id.clone());
         let end = PluginEvent::TransientEnded(id.clone());
+        for width in [300., 430., 610.] {
+            assert!(inbox.push(PluginEvent::TransientLayout(
+                id.clone(),
+                Size::new(width, 200.)
+            )));
+            assert!(inbox.push(expand.clone()));
+        }
+        assert!(
+            matches!(inbox.pop(), Some(PluginEvent::TransientLayout(_, size)) if size.width == 610.)
+        );
+        assert!(matches!(
+            inbox.pop(),
+            Some(PluginEvent::TransientExpanded(_))
+        ));
+        assert!(inbox.pop().is_none());
         for _ in 0..2 {
             assert!(inbox.push(expand.clone()));
         }
+        assert!(inbox.push(PluginEvent::TransientLayout(
+            id.clone(),
+            Size::new(440., 200.)
+        )));
         assert!(inbox.push(PluginEvent::Settings(Default::default())));
         assert!(inbox.push(end.clone()));
         assert!(inbox.push(end.clone()));
@@ -1432,10 +1588,11 @@ mod tests {
         assert!(matches!(inbox.pop(), Some(PluginEvent::TransientEnded(current)) if current == id));
         assert!(matches!(inbox.pop(), Some(PluginEvent::Settings(_))));
         assert_eq!(std::iter::from_fn(|| inbox.pop()).count(), CAPACITY - 1);
-        inbox.track_transient(Some(&id));
+        inbox.track_transient(&id, true);
         assert!(inbox.push(expand.clone()));
         assert!(inbox.push(end.clone()));
-        inbox.track_transient(Some(&other));
+        inbox.track_transient(&id, false);
+        inbox.track_transient(&other, true);
         assert!(inbox.push(expand));
         assert!(inbox.push(end));
         assert!(inbox.pop().is_none());

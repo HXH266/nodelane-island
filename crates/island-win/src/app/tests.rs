@@ -112,6 +112,7 @@ fn denied_return_yields_the_real_foreground_without_losing_the_input_window() ->
 
 thread_local! {
     static CURSOR: Cell<Option<Option<POINT>>> = const { Cell::new(None) };
+    pub(super) static AFTER_TRANSIENT_DRAW: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     static WAITS: Cell<Waits> = const { Cell::new(Waits { infinite: 0, queue_wakes: 0, mailbox_wakes: 0, finite: 0, timeouts: 0 }) };
 }
 
@@ -340,9 +341,11 @@ fn refilling_a_full_snapshot_batch_leaves_a_wake_for_the_tail() -> Result<(), Er
 
 #[test]
 fn window_batch_leaves_input_ready_and_quit_bypasses_the_backlog() -> Result<(), Error> {
+    use windows::Win32::System::Threading::WaitForSingleObject;
+
     let _desktop = init_desktop()?;
     let mut app = App::new(true)?;
-    let (_tx, rx) = mailbox::channel(&app.monitor_point)?;
+    let (tx, rx) = mailbox::channel(&app.monitor_point)?;
     let start = Instant::now();
     let pump = |app: &mut App| app.messages(&rx, start, &mut |_| {});
     assert!(pump(&mut app)?);
@@ -360,6 +363,14 @@ fn window_batch_leaves_input_ready_and_quit_bypasses_the_backlog() -> Result<(),
         }
         Ok(())
     };
+    // 迟到的展开要等积压的按下，期间新到的快照仍应唤醒下一批。
+    let id = ActivityId::new("region", "tail");
+    tx.send(Input::ExpandCommand(
+        id.clone(),
+        1,
+        app.stage.next_interaction(),
+        Default::default(),
+    ))?;
     fill()?;
     // SAFETY: 坐标来自该窗口，消息中没有借用数据。
     unsafe { PostMessageW(Some(down.hwnd), down.message, down.wParam, down.lParam)? };
@@ -369,8 +380,26 @@ fn window_batch_leaves_input_ready_and_quit_bypasses_the_backlog() -> Result<(),
     wait(rx.event(), Some(Duration::ZERO))?;
     assert_eq!(WAITS.get().timeouts, before.timeouts);
     assert_eq!(WAITS.get().mailbox_wakes, before.mailbox_wakes);
+    assert_eq!(app.inputs.len(), 1);
+    tx.send(activity("tail", 1))?;
+    // SAFETY: 接收端持有事件。单独取邮箱唤醒，避免 USER32 先返回已投递的按下。
+    let wake = || unsafe { WaitForSingleObject(HANDLE(rx.event().as_raw_handle()), 0) };
+    assert_eq!(wake(), WAIT_OBJECT_0);
     assert!(pump(&mut app)?);
     assert!(app.captured.is_some());
+    assert_eq!(wake(), WAIT_OBJECT_0);
+    assert!(pump(&mut app)?);
+    assert!(app.stage.arbiter().activity(&id).is_some());
+    assert_eq!(wake(), WAIT_TIMEOUT);
+
+    // 无关窗口消息持续满批时，不能让展开请求及其后的控制消息一直等队列清空。
+    tx.send(Input::ExpandCommand(id.clone(), 1, 0, Default::default()))?;
+    tx.send(Input::Command(HostCommand::End(id.clone())))?;
+    fill()?;
+    fill()?;
+    assert!(pump(&mut app)?);
+    assert!(app.stage.arbiter().activity(&id).is_none());
+    assert!(pump(&mut app)?);
 
     fill()?;
     fill()?;
@@ -1667,7 +1696,7 @@ fn repeated_device_loss_waits_for_a_future_deadline_and_resets_on_success() {
 }
 
 #[test]
-fn display_power_only_pauses_the_flush_clock_and_dim_resumes_it() -> Result<(), Error> {
+fn display_power_distinguishes_unknown_off_on_and_dim_for_both_clocks() -> Result<(), Error> {
     use windows::Win32::System::{
         Power::POWERBROADCAST_SETTING, SystemServices::GUID_SESSION_DISPLAY_STATUS,
     };
@@ -1677,12 +1706,14 @@ fn display_power_only_pauses_the_flush_clock_and_dim_resumes_it() -> Result<(), 
     let mut app = App::on_monitor(true, primary_monitor(), IslandScale::default())?;
     let (_tx, rx) = mailbox::channel(&app.monitor_point)?;
     let start = Instant::now();
-    for (state, length, off) in [
-        (0, 4, true),
-        (1, 0, true),
-        (2, 4, false),
-        (0, 4, true),
-        (1, 4, false),
+    for (state, length, on) in [
+        (1, 0, None),
+        (0, 4, Some(false)),
+        (1, 0, Some(false)),
+        (3, 4, Some(false)),
+        (2, 4, Some(true)),
+        (0, 4, Some(false)),
+        (1, 4, Some(true)),
     ] {
         let setting = POWERBROADCAST_SETTING {
             PowerSetting: GUID_SESSION_DISPLAY_STATUS,
@@ -1699,7 +1730,7 @@ fn display_power_only_pauses_the_flush_clock_and_dim_resumes_it() -> Result<(), 
             );
         }
         assert!(app.messages(&rx, start, &mut |_| {})?);
-        assert_eq!(app.display_off, CLOCK.is_none() && off);
+        assert_eq!(app.display_on, on);
     }
     Ok(())
 }

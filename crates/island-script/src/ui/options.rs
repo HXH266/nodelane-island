@@ -102,7 +102,7 @@ impl Options {
         }
     }
 
-    fn limits(&self, lower: &str, upper: &str) -> Result<(f32, f32)> {
+    pub(super) fn limits(&self, lower: &str, upper: &str) -> Result<(f32, f32)> {
         let min = self.number(lower)?.unwrap_or(0.);
         let max = self.number(upper)?.unwrap_or(f32::MAX);
         if min < 0. || min > max {

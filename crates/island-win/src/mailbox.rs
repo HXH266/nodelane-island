@@ -272,10 +272,10 @@ impl InputReceiver {
 pub(crate) fn channel(
     monitor_point: &Arc<Mutex<(i32, i32)>>,
 ) -> Result<(InputSender, InputReceiver), Error> {
-    // SAFETY: CreateEvent returns a fresh owned auto-reset event, closed once by OwnedHandle.
-    let event = unsafe {
-        OwnedHandle::from_raw_handle(CreateEventW(None, false, false, PCWSTR::null())?.0)
-    };
+    // 旧批次等窗口输入时可能多次唤醒，只有真正取下一批时才能复位，避免吞掉新快照的信号。
+    // SAFETY: 新建未命名的手动复位事件，交给 OwnedHandle 唯一持有。
+    let event =
+        unsafe { OwnedHandle::from_raw_handle(CreateEventW(None, true, false, PCWSTR::null())?.0) };
     let wake = Arc::new(Wake {
         event,
         ui: thread::current().id(),

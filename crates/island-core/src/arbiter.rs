@@ -43,6 +43,7 @@ pub struct Decision {
 pub enum Notice {
     AlertEnded(AlertId, u64, AlertEndReason),
     TransientEnded(ActivityId),
+    TransientReplaced(ActivityId),
     UndeclaredChannel(ChannelId),
 }
 
@@ -154,8 +155,10 @@ impl Alert {
 
 pub(crate) struct Transient {
     pub id: ActivityId,
+    lifetime: PublicationLifetime,
     channel: Arc<str>,
-    pub pending: Option<Box<ActivitySnapshot>>,
+    pub anchor: TransientAnchor,
+    pub pending: Option<Box<TransientSnapshot>>,
     pub expanded: bool,
 }
 
@@ -373,31 +376,52 @@ impl Arbiter {
         self.notices.drain(..)
     }
 
+    pub(crate) fn allows_transient(&self, snapshot: &TransientSnapshot) -> bool {
+        self.transient_channel(snapshot).is_some()
+    }
+
+    fn transient_channel<'a>(&self, snapshot: &'a TransientSnapshot) -> Option<Resolved<'a>> {
+        let policy = self.policies.get(&snapshot.id.plugin);
+        let channel = resolve(policy, Publication::Activity(&snapshot.channel));
+        (snapshot.lifetime.active()
+            && self.allows_anchor_click()
+            && !matches!(&snapshot.anchor, TransientAnchor::Activity(id)
+                if snapshot.id.plugin != id.plugin || !self.can_open_activity(id))
+            && !matches!(
+                channel.policy,
+                ChannelPolicy::Activity {
+                    resident: Residency::Off
+                }
+            ))
+        .then_some(channel)
+    }
+
     pub fn command(&mut self, command: HostCommand, now: Duration) {
         self.expire(now);
         match command {
             HostCommand::Upsert(snapshot) => self.upsert(snapshot),
             HostCommand::Transient(snapshot) => {
-                let policy = self.policies.get(&snapshot.id.plugin);
-                let channel = resolve(policy, Publication::Activity(&snapshot.channel));
-                self.warn_unknown(&snapshot.id, &channel);
-                if !self.allows_anchor_click()
-                    || matches!(
-                        channel.policy,
-                        ChannelPolicy::Activity {
-                            resident: Residency::Off
-                        }
-                    )
-                {
-                    self.notices.push(Notice::TransientEnded(snapshot.id));
-                } else {
-                    self.end_transient();
+                if let Some(channel) = self.transient_channel(&snapshot) {
+                    self.warn_unknown(&snapshot.id, &channel);
+                    // 同插件成功交接时静默撤销旧句柄。被拒绝的新请求不影响旧发布。
+                    if let Some(old) = self
+                        .transient
+                        .take_if(|t| t.id.plugin == snapshot.id.plugin)
+                    {
+                        self.notices.push(Notice::TransientReplaced(old.id));
+                    } else {
+                        self.end_transient();
+                    }
                     self.transient = Some(Transient {
                         id: snapshot.id.clone(),
+                        lifetime: snapshot.lifetime.clone(),
                         channel: snapshot.channel.clone(),
+                        anchor: snapshot.anchor.clone(),
                         pending: Some(snapshot),
                         expanded: false,
                     });
+                } else {
+                    self.notices.push(Notice::TransientEnded(snapshot.id));
                 }
             }
             HostCommand::UpdateTransient(snapshot) => {
@@ -428,6 +452,13 @@ impl Arbiter {
     /// Store the snapshot before resolving its saved Placement. The Stage publishes
     /// a single ranking after it knows whether the Activity actually enters the Dock.
     pub(crate) fn upsert(&mut self, snapshot: Box<ActivitySnapshot>) {
+        // 同 ID 的 End 和 Upsert 可能在发件箱内合并，不能让旧锚点附到新句柄。
+        if self.transient.as_ref().is_some_and(|t| {
+            matches!(&t.anchor, TransientAnchor::Activity(id) if id == &snapshot.id)
+                && !t.lifetime.active()
+        }) {
+            self.end_transient();
+        }
         let plugin = self.policies.get(&snapshot.id.plugin);
         let priority = plugin.and_then(|p| p.priority).unwrap_or(snapshot.priority);
         let resolved = resolve(plugin, Publication::Activity(&snapshot.channel));
@@ -439,10 +470,12 @@ impl Arbiter {
             if priority != a.priority {
                 self.dock_order.retain(|id| *id != snapshot.id);
             }
-            // 停止活跃时把用户正在操作的展开体交给原有的临时归还机制。
+            // 停止活跃时，展开体和临时岛的来源都延迟到交互结束再归还。
             if a.snapshot.active
                 && !snapshot.active
-                && matches!(&self.user_expanded, Some(Owner::Activity(id)) if id == &snapshot.id)
+                && (matches!(&self.user_expanded, Some(Owner::Activity(id)) if id == &snapshot.id)
+                    || matches!(self.transient.as_ref().map(|t| &t.anchor),
+                        Some(TransientAnchor::Activity(id)) if id == &snapshot.id))
             {
                 self.on_demand.push(snapshot.id.clone());
             }
@@ -771,9 +804,14 @@ impl Arbiter {
     }
 
     pub(crate) fn show_dock_seat(&mut self, seat: &WheelSeat, now: Duration) {
-        self.on_demand.clear();
+        // 新胶囊只借用一个锚点，不能让当前展开的按需单元提前归还。
+        self.on_demand.retain(|id| {
+            self.transient.is_some()
+                && matches!(&self.user_expanded, Some(Owner::Activity(a)) if a == id)
+        });
         if let WheelSeat::Activity(id) = seat
             && self.demand_candidates.contains(id)
+            && !self.on_demand.contains(id)
         {
             self.on_demand.push(id.clone());
         }
@@ -789,7 +827,11 @@ impl Arbiter {
     }
 
     fn update_return(&mut self, now: Duration) {
-        if !self.dock_inside && !self.on_demand.is_empty() {
+        // 临时岛仍以这个按需单元为锚点，归还倒计时从交互结束后再开始。
+        let anchored = self.transient.as_ref().is_some_and(
+            |t| matches!(&t.anchor, TransientAnchor::Activity(id) if self.on_demand.contains(id)),
+        );
+        if !anchored && !self.dock_inside && !self.on_demand.is_empty() {
             self.return_at
                 .get_or_insert(now.saturating_add(ON_DEMAND_LEAVE_DELAY));
         } else {
@@ -997,7 +1039,18 @@ impl Arbiter {
             self.end_transient();
             self.user_expanded = None;
         }
-        let transient = self.transient.as_ref().is_some_and(|t| t.expanded);
+        if self.transient.as_ref().is_some_and(
+            |t| matches!(&t.anchor, TransientAnchor::Activity(id) if !self.can_open_activity(id)),
+        ) {
+            self.end_transient();
+        }
+        // 直达首帧已就绪时立即腾出展开位，定位使用迁移墨迹归还后的完整胶囊。
+        let transient = self.transient.as_ref().is_some_and(|t| {
+            t.expanded
+                || t.pending
+                    .as_ref()
+                    .is_some_and(|s| s.initial != TransientStart::Compact)
+        });
         if transient {
             self.user_expanded = None;
         }

@@ -12,9 +12,9 @@
 
 | 呈现 | 可填内容 |
 | --- | --- |
-| `compact` | 横排用 `leading`、`trailing`，Activity 还可为侧边提供单个 `vertical` View。Alert 和 Transient 至少提供一个横排 Slot |
+| `compact` | 横排用 `leading`、`trailing`，Activity 还可为侧边提供单个 `vertical` View。Alert 和以胶囊首发的 Transient 至少提供一个横排 Slot |
 | `minimal` | 单个 View，空间不足时显示。宜用符号、封面或进度环 |
-| `expanded` | `leading`、`center`、`trailing`、`bottom`。Alert 和 Transient 至少填一个可用 Slot |
+| `expanded` | `leading`、`center`、`trailing`、`bottom`。Alert 和 Transient 至少填一个可用 Slot；Transient 也可改用[单根 View 与尺寸表](../publication.md#展开布局) |
 
 Activity 的各呈现可选。`expanded.size` 取 `s`（无 `bottom`）、`m`（默认）、`l` 或 `xl`（480 × 260 DIP，`bottom` 高 140 DIP）。
 
@@ -81,6 +81,6 @@ local leading = ui.hstack { spacing = 6,
 
 同一 Activity 或同一次 Transient 发布内，胶囊与展开体按显式 Key 或带 Key 容器内的相对子路径迁移。需要同时显示两份时用不同 Key。同一布局内重复 Key 仅树序第一项获得稳定身份；横竖 Compact 可复用 Key，控件回调按实际方向分别解析。
 
-宿主负责动效、拖动、融合和 Placement。插件不能读写位置。Alert 和 Transient 不可拖动。
+宿主负责动效、拖动、融合和 Placement。插件可为 Transient 指定首发锚点，最终位置由宿主确定。Alert 和 Transient 不可拖动。
 
 [API 目录](../index.md) · [发布与预览](../publication.md)

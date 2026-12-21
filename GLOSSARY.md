@@ -5,7 +5,7 @@
 ## 岛与呈现
 
 **Island（岛）**:
-宿主呈现的可变形黑色整体。**Dock** 默认跟随光标所在显示器，**Detached Blob** 留在各自的停放屏幕，**Transient** 可在指针所在显示器就近出现。
+宿主呈现的可变形黑色整体。**Dock** 默认跟随光标所在显示器，**Detached Blob** 留在各自的停放屏幕，**Transient** 在首发锚点所在显示器出现。
 _Avoid_: 刘海、Notch、窗口、浮窗、岛体
 
 **Blob**:
@@ -47,23 +47,23 @@ _Avoid_: 模式、布局、尺寸
 同一胶囊 **Blob** 超过精简触发长度时，低 **Priority** 单元逐个收窄成的 `22 × 22` 精简呈现。侧边没有竖排设计时也使用它，缺失时以插件图标代替。悬停时横排原地舒展，竖排向内侧显示横向 Compact。
 
 **Expanded**:
-**Activity** 默认点按展开，可开启「鼠标停留时展开」。**Transient** 由用户点按展开，**Alert** 按打扰等级展开。**展开体**提供 leading、trailing、center、bottom 四个 **Slot**。Activity 和 Transient 可选 S / M / L / XL，banner 可选 S / M / L，prominent 固定使用 XL。
+**Activity** 默认点按展开，可开启「鼠标停留时展开」。**Transient** 可点按或直接展开，**Alert** 按打扰等级展开。分栏展开体提供 leading、trailing、center、bottom 四个 **Slot**。Activity 和 Transient 可选 S / M / L / XL，banner 可选 S / M / L，prominent 固定使用 XL。Transient 也可用单根 **View** 独占展开体并声明首选尺寸。
 
 **全幅背景**
 铺满**展开体**内轮廓的一层或多层装饰画布或图像。它位于四个 **Slot** 的下方，不占布局空间，不接收输入。
 
 **滚动正文**
-在 **Activity** 或 **Transient** 的 bottom **Slot** 内由用户纵向滚动的只读纯文本。宿主按文档 **Key** 记录本次展开期间的阅读位置。
+在 **Activity** 或 **Transient** 的 bottom **Slot** 内，或作为 **Transient** 单根 **View** 的纵向滚动只读纯文本。宿主按文档 **Key** 记录本次展开期间的阅读位置。
 
 **正文编辑框**
-在 **Activity** 的 bottom **Slot** 内由用户激活的单行或多行纯文本控件。宿主管理草稿、选区和焦点，按插件订阅回传编辑事件。
+由用户激活的纯文本控件。**Activity** 的 bottom **Slot** 支持单行或多行，**Transient** 的单根 **View** 试验支持一个单行编辑框。宿主管理草稿、选区和焦点，按插件订阅回传编辑事件。
 
 **锚点（Anchor）**:
 展开时与**展开体**以常驻**液桥**相连的胶囊 **Blob**（被单击单元所在的 Blob，或 Alert 所附着的 Dock）；仅含单单元且元素全部迁走时并入展开体，含多单元时其余单元保留在锚点内、锚点不并入。工作区上下空间均不足时 Detached 锚点可临时下移。
 _Avoid_: 标题栏、头部、把手
 
 **展开体（Expanded Blob）**:
-承载 **Expanded** 的 **Blob**，全局同一时刻最多一个。展开体从**锚点**内部生成，贴边和任务栏内的胶囊朝工作区内侧展开，自由停放的 Detached Blob 优先向下、放不下时向上展开。**Transient** 从胶囊原位展开。
+承载 **Expanded** 的 **Blob**，全局同一时刻最多一个。展开体从**锚点**内部生成，贴边和任务栏内的胶囊朝工作区内侧展开，自由停放的 Detached Blob 优先向下、放不下时向上展开。**Transient** 可从胶囊原位展开或从首发锚点直接展开。
 _Avoid_: 面板、弹窗、卡片、抽屉
 
 **迁移（Migration）**:
@@ -94,7 +94,7 @@ _Avoid_: Toast、弹窗、通知
 单击 **Dock** 的三点后纵向排列隐藏的 **Activity**，每行显示真实的 **Compact**，各行用**液桥**相连。
 
 **Transient（临时岛）**
-插件响应用户操作在指针附近发布的临时胶囊。宿主确定位置，用户点按后原地展开。它使用 **Activity Channel**，不占 **Dock** 单元，也不参与融合或停放。
+插件响应用户操作发布的短时交互界面。默认在指针旁显示胶囊，也可指定 **Activity**、**Dock**、工作区或屏幕矩形为锚点。使用工作区锚点时，插件可指定窗口伸缩时保持原位的**支点**。它使用 **Activity Channel**，不占 **Dock** 单元，也不参与融合或停放。
 
 **Channel（渠道）**:
 插件在 **Header** 中静态声明的一类 **Activity** 或 **Alert**；用户按 Channel 配置常驻程度（always / on_demand / off）与打扰等级。

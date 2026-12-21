@@ -94,7 +94,6 @@ pub(super) struct Hotkeys<R> {
     // 重新分配时和旧路由共同持有注册，避免受理期间旧插件退役，组合键被外部抢走。
     reserved: Option<(Hotkey, i32, Rc<R>)>,
     next: i32,
-    serial: u64,
     grant: Option<(u64, HWND)>,
 }
 
@@ -106,7 +105,6 @@ impl<R> Default for Hotkeys<R> {
             active: BTreeMap::new(),
             reserved: None,
             next: 0,
-            serial: 0,
             grant: None,
         }
     }
@@ -273,26 +271,18 @@ impl<R> Hotkeys<R> {
         })
     }
 
-    pub fn trigger(&mut self, target: &Target) -> u64 {
-        self.serial += 1;
+    pub fn trigger(&mut self, target: &Target) {
         self.grant = match target {
             Target::Action { generation, .. } => Some((*generation, foreground_window())),
             _ => None,
         };
-        self.serial
     }
 
-    pub fn cancel_expand(&mut self) {
-        self.grant = None;
-    }
-
-    pub fn allow_expand(&mut self, id: &ActivityId, generation: u64, serial: u64) -> bool {
-        // 迟到的回调不能覆盖后续操作，也不能在用户切走前台后弹出。
-        serial == self.serial
-            && self
-                .commands
-                .get(&id.plugin)
-                .is_some_and(|(g, _)| *g == generation)
+    pub fn allow_expand(&mut self, id: &ActivityId, generation: u64) -> bool {
+        // 操作序号由 Stage 统一核销，这里只检查快捷命令特有的代次与前台窗口。
+        self.commands
+            .get(&id.plugin)
+            .is_some_and(|(g, _)| *g == generation)
             && self.grant.take() == Some((generation, foreground_window()))
     }
 }
@@ -625,18 +615,18 @@ pub(super) mod tests {
         let action = keys.target("timer.start@a").unwrap();
         assert!(keys.target("timer.start@b").is_none());
         FOREGROUND.set(Some(HWND::default()));
-        let serial = keys.trigger(&action);
+        keys.trigger(&action);
         FOREGROUND.set(Some(HWND(1 as _)));
-        assert!(!keys.allow_expand(&id, 1, serial));
-        let serial = keys.trigger(&action);
+        assert!(!keys.allow_expand(&id, 1));
+        keys.trigger(&action);
         keys.trigger(&Target::Pause);
-        assert!(!keys.allow_expand(&id, 1, serial));
-        let serial = keys.trigger(&action);
-        assert!(keys.allow_expand(&id, 1, serial));
-        assert!(!keys.allow_expand(&id, 1, serial));
-        let serial = keys.trigger(&action);
+        assert!(!keys.allow_expand(&id, 1));
+        keys.trigger(&action);
+        assert!(keys.allow_expand(&id, 1));
+        assert!(!keys.allow_expand(&id, 1));
+        keys.trigger(&action);
         keys.commands(plugin.clone(), 2, commands);
-        assert!(!keys.allow_expand(&id, 1, serial));
+        assert!(!keys.allow_expand(&id, 1));
         keys.commands(plugin.clone(), 1, Arc::default());
         assert!(keys.target("timer.start@a").is_some());
         keys.commands(plugin, 3, Arc::default());

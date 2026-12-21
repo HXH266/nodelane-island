@@ -347,7 +347,7 @@ fn document_text(name: &str, content: Value, args: &Table) -> Result<mlua::LuaSt
     Ok(content)
 }
 
-const EDITOR_CALLBACKS: [(&str, EditorEvent); 7] = [
+const EDITOR_CALLBACKS: [(&str, EditorEvent); 9] = [
     ("on_commit", EditorEvent::Commit),
     ("on_change", EditorEvent::Change),
     ("on_focus", EditorEvent::Focus),
@@ -355,6 +355,8 @@ const EDITOR_CALLBACKS: [(&str, EditorEvent); 7] = [
     ("on_submit", EditorEvent::Submit),
     ("on_cancel", EditorEvent::Cancel),
     ("on_selection_change", EditorEvent::SelectionChange),
+    ("on_previous", EditorEvent::Previous),
+    ("on_next", EditorEvent::Next),
 ];
 
 fn editor_index(v: Value) -> Result<usize> {
@@ -439,6 +441,11 @@ fn text_editor(lua: &Lua, (content, args): (Value, Table), generation: u64) -> R
     let mut callbacks = Vec::new();
     for (name, event) in EDITOR_CALLBACKS {
         if let Some(f) = args.raw_get::<Option<mlua::Function>>(name)? {
+            if multiline && matches!(event, EditorEvent::Previous | EditorEvent::Next) {
+                return Err(Error::runtime(
+                    "on_previous and on_next require multiline=false",
+                ));
+            }
             events |= event.bit();
             callbacks.push((event, f));
         }

@@ -1,7 +1,7 @@
 use super::*;
 use island_core::{
     DockPosition,
-    activity::ExpandedSize,
+    activity::{ExpandedSize, TransientSnapshot},
     layout::Paint,
     view::{Color, EditorEvent, EditorOptions, ScrollStyle, TextSelection, ViewKind},
 };
@@ -51,6 +51,164 @@ fn single_line() -> EditorOptions {
     };
     options.style.multiline = false;
     options
+}
+
+fn query(app: &mut App, autofocus: bool) -> Box<TransientSnapshot> {
+    use EditorEvent::*;
+    use island_core::{
+        activity::{Extent, TransientAnchor, TransientRoot},
+        view::{Insets, Size},
+    };
+    let mut options = single_line();
+    options.autofocus = autofocus;
+    options.events = Change.bit() | Previous.bit() | Next.bit() | Submit.bit();
+    let Input::Command(HostCommand::Upsert(mut a)) = note("", options) else {
+        unreachable!()
+    };
+    let mut t = transient::snapshot("query", "");
+    t.initial = TransientStart::Expanded(app.stage.next_interaction());
+    t.anchor = TransientAnchor::WorkArea {
+        align: Point::new(0.5, 0.25),
+        pivot: Point::new(0.5, 0.),
+    };
+    t.root = Some(Box::new(TransientRoot {
+        view: View::vstack(
+            8.,
+            vec![
+                View::hstack(
+                    10.,
+                    vec![
+                        View::symbol("Search"),
+                        a.views.expanded.bottom.take().unwrap(),
+                    ],
+                ),
+                View::button(View::text("结果", TextStyle::Label)).key("result"),
+            ],
+        )
+        .padding(Insets::all(28.)),
+        width: Extent::Dip(620.),
+        height: Extent::Fit,
+        min: Size::default(),
+        max: Size::new(720., 380.),
+    }));
+    CURSOR.set(Some(Some(
+        app.display.screen(app.display.viewport().work.midpoint()),
+    )));
+    t
+}
+
+#[test]
+fn transient_editor_takes_input_only_after_show_and_returns_focus_on_escape() -> Result<(), Error> {
+    use EditorEvent::*;
+    fixture(|app, rx, previous| {
+        let mut now = Duration::ZERO;
+        let mut t = query(app, true);
+        app.publish_transient(t.clone(), now);
+        app.sync_hook(now)?;
+        assert_eq!(keyboard::foreground_window(), previous);
+        let w = &mut app.transient.as_mut().unwrap().window;
+        assert!(w.editor.is_none());
+        w.advance(0., now)?;
+        w.draw(false, now)?;
+        app.sync_hook(now)?;
+        let w = transient::window(app);
+        let h = w.editor.as_ref().unwrap().hwnd();
+        let editor_top = || -> Result<_, Error> {
+            let mut rect = RECT::default();
+            // SAFETY: 只读取私有桌面上本线程创建的编辑框边界。
+            unsafe { GetWindowRect(h, &mut rect)? };
+            Ok(rect.top)
+        };
+        let top = editor_top()?;
+        assert!(app.hook.is_none() && w.stage.focus_ring().is_none());
+        assert_eq!(keyboard::foreground_window(), w.input_window.0);
+        // SAFETY: 首帧即向私有桌面本线程的 EDIT 送字；同批方向键和确认都要看到新草稿。
+        unsafe {
+            assert_eq!(GetFocus(), h);
+            PostMessageW(Some(h), WM_CHAR, WPARAM('搜' as usize), LPARAM(1))?;
+            for key in [VK_DOWN, VK_UP, VK_RETURN] {
+                PostMessageW(Some(h), WM_KEYDOWN, WPARAM(key.0.into()), LPARAM(1))?;
+            }
+        }
+        app.messages(rx, Instant::now() - now, &mut |_| {})?;
+        let changes = app.stage.drain_events().filter_map(|event| match event {
+            StageEvent::TextEditor(e) => {
+                assert_eq!(e.text.as_ref(), "搜");
+                Some(e.kind)
+            }
+            _ => None,
+        });
+        assert!(changes.eq([Change, Next, Previous, Submit]));
+        let ViewKind::VStack(rows) = &mut t.root.as_mut().unwrap().view.kind else {
+            unreachable!()
+        };
+        rows.children.push(View::text("更多结果", TextStyle::Title));
+        app.stage
+            .handle(Input::Command(HostCommand::UpdateTransient(t)), now);
+        app.sync_hook(now)?;
+        let w = &mut app.transient.as_mut().unwrap().window;
+        settle(&mut w.stage, &mut now);
+        w.draw(false, now)?;
+        app.sync_hook(now)?;
+        assert_eq!(editor_top()?, top);
+        app.set_scale(IslandScale::fixed(75).unwrap(), now)?;
+        app.sync_hook(now)?;
+        let w = transient::window(app);
+        assert_eq!(w.display.scale, 0.75);
+        assert_eq!(w.editor.as_ref().unwrap().hwnd(), h);
+        // SAFETY: 同 Key 重排和同屏缩放保留原生草稿；向同一控件连续投递确认和取消。
+        unsafe {
+            assert_eq!(GetFocus(), h);
+            assert_eq!(GetWindowTextLengthW(h), 1);
+            PostMessageW(Some(h), WM_KEYDOWN, WPARAM(VK_RETURN.0.into()), LPARAM(1))?;
+            PostMessageW(Some(h), WM_KEYDOWN, WPARAM(VK_ESCAPE.0.into()), LPARAM(1))?;
+        }
+        app.messages(rx, Instant::now() - now, &mut |_| {})?;
+        assert!(app.stage.transient().is_none());
+        assert!(
+            app.stage
+                .drain_events()
+                .eq([StageEvent::TransientEnded(ActivityId::new(
+                    "region", "query"
+                ))])
+        );
+        assert_eq!(keyboard::foreground_window(), previous);
+        Ok(())
+    })
+}
+
+#[test]
+fn transient_click_retires_the_escape_hook_before_foreground_notifications() -> Result<(), Error> {
+    fixture(|app, rx, previous| {
+        let mut now = Duration::ZERO;
+        let t = query(app, false);
+        app.publish_transient(t, now);
+        app.sync_hook(now)?;
+        let w = &mut app.transient.as_mut().unwrap().window;
+        settle(&mut w.stage, &mut now);
+        w.draw(false, now)?;
+        let mut point = None;
+        w.stage.draw_commands(|c| {
+            if matches!(c.paint, Paint::ScrollText(_)) {
+                point = Some(c.rect.midpoint());
+            }
+        });
+        assert!(w.editor.is_none() && app.hook.is_some());
+        let point = point.unwrap();
+        CURSOR.set(Some(Some(w.display.screen(point))));
+        for kind in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+            app.transient_message(&mouse(transient::window(app), kind, point), now);
+        }
+        let w = transient::window(app);
+        assert!(app.hook.is_none() && w.editor.is_some());
+        assert_eq!(keyboard::foreground_window(), w.input_window.0);
+        // SAFETY: 模拟同一私有桌面的其他窗口接回焦点，不能把父窗到 EDIT 的切换误判为失焦。
+        unsafe { SetFocus(Some(previous))? };
+        app.messages(rx, Instant::now() - now, &mut |_| {})?;
+        assert!(app.stage.transient().is_none());
+        assert_eq!(keyboard::foreground_window(), previous);
+        Ok(())
+    })
 }
 
 fn autofocus(app: &mut App, input: Input, now: &mut Duration) -> Result<HWND, Error> {

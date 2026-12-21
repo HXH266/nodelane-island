@@ -1,6 +1,10 @@
 use super::*;
 use island_core::{
-    DockPosition, activity::ExpandedViews, arbiter::PluginPolicy, stage::NavigationKey,
+    DockPosition,
+    activity::{ExpandedViews, Extent, TransientRoot, TransientSnapshot, TransientStart},
+    arbiter::PluginPolicy,
+    stage::NavigationKey,
+    view::Size,
 };
 use std::path::Path;
 
@@ -59,6 +63,137 @@ fn assert_idle(d: &mut Desktop) -> Result<()> {
     assert!(!d.advance(Duration::from_secs(1)));
     d.gpu.draw(&d.stage, None)?;
     assert_eq!((d.gpu.presents, d.gpu.draw_commits), counts);
+    Ok(())
+}
+
+fn publish_transient(d: &mut Desktop, t: TransientSnapshot, origin: Rect) -> Stage<TextLayouts> {
+    let mut main = Stage::new(VIEWPORT, false, d.gpu.layouts.clone());
+    main.handle(Input::Command(HostCommand::Transient(Box::new(t))), d.now);
+    assert!(main.sync_transient(&mut d.stage, origin, d.now));
+    main
+}
+
+#[test]
+fn transient_root_uses_the_whole_surface_and_sleeps_after_morphing() -> TestResult {
+    use island_core::{activity::TransientAnchor, view::Insets};
+    let accent = Color::rgb(0x58c9ff);
+    let row = |name, percent, amount| {
+        View::hstack(
+            18.,
+            vec![
+                View::text(name, TextStyle::Label).frame(Some(110.), None),
+                View::progress(percent, Some(accent)),
+                View::text(amount, TextStyle::Metric).frame(Some(76.), None),
+            ],
+        )
+    };
+    for scale in SCALES {
+        let mut d = Desktop::new(scale, false)?;
+        let compact = TransientSnapshot::new(
+            ActivityId::new("test", "panel"),
+            ActivityViews {
+                compact_leading: Some(View::text("内存", TextStyle::Label)),
+                compact_trailing: Some(View::text("62%", TextStyle::Metric)),
+                expanded: ExpandedViews {
+                    center: Some(View::text("内存使用情况", TextStyle::Title)),
+                    trailing: Some(View::text("62%", TextStyle::Kpi)),
+                    bottom: Some(View::progress(0.62, Some(accent))),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let origin = Rect::new(476., 60., 0., 0.);
+        let mut main = publish_transient(&mut d, compact, origin);
+        d.settle();
+        d.open();
+        d.settle();
+        let before = d.capture(None)?;
+        let mut t =
+            TransientSnapshot::new(ActivityId::new("test", "direct"), ActivityViews::default());
+        t.initial = TransientStart::Expanded(1);
+        t.anchor = TransientAnchor::work_area(0.5, 0.5);
+        t.root = Some(Box::new(TransientRoot {
+            width: Extent::Dip(704.),
+            height: Extent::Fit,
+            min: Size::default(),
+            max: Size::new(900., 460.),
+            view: View::vstack(
+                24.,
+                vec![
+                    View::hstack(
+                        12.,
+                        vec![
+                            View::text("内存使用情况", TextStyle::Title),
+                            View::spacer(10.),
+                            View::text("19.8 / 32 GB", TextStyle::Metric),
+                            View::button(View::symbol("Dismiss")).key("close"),
+                        ],
+                    ),
+                    row("系统", 0.38, "7.5 GB"),
+                    row("浏览器", 0.29, "5.8 GB"),
+                    row("开发工具", 0.21, "4.1 GB"),
+                    row("其他应用", 0.12, "2.4 GB"),
+                    View::hstack(
+                        10.,
+                        vec![
+                            View::text("已使用 62%", TextStyle::Subtitle),
+                            View::spacer(10.),
+                            View::button(View::text("刷新", TextStyle::Label))
+                                .frame(Some(90.), None),
+                        ],
+                    ),
+                ],
+            )
+            .padding(Insets::all(32.)),
+        }));
+        d.stage = Stage::new(VIEWPORT, false, d.gpu.layouts.clone());
+        assert!(main.allows_transient(&t, d.now));
+        assert!(
+            main.try_publish_transient(&mut d.stage, Box::new(t), origin, d.now, |stage| {
+                d.gpu.draw(stage, None).map(|()| true)
+            })?
+        );
+        assert!(main.sync_transient(&mut d.stage, origin, d.now));
+        let mut frames = 0;
+        while d.advance(Duration::from_millis(7)) {
+            frames += 1;
+            assert!(frames < 400);
+            assert!(
+                d.stage
+                    .frame()
+                    .blobs
+                    .iter()
+                    .all(|b| matches!(b.id, BlobId::Expanded(_)))
+            );
+        }
+        let after = d.capture(None)?;
+        let card = d.blob(BlobId::Expanded(Anchor::Dock)).contour.rect();
+        assert_eq!(card.width, 704.);
+        assert!(card.height > 260.);
+        let mut controls = 0;
+        d.stage.draw_commands(|cmd| {
+            if matches!(cmd.paint, Paint::Button(_)) {
+                let center = cmd.rect.midpoint();
+                assert!(center.x > card.midpoint().x + 240.);
+                assert!(d.stage.hit_test(center).unwrap().button.is_some());
+                controls += 1;
+            }
+        });
+        assert_eq!(controls, 2);
+        let pixels = after.bgra.as_chunks::<4>().0;
+        assert!(pixels.iter().filter(|p| **p == bgra(accent)).count() > 400);
+        assert_idle(&mut d)?;
+        eprintln!(
+            "transient scale={scale} frames={frames} idle_frames=0 size={}x{}",
+            card.width, card.height
+        );
+        export_dpi(
+            "ISLAND_EXPORT_TRANSIENT_FRAMES",
+            scale,
+            vec![("before", before), ("after", after)],
+        )?;
+    }
     Ok(())
 }
 

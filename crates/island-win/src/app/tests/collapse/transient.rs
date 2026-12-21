@@ -1,14 +1,20 @@
 use super::*;
-use island_core::activity::ExpandedViews;
+use island_core::activity::{ExpandedViews, TransientAnchor, TransientSnapshot};
 
-fn snapshot(name: &str, status: &str) -> Box<ActivitySnapshot> {
-    Box::new(ActivitySnapshot {
-        id: ActivityId::new("region", name),
-        channel: "default".into(),
-        priority: 0,
-        active: false,
-        accent: None,
-        views: ActivityViews {
+fn with_app(test: impl FnOnce(&mut App) -> Result<(), Error> + Send) -> Result<(), Error> {
+    desktop_fixture(vec![], |app, _| test(app), |_| {})
+}
+
+fn center_cursor(app: &App) {
+    CURSOR.set(Some(Some(
+        app.display.screen(app.display.viewport().work.midpoint()),
+    )));
+}
+
+pub(super) fn snapshot(name: &str, status: &str) -> Box<TransientSnapshot> {
+    Box::new(TransientSnapshot::new(
+        ActivityId::new("region", name),
+        ActivityViews {
             compact_leading: Some(View::text("查", TextStyle::Label)),
             expanded: ExpandedViews {
                 center: Some(View::text("选区", TextStyle::Title)),
@@ -17,17 +23,20 @@ fn snapshot(name: &str, status: &str) -> Box<ActivitySnapshot> {
             },
             ..Default::default()
         },
-    })
+    ))
 }
 
 fn publish(app: &mut App, name: &str, now: Duration) -> Result<(), Error> {
-    let command = HostCommand::Transient(snapshot(name, "正在查询"));
-    app.stage.handle(Input::Command(command), now);
+    app.publish_transient(snapshot(name, "正在查询"), now);
     app.sync_hook(now)
 }
 
-fn window(app: &App) -> &App {
+pub(super) fn window(app: &App) -> &App {
     &app.transient.as_ref().unwrap().window
+}
+
+fn capture(w: &App) -> windows::core::Result<crate::Pixels> {
+    w.renderer.as_ref().unwrap().capture(w.display.extent())
 }
 
 fn draw(app: &mut App, now: &mut Duration) -> Result<Rect, Error> {
@@ -45,6 +54,121 @@ fn click(app: &mut App, point: Point, now: Duration) {
 }
 
 #[test]
+fn direct_transient_uses_the_source_screen_without_activating_or_resampling() -> Result<(), Error> {
+    with_app(|app| {
+        let mut now = Duration::ZERO;
+        app.stage.handle(activity("source", 1), now);
+        settle(&mut app.stage, &mut now);
+        app.draw(false, now)?;
+        let source = app.stage.frame().blobs[0].contour.rect();
+        let work = app.display.viewport().work;
+        let p = app.display.screen(work.midpoint());
+        for anchor in [
+            TransientAnchor::Dock,
+            TransientAnchor::Activity(ActivityId::new("region", "source")),
+            TransientAnchor::ScreenRect {
+                left: p.x - 40,
+                top: p.y,
+                right: p.x + 40,
+                bottom: p.y + 30,
+            },
+        ] {
+            CURSOR.set(Some(None));
+            let mut t = snapshot("panel", "完成");
+            t.initial = TransientStart::Expanded(app.stage.next_interaction());
+            t.anchor = anchor.clone();
+            t.views.compact_leading = None;
+            app.publish_transient(t, now);
+            app.sync_hook(now)?;
+            let card = draw(app, &mut now)?;
+            let w = window(app);
+            assert_eq!(app.target, w.target);
+            assert!(matches!(w.stage.frame().blobs[0].id, BlobId::Expanded(_)));
+            assert!(w.input_at(w.display.screen(card.midpoint())));
+            assert!(!w.stage.navigating() && w.stage.focus_ring().is_none());
+            assert_nonactivating(w.input_window.0);
+            if matches!(anchor, TransientAnchor::ScreenRect { .. }) {
+                assert!((card.midpoint().x - work.midpoint().x).abs() < 2.);
+                assert!((card.y - work.midpoint().y - 30. / w.display.scale - 12.).abs() < 2.);
+            } else {
+                assert!((card.y - source.bottom() - 6.).abs() < 2.);
+            }
+            assert!(
+                app.stage
+                    .drain_events()
+                    .eq([StageEvent::TransientExpanded(ActivityId::new(
+                        "region", "panel"
+                    ))])
+            );
+            app.stage.handle(Input::OutsideDown, now);
+            app.sync_hook(now)?;
+            app.stage.drain_events().for_each(drop);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn direct_entry_starts_at_the_revealed_segment_instead_of_the_preflight_dock() -> Result<(), Error>
+{
+    with_app(|app| {
+        app.test = true;
+        let mut now = Duration::ZERO;
+        app.stage.handle(Input::ReducedMotion(false), now);
+        app.stage.handle(on_demand("manual"), now);
+        app.stage.handle(activity("resident", 100), now);
+        let Input::Command(HostCommand::Upsert(mut a)) = activity("source", 1) else {
+            unreachable!()
+        };
+        a.channel = "manual".into();
+        a.views.compact_leading = Some(View::text("查词", TextStyle::Label));
+        let source = TransientAnchor::Activity(a.id.clone());
+        app.stage
+            .handle(Input::Command(HostCommand::Upsert(a)), now);
+        settle(&mut app.stage, &mut now);
+        app.draw(false, now)?;
+        let before = app.project_source(app.stage.transient_source(&source).unwrap());
+        let mut t = snapshot("panel", "正在查询");
+        t.anchor = source.clone();
+        t.initial = TransientStart::Expanded(app.stage.next_interaction());
+        app.publish_transient(t, now);
+        app.sync_hook(now)?;
+        let actual = app.project_source(app.stage.transient_source(&source).unwrap());
+        assert_ne!(before, actual);
+        let w = &mut app.transient.as_mut().unwrap().window;
+        // SAFETY: 私有桌面上的候选窗必须在真实起点覆盖试绘帧后才能显示。
+        let visible = |hwnd| unsafe { IsWindowVisible(hwnd).as_bool() };
+        assert!(!visible(w.render_window.0));
+        assert_eq!(
+            w.project_source(w.stage.frame().blobs[0].contour.rect()),
+            actual
+        );
+        let trial = capture(w)?;
+        w.draw(false, now)?;
+        assert!(visible(w.render_window.0));
+        let first = capture(w)?;
+        // 取最宽的实心像素行，避免把外阴影和交换链的空白边距算进轮廓。
+        let width = |p: &crate::Pixels| {
+            let (pixels, _) = p.bgra.as_chunks::<4>();
+            pixels
+                .chunks_exact(p.width as usize)
+                .map(|row| row.iter().filter(|px| px[3] >= 128).count() as i32)
+                .max()
+                .unwrap()
+        };
+        assert!((width(&trial) - (before.right - before.left)).abs() <= 1);
+        assert!((width(&first) - (actual.right - actual.left)).abs() <= 1);
+        if let Some(path) = std::env::var_os("ISLAND_EXPORT_TRANSIENT_FRAMES") {
+            crate::export_frames(
+                std::path::Path::new(&path).join("source"),
+                vec![("trial", trial), ("first", first)],
+            )?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn scroll_text_transient_accepts_precise_wheel_messages_without_activation() -> Result<(), Error> {
     use island_core::{activity::ExpandedSize, layout::Paint, view::ViewKind};
 
@@ -52,8 +176,7 @@ fn scroll_text_transient_accepts_precise_wheel_messages_without_activation() -> 
         vec![],
         |app, _| {
             let mut now = Duration::ZERO;
-            let center = app.display.viewport().work.midpoint();
-            CURSOR.set(Some(Some(app.display.screen(center))));
+            center_cursor(app);
             let mut article = snapshot("reading", "");
             article.views.expanded.size = ExpandedSize::Xl;
             article.views.expanded.bottom = Some(View::new(ViewKind::ScrollText {
@@ -62,8 +185,7 @@ fn scroll_text_transient_accepts_precise_wheel_messages_without_activation() -> 
                 color: None,
                 generation: 1,
             }));
-            app.stage
-                .handle(Input::Command(HostCommand::Transient(article)), now);
+            app.publish_transient(article, now);
             app.sync_hook(now)?;
             let point = draw(app, &mut now)?.midpoint();
             click(app, point, now);
@@ -104,6 +226,56 @@ fn scroll_text_transient_accepts_precise_wheel_messages_without_activation() -> 
 }
 
 #[test]
+fn foreground_switch_during_compact_trial_revokes_a_late_click() -> Result<(), Error> {
+    with_app(|app| {
+        let watcher = foreground::Watcher::start()?;
+        AFTER_TRANSIENT_DRAW.set(Some(watcher.simulate_switch()));
+        app.foreground = Some(watcher);
+        center_cursor(app);
+        let (tx, rx) = mailbox::channel(&app.monitor_point)?;
+        // 按钮回调迟到，恰好排在另一条胶囊之后，两个请求在同一批中交接。
+        let mut late = snapshot("late", "结果");
+        late.initial = TransientStart::Expanded(app.stage.next_interaction());
+        for t in [snapshot("chip", "查询"), late] {
+            tx.send(Input::Command(HostCommand::Transient(t)))?;
+        }
+        app.messages(&rx, Instant::now(), &mut |_| {})?;
+        assert!(app.stage.transient().is_none());
+        assert!(
+            app.stage.drain_events().eq(["chip", "late"]
+                .map(|name| StageEvent::TransientEnded(ActivityId::new("region", name))))
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn escape_during_trial_draw_cancels_handoff_and_reaches_the_old_window() -> Result<(), Error> {
+    with_app(|app| {
+        let mut now = Duration::ZERO;
+        settle(&mut app.stage, &mut now);
+        center_cursor(app);
+        publish(app, "old", now)?;
+        draw(app, &mut now)?;
+        let old = window(app).input_window.0;
+        let activation = app.hook.as_ref().unwrap().activation();
+        AFTER_TRANSIENT_DRAW.set(Some(Box::new(move || post_escape(activation).unwrap())));
+        let mut next = snapshot("next", "结果");
+        next.initial = TransientStart::Expanded(app.stage.next_interaction());
+        app.publish_transient(next, now);
+        app.sync_hook(now)?;
+        assert_eq!(window(app).input_window.0, old);
+        let (_tx, rx) = mailbox::channel(&app.monitor_point)?;
+        app.messages(&rx, Instant::now(), &mut |_| {})?;
+        assert!(app.stage.transient().is_none());
+        assert!(app.stage.drain_events().eq(
+            ["next", "old"].map(|name| StageEvent::TransientEnded(ActivityId::new("region", name)))
+        ));
+        Ok(())
+    })
+}
+
+#[test]
 fn single_hook_ignores_capsule_clicks_and_cancels_without_activation() -> Result<(), Error> {
     desktop_fixture(
         vec![],
@@ -137,12 +309,8 @@ fn single_hook_ignores_capsule_clicks_and_cancels_without_activation() -> Result
                         SendMessageW(input, WM_MOUSEACTIVATE, None, None).0,
                         MA_NOACTIVATE as isize
                     );
-                    assert_ne!(
-                        GetWindowLongPtrW(input, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0,
-                        0
-                    );
-                    assert_ne!(GetFocus(), input);
                 }
+                assert_nonactivating(input);
                 let hook = app.hook.as_ref().unwrap();
                 assert_eq!(hook.key_scope(), Some(hook::KeyScope::Escape));
                 let activation = WPARAM(hook.activation());
@@ -168,6 +336,12 @@ fn single_hook_ignores_capsule_clicks_and_cancels_without_activation() -> Result
                 assert_eq!(app.input_deadline(), None);
                 let pressed = mouse(window(app), WM_LBUTTONDOWN, body.midpoint());
                 app.transient_message(&pressed, now);
+                assert!(window(app).stage.pointer_captured());
+                publish(app, "busy", now)?;
+                assert_eq!(window(app).input_window.0, input);
+                assert!(app.stage.drain_events().eq([StageEvent::TransientEnded(
+                    ActivityId::new("region", "busy")
+                )]));
                 match name {
                     "escape" => assert!(
                         app.keyboard_message(&event(hook::MENU_KEY, VK_ESCAPE.0 as isize), now)?
@@ -306,9 +480,7 @@ fn transient_renders_and_retires_without_redrawing_the_dock_bar() -> Result<(), 
             let mut now = Duration::from_secs(5);
             settle(&mut app.stage, &mut now);
             app.draw(false, now)?;
-            CURSOR.set(Some(Some(
-                app.display.screen(app.display.viewport().work.midpoint()),
-            )));
+            center_cursor(app);
             Ok(())
         },
         |desktop| {
@@ -369,9 +541,7 @@ fn repeated_transient_windows_release_handles() -> Result<(), Error> {
             let mut now = Duration::ZERO;
             settle(&mut app.stage, &mut now);
             app.draw(false, now)?;
-            CURSOR.set(Some(Some(
-                app.display.screen(app.display.viewport().work.midpoint()),
-            )));
+            center_cursor(app);
             let mut warm = [0; 3];
             for cycle in 1..=60 {
                 let (tx, rx) = mpsc::channel();
@@ -419,7 +589,6 @@ fn transient_readback() -> Result<(), Error> {
             app.stage.handle(activity("dock", 1), now);
             settle(&mut app.stage, &mut now);
             app.draw(false, now)?;
-            let capture = |w: &App| w.renderer.as_ref().unwrap().capture(w.display.extent());
             let dock = capture(app)?;
             let primary = app.display;
             for (i, scale) in [1., 1.25, 1.5, 2., 2.5].into_iter().enumerate() {

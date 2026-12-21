@@ -159,8 +159,8 @@ pub enum Input {
     Hotkeys(crate::hotkey::Bindings),
     /// 初始化后发布本代操作和正在发布的 Activity；空表撤销全部路由。
     Commands(Arc<str>, u64, Arc<crate::hotkey::CommandTargets>),
-    /// 操作回调申请展开；窗口线程核对触发序号及代次。
-    ExpandCommand(ActivityId, u64, u64),
+    /// 操作回调申请展开；窗口线程核对代次、触发序号和发布身份。
+    ExpandCommand(ActivityId, u64, u64, PublicationLifetime),
     /// 自动入口切换展开状态，插件操作只展开；两者都不启动键盘导航。
     OpenActivity(ActivityId, bool),
     Viewport(Viewport),
@@ -209,9 +209,12 @@ pub enum StageEvent {
     HostAlertShown(Arc<str>),
     AlertEnded(AlertId, u64, AlertEndReason),
     TransientExpanded(ActivityId),
+    TransientLayout(ActivityId, Size),
     TransientEnded(ActivityId),
+    TransientReplaced(ActivityId),
     UndeclaredChannel(ChannelId),
     Click {
+        serial: u64,
         owner: Owner,
         node: NodeId,
         path: ViewPath,
@@ -219,6 +222,7 @@ pub enum StageEvent {
         toggle: Option<bool>,
     },
     ButtonHold {
+        serial: u64,
         owner: Owner,
         node: NodeId,
         path: ViewPath,
@@ -226,6 +230,7 @@ pub enum StageEvent {
         repeat: Option<ButtonRepeat>,
     },
     SliderCommit {
+        serial: u64,
         owner: Owner,
         node: NodeId,
         path: ViewPath,
@@ -456,8 +461,8 @@ pub struct Stage<M> {
     dock_exit_point: Option<Point>,
     /// 偏好窗口指定静态预览；桌面单元仍按可用长度决定呈现。
     preview: Option<Presentation>,
-    /// 临时窗口以首发指针为锚点，保持独立的工作区和 DPI。
-    pin: Option<(ActivityId, Point)>,
+    /// 临时窗口固定首发锚点，保持独立的工作区和 DPI。
+    pin: Option<transient::Pin>,
     cache: HashMap<LayoutKey, Arc<Layout>>,
     more: Arc<Layout>,
     // 文件顺序就是停放顺序，与插件上线顺序及临时的绘制层级无关。
@@ -468,6 +473,7 @@ pub struct Stage<M> {
     content: Content,
     frame: Frame,
     events: Vec<StageEvent>,
+    interaction: u64,
     presentations: Presentations,
     canvas_hover: Option<HoveredCanvas>,
     emitted_canvas_hover: Option<HoveredCanvas>,
@@ -546,6 +552,7 @@ impl<M: TextMeasurer> Stage<M> {
             frame: Frame::default(),
             // 首次命中与跨画布切换复用预留容量，动画帧不为悬停事件分配内存。
             events: Vec::with_capacity(2),
+            interaction: 0,
             presentations: Presentations::default(),
             canvas_hover: None,
             emitted_canvas_hover: None,
@@ -611,6 +618,20 @@ impl<M: TextMeasurer> Stage<M> {
     pub fn queue_command(&mut self, event: StageEvent) {
         self.events.push(event);
     }
+
+    /// 主岛和临时岛共用一个操作序号，插件异步返回时只认最后一次。
+    pub fn next_interaction(&mut self) -> u64 {
+        self.interaction += 1;
+        self.interaction
+    }
+
+    pub fn take_expansion(&mut self, serial: u64) -> bool {
+        if serial == 0 || serial != self.interaction {
+            return false;
+        }
+        self.next_interaction();
+        true
+    }
     /// The Activity's Presentation in the current layout target, before motion settles.
     pub fn presentation(&self, id: &ActivityId) -> Option<Presentation> {
         self.presentations.get(id)
@@ -668,6 +689,19 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub fn handle(&mut self, input: Input, at: Duration) {
+        if matches!(
+            input,
+            Input::OutsideDown
+                | Input::CancelInteraction
+                | Input::EndNavigation
+                | Input::OpenActivity(..)
+                | Input::Down(..)
+                | Input::Key(_)
+                | Input::BeginNavigation
+                | Input::Wheel { .. }
+        ) {
+            self.next_interaction();
+        }
         // 新操作优先于尚未兑现的悬停和自动聚焦，包含菜单、翻页等提前消费的输入。
         if matches!(
             input,
@@ -730,14 +764,26 @@ impl<M: TextMeasurer> Stage<M> {
                 | Input::Hidden(_)
         );
         match input {
+            Input::Command(HostCommand::Transient(snapshot)) => {
+                // 只有宿主已经备好窗口并通过仲裁的发布才能改变按需单元与展开位。
+                let id = snapshot.id.clone();
+                self.arbiter.command(HostCommand::Transient(snapshot), now);
+                if self.transient() == Some(&id) {
+                    self.next_interaction();
+                    self.reveal_transient_source();
+                    self.sync(None);
+                }
+            }
             Input::Command(command @ HostCommand::UpdateTransient(_)) => {
                 self.arbiter.command(command, now);
             }
             Input::Command(command) => {
+                if matches!(&command, HostCommand::End(id) if self.transient() == Some(id)) {
+                    self.next_interaction();
+                }
                 let owner = match &command {
-                    HostCommand::Upsert(a)
-                    | HostCommand::Transient(a)
-                    | HostCommand::UpdateTransient(a) => Owner::Activity(a.id.clone()),
+                    HostCommand::Upsert(a) => Owner::Activity(a.id.clone()),
+                    HostCommand::Transient(_) | HostCommand::UpdateTransient(_) => unreachable!(),
                     HostCommand::End(id) => Owner::Activity(id.clone()),
                     HostCommand::Alert(a) => Owner::Alert(a.id.clone()),
                     HostCommand::Dismiss(id) => Owner::Alert(id.clone()),
@@ -934,8 +980,8 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Input::Leave => self.leave(),
             Input::Down(p, gesture) => {
-                // 编辑框内的按下由系统控件消费。到达这里的是它以外的新操作。
-                if self.editing() {
+                // Activity 点其他控件先提交；临时岛的单行输入与面板同寿命，点选期间保留草稿。
+                if self.editing() && !self.is_transient() {
                     self.exit_interaction();
                 }
                 self.wheel_delta = 0;
@@ -1025,6 +1071,12 @@ impl<M: TextMeasurer> Stage<M> {
             self.emitted_canvas_hover.take_if(|h| &h.owner == owner);
         };
         for notice in self.arbiter.drain_notices() {
+            if let Notice::TransientEnded(id) | Notice::TransientReplaced(id) = &notice {
+                // 同批 Enter 后又关闭或换岛时，先撤销尚未投递的编辑，不能等插件收到关闭回执。
+                self.events
+                    .retain(|e| !matches!(e, StageEvent::TextEditor(edit) if edit.id == *id));
+                forget(&Owner::Activity(id.clone()));
+            }
             match notice {
                 Notice::AlertEnded(id, revision, reason) => {
                     forget(&Owner::Alert(id.clone()));
@@ -1032,8 +1084,10 @@ impl<M: TextMeasurer> Stage<M> {
                         .push(StageEvent::AlertEnded(id, revision, reason));
                 }
                 Notice::TransientEnded(id) => {
-                    forget(&Owner::Activity(id.clone()));
                     self.events.push(StageEvent::TransientEnded(id));
+                }
+                Notice::TransientReplaced(id) => {
+                    self.events.push(StageEvent::TransientReplaced(id));
                 }
                 Notice::UndeclaredChannel(c) => {
                     self.events.push(StageEvent::UndeclaredChannel(c));
@@ -1287,6 +1341,10 @@ impl<M: TextMeasurer> Stage<M> {
         let dock_viewport = self.anchor_viewport(Anchor::Dock);
         let dock_top = self.dock_top(dock_viewport);
         let dragging = self.dragging_blob();
+        let pinned = self
+            .pin
+            .as_ref()
+            .is_some_and(|p| p.center_offset().is_some());
         self.content.begin_frame(self.now, self.reduced);
         for c in &mut self.frame.clusters {
             let mut settled = true;
@@ -1304,11 +1362,16 @@ impl<M: TextMeasurer> Stage<M> {
                     .iter_mut()
                     .find(|b| b.id == id)
                     .expect("frame Blob has a Body");
-                bounds = bounds.union(b.geom.target_rect().outset(BLEED));
+                bounds = bounds.union(b.surface_rect(b.geom.target_rect()).outset(BLEED));
                 morph |= matches!(id, BlobId::Expanded(_)) || id.more();
-                if id.dock() {
+                if pinned {
+                    // 画布和轮廓都对齐变换后的支点，宽高变化不会改变光栅参照。
+                    let p = b.transform(self.reduced).0;
+                    blob.raster_x = p.x;
+                    blob.raster_y = p.y;
+                } else if id.dock() {
                     // 随收窄和贴边进度压平两个角。由实际边距决定方向，换边途中自然恢复圆角。
-                    let r = b.geom.rect();
+                    let r = b.surface_rect(b.geom.rect());
                     let work = dock_viewport.work;
                     let bar = smoothstep(
                         IDLE_SIZE.height,
@@ -1328,10 +1391,11 @@ impl<M: TextMeasurer> Stage<M> {
                 }
                 // 只看决定光栅原点的轴，正文滚动或按钮悬停不能让整个簇切回亚像素。
                 raster_stable &= b.geom.x.is_settled()
-                    && (blob.raster_x == blob.contour.center.x
+                    && (pinned
+                        || blob.raster_x == blob.contour.center.x
                         || b.geom.width.is_settled() && b.scale_x.is_settled())
                     && b.geom.y.is_settled()
-                    && b.geom.height.is_settled()
+                    && (pinned || b.geom.height.is_settled())
                     && b.scale.is_settled()
                     && b.hidden.is_settled()
                     && b.nudge.is_settled();
@@ -1434,12 +1498,13 @@ impl<M: TextMeasurer> Stage<M> {
             b.advance(dt, self.reduced, self.now, fading_ink);
             // 降动效的宽高弹簧可能先触及限速，按实时尺寸贴边，避免旧胶囊从展开体后露出。
             if self.reduced
-                && let Some((_, origin)) = self.pin
+                && let Some(pin) = &self.pin
+                && pin.center_offset().is_none()
                 && matches!(b.id, BlobId::Expanded(_))
                 && !b.geom.settled()
             {
                 let size = Size::new(b.geom.width.value, b.geom.height.value);
-                let center = transient::place(self.viewport, origin, size).midpoint();
+                let center = pin.place(self.viewport, size).midpoint();
                 b.geom.x.value = center.x;
                 b.geom.y.value = center.y;
             }
@@ -1458,12 +1523,11 @@ impl<M: TextMeasurer> Stage<M> {
             self.discard_expansion();
         }
         // 先兑现自动聚焦，再把正文的内容版本写入本帧。
-        if let Some(hit) = self.pending_editor.take() {
-            if self.editor_target(&hit).is_some() {
-                self.begin_editing(hit, None);
-            } else {
-                self.pending_editor = Some(hit);
-            }
+        if let Some(hit) = &self.pending_editor
+            && self.editor_target(hit).is_some()
+        {
+            let hit = self.pending_editor.take().expect("已核对自动聚焦目标");
+            self.begin_editing(hit, None);
         }
         self.rebuild_frame(dt);
         self.record_host_alert();

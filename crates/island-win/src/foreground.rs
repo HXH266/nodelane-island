@@ -32,6 +32,7 @@ const REGISTER_APPBAR: u32 = WM_APP + 14;
 struct HookState {
     pending: AtomicBool,
     check_order: AtomicBool,
+    switched: AtomicBool,
     // Only compare HWND identity; a hide or destroy callback can arrive after it is gone.
     sampled_foreground: AtomicPtr<c_void>,
     top_bar_owner: AtomicU64,
@@ -316,6 +317,9 @@ unsafe extern "system" fn win_event(
             return;
         }
         // 前台切换可能与位置通知合并，甚至切走又切回同一 HWND。拖动外窗时不逐次查 Z 序。
+        if event == EVENT_SYSTEM_FOREGROUND {
+            state.switched.store(true, Ordering::Release);
+        }
         if top_bar
             || matches!(
                 event,
@@ -451,6 +455,16 @@ pub(super) struct Watcher {
 }
 
 impl Watcher {
+    pub fn take_switch(&self) -> bool {
+        self.hooks.switched.swap(false, Ordering::AcqRel)
+    }
+
+    #[cfg(test)]
+    pub(super) fn simulate_switch(&self) -> Box<dyn FnOnce()> {
+        let state = self.hooks.clone();
+        Box::new(move || state.switched.store(true, Ordering::Release))
+    }
+
     pub fn start() -> Result<Self, Error> {
         let bar = AppBar::new()?;
         let window = bar.window.0.0 as usize;
@@ -992,6 +1006,7 @@ mod tests {
                     (EVENT_OBJECT_DESTROY, previous),
                     (EVENT_SYSTEM_FOREGROUND, first),
                     (EVENT_SYSTEM_FOREGROUND, next),
+                    (EVENT_SYSTEM_FOREGROUND, previous),
                 ] {
                     // SAFETY: The callback receives scalar test identities and only posts to our HWND.
                     unsafe {
@@ -1010,6 +1025,10 @@ mod tests {
                         state.check_order.load(Ordering::Acquire),
                         event == EVENT_SYSTEM_FOREGROUND
                     );
+                    assert_eq!(
+                        state.switched.load(Ordering::Acquire),
+                        event == EVENT_SYSTEM_FOREGROUND
+                    );
                 }
                 // SAFETY: Only drain CHECK messages for this thread's own receiver.
                 unsafe {
@@ -1024,6 +1043,7 @@ mod tests {
                 }
                 state.pending.store(false, Ordering::Release);
                 state.check_order.store(false, Ordering::Release);
+                state.switched.store(false, Ordering::Release);
             }
             Ok(())
         })

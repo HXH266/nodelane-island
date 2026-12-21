@@ -115,6 +115,15 @@ pub(crate) struct Renderer {
     stats_chain: Option<usize>,
 }
 
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        // 末帧可能正用 DComp 图集过渡。销毁前解绑快照，否则共享设备会保留图集句柄。
+        for surface in &mut self.pool {
+            let _ = surface.restore_chain();
+        }
+    }
+}
+
 impl Pipeline {
     fn new(layouts: TextLayouts, scale: f32) -> Result<Self> {
         // SAFETY: D3D11 和 D2D 共用设备并由创建线程独占，着色器字节码在调用期间有效。

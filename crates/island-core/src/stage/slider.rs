@@ -37,6 +37,7 @@ impl<M: TextMeasurer> Stage<M> {
     fn commit_slider(&mut self, hit: Hit, value: f32) {
         if let (Some(owner), Some((node, path))) = (hit.owner, hit.slider) {
             self.events.push(StageEvent::SliderCommit {
+                serial: self.interaction,
                 owner,
                 node,
                 path,

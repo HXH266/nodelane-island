@@ -3,7 +3,7 @@ use crate::{
     SpringPreset as Preset,
     arbiter::Owner,
     geometry::*,
-    motion::BoxMotion,
+    motion::{BoxMotion, translated},
     spring::{Limits, Spring},
     view::{Color, Rect, Size},
 };
@@ -181,8 +181,9 @@ pub struct SceneBlob {
     pub contour: Contour,
     /// 仅锚点本体可在这段实测空隙内接收工作区外的输入。
     pub taskbar_slot: Option<Rect>,
-    /// 水平光栅参照（屏幕 DIP）：Dock 按停靠端对齐，其余 Blob 按中心对齐。
+    /// 光栅参照（屏幕 DIP）：工作区锚点按支点对齐，其余按水平中心（Dock 取停靠端）和上沿对齐。
     pub raster_x: f32,
+    pub raster_y: f32,
     pub opacity: f32,
     pub shadows: Shadows,
     pub stroke: Color,
@@ -219,6 +220,8 @@ pub(crate) struct Body {
     pub id: BlobId,
     pub owner: Option<Owner>,
     pub geom: BoxMotion,
+    // 位置弹簧与内容共用支点。记录从支点到轮廓中心的宽高比例，默认以中心为原点。
+    pub center_offset: Point,
     pub shape: Preset,
     pub position: Preset,
     pub exponent: Spring,
@@ -270,6 +273,7 @@ impl Body {
             id,
             owner: None,
             geom,
+            center_offset: Point::default(),
             shape: Preset::MORPH_RETARGET,
             position: Preset::MORPH_RETARGET,
             exponent: Spring::new(2.),
@@ -330,6 +334,14 @@ impl Body {
         (center, sx, sy)
     }
 
+    pub fn surface_rect(&self, r: Rect) -> Rect {
+        translated(
+            r,
+            self.center_offset.x * r.width,
+            self.center_offset.y * r.height,
+        )
+    }
+
     pub fn contour(&self, reduced: bool) -> Contour {
         let (center, sx, sy) = self.transform(reduced);
         let size = Size::new(
@@ -337,7 +349,7 @@ impl Body {
             self.geom.height.value.max(0.) * sy,
         );
         Contour::new(
-            Rect::around(center, size),
+            self.surface_rect(Rect::around(center, size)),
             (self.geom.radius.value * sy).max(0.),
             self.exponent.value.max(2.),
         )
@@ -403,6 +415,7 @@ impl Body {
             contour,
             taskbar_slot: self.taskbar_slot,
             raster_x: contour.center.x,
+            raster_y: contour.rect().y,
             opacity,
             shadows: shadows(self.shadow.value),
             stroke,

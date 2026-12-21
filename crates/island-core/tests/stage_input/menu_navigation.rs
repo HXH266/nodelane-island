@@ -533,9 +533,14 @@ fn expanded_navigation_uses_layout_order_and_latest_button_path_through_updates(
     a.views.expanded.center = Some(buttons(&["next", "play", "hidden"]));
     h.upsert(a);
     h.input(Input::Key(Key::Space));
+    let events = h.stage.drain_events().collect::<Vec<_>>();
+    let StageEvent::Click { serial, .. } = events[0] else {
+        panic!("missing click")
+    };
     assert_eq!(
-        h.stage.drain_events().collect::<Vec<_>>(),
+        events,
         [StageEvent::Click {
+            serial,
             owner: Owner::Activity(id("reader")),
             toggle: None,
             node: NodeId::Stable(Identity::Key("next".into())),

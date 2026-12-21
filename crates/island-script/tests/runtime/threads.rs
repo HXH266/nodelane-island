@@ -1,7 +1,10 @@
-use super::support::{Fixture, Gate, next, send_event, stage_event, test_stage};
+use super::support::{
+    Fixture, Gate, next, send_event, settle_stage, stage_event, test_stage, transient,
+};
 use island_core::{
     activity::{ActivityId, AlertSnapshot, HOST_ALERT_CHANNEL, HostCommand, Presentation},
-    view::ViewKind,
+    stage::{Gesture, Input, StageEvent},
+    view::{Rect, ViewKind},
 };
 use island_script::{ISLAND_API, PluginEvent, PluginHost, SettingsUpdate, UnloadResult, discover};
 use std::{
@@ -173,30 +176,161 @@ fn transient_coalesces_its_first_snapshot_and_ignores_work_after_close() {
     );
     let host = f.start();
     published.wait();
-    let HostCommand::Transient(first) = next(&host) else {
-        panic!("the initial publish must not turn into an update")
-    };
+    let first = transient(&host);
     assert!(host.diagnostics().plugins[0].activities.is_empty());
     assert!(
         matches!(&first.views.compact_leading.unwrap().kind, ViewKind::Text(t) if &*t.content == "b")
     );
-    assert!(
-        host.route(island_core::stage::StageEvent::TransientExpanded(
-            first.id.clone()
-        ))
-    );
-    assert!(host.route(island_core::stage::StageEvent::TransientEnded(first.id)));
+    assert!(host.route(StageEvent::TransientExpanded(first.id.clone())));
+    assert!(host.route(StageEvent::TransientEnded(first.id)));
     resume.open();
     assert_eq!(text(&host), "closed");
     assert!(host.try_recv().is_none());
 }
 
 #[test]
-fn transient_pager_coalesces_pending_turns_before_the_plugin_resumes() {
-    use island_core::{
-        geometry::Point,
-        stage::{Gesture, Input},
+fn transient_out_of_the_queue_cannot_take_over_after_dismiss_or_unload() {
+    use island_core::activity::TransientSnapshot;
+    let f = Fixture::new();
+    plugin(
+        &f,
+        r#"
+        local label = island.ui.text("old")
+        local spec = {view={compact={leading=label}, expanded={root=label}}}
+        local t = island.transient(spec)
+        island.on("replace", function()
+            t:dismiss()
+            t = island.transient(spec)
+        end)
+    "#,
+    );
+    let mut host = f.start();
+    let mut stage = test_stage(false);
+    let old = ActivityId::new("other", "current");
+    let current = TransientSnapshot::new(old.clone(), Default::default());
+    stage.handle(
+        Input::Command(HostCommand::Transient(Box::new(current))),
+        Duration::ZERO,
+    );
+    let withdrawn = transient(&host);
+    send_event(&host, "test", "replace");
+    assert_eq!(next(&host), HostCommand::End(withdrawn.id.clone()));
+    // 首帧已经出箱，撤回尚未送达 Stage，也不能挤掉正在显示的临时岛。
+    assert!(!stage.allows_transient(&withdrawn, Duration::ZERO));
+    let t = transient(&host);
+    let id = t.id.clone();
+    assert!(stage.allows_transient(&t, Duration::ZERO));
+    let accepted = stage
+        .try_publish_transient(
+            &mut test_stage(false),
+            t,
+            Rect::default(),
+            Duration::ZERO,
+            |_| {
+                assert_eq!(host.unload("test"), UnloadResult::Exited);
+                Ok::<_, ()>(true)
+            },
+        )
+        .unwrap();
+    assert!(!accepted);
+    assert_eq!(stage.transient(), Some(&old));
+    assert_eq!(stage_event(&mut stage), StageEvent::TransientEnded(id));
+}
+
+#[test]
+fn transient_anchor_ends_even_if_the_outbox_coalesces_finish_and_republish() {
+    let f = Fixture::new();
+    let resume = Gate::new();
+    let replaced = Gate::new();
+    plugin(
+        &f,
+        &r#"
+        local a = island.activity {}
+        local label = island.ui.text("old")
+        island.transient {anchor=a, view={compact={leading=label}, expanded={root=label}},
+            on_end=function() publish("closed") end}
+        wait(RESUME)
+        a:finish()
+        island.activity {}
+        signal(REPLACED)
+    "#
+        .replace("RESUME", &resume.raw().to_string())
+        .replace("REPLACED", &replaced.raw().to_string()),
+    );
+    let host = f.start();
+    let mut stage = test_stage(false);
+    for _ in 0..2 {
+        stage.handle(Input::Command(next(&host)), Duration::ZERO);
+    }
+    let id = stage.transient().unwrap().clone();
+    resume.open();
+    replaced.wait();
+    let new = next(&host);
+    assert!(matches!(new, HostCommand::Upsert(_)));
+    stage.handle(Input::Command(new), Duration::ZERO);
+    assert!(stage.transient().is_none());
+    let ended = stage_event(&mut stage);
+    assert_eq!(ended, StageEvent::TransientEnded(id));
+    assert!(host.route(ended));
+    assert_eq!(text(&host), "closed");
+}
+
+#[test]
+fn transient_click_returning_after_outside_down_cannot_reopen_the_island() {
+    use island_core::{activity::TransientStart, layout::Paint};
+    let f = Fixture::new();
+    let entered = Gate::new();
+    let resume = Gate::new();
+    plugin(
+        &f,
+        &r#"
+        local ui = island.ui
+        local open = ui.button(ui.text("open"), function()
+            island.transient {initial="expanded", view={expanded={root=ui.text("late")}},
+                on_end=function() publish("cancelled") end}
+            signal(ENTERED)
+            wait(RESUME)
+        end)
+        island.activity {view=function() return {
+            compact={leading=ui.text("a")}, expanded={center=open}
+        } end}
+    "#
+        .replace("ENTERED", &entered.raw().to_string())
+        .replace("RESUME", &resume.raw().to_string()),
+    );
+    let host = f.start();
+    let mut stage = test_stage(false);
+    let mut now = Duration::ZERO;
+    stage.handle(Input::Command(next(&host)), now);
+    stage.handle(
+        Input::OpenActivity(ActivityId::new("test", "main"), true),
+        now,
+    );
+    settle_stage(&mut stage, &mut now);
+    let mut point = None;
+    stage.draw_commands(|c| {
+        if matches!(c.paint, Paint::Button(_)) && c.interactive {
+            point = Some(c.rect.midpoint());
+        }
+    });
+    let point = point.unwrap();
+    stage.handle(Input::Down(point, Gesture::Left), now);
+    stage.handle(Input::Up(point), now);
+    assert!(host.route(stage_event(&mut stage)));
+    entered.wait();
+    stage.handle(Input::OutsideDown, now);
+    resume.open();
+    let t = transient(&host);
+    let TransientStart::Expanded(serial) = t.initial else {
+        unreachable!()
     };
+    assert!(!stage.take_expansion(serial));
+    assert!(host.route(StageEvent::TransientEnded(t.id)));
+    assert_eq!(text(&host), "cancelled");
+}
+
+#[test]
+fn transient_pager_coalesces_pending_turns_before_the_plugin_resumes() {
     let f = Fixture::new();
     let resume = Gate::new();
     plugin(
@@ -216,12 +350,13 @@ fn transient_pager_coalesces_pending_turns_before_the_plugin_resumes() {
     );
     let host = f.start();
     let (mut main, mut child) = (test_stage(false), test_stage(false));
-    let origin = Point::new(300., 300.);
+    let origin = Rect::new(300., 300., 0., 0.);
     let mut now = Duration::ZERO;
     main.handle(Input::Command(next(&host)), now);
     assert!(main.sync_transient(&mut child, origin, now));
     // 主窗口转投临时岛上的真实滚轮输入，插件尚未消费展开和翻页通知。
     for i in 0..3 {
+        // 固定跨过滚轮节流期，避免依赖翻页动画的收敛时间。
         for _ in 0..60 {
             now += Duration::from_millis(20);
             child.advance(0.02, now);
@@ -292,7 +427,6 @@ fn diagnostics_coalesce_changes_and_route_faults_after_the_generation_exits() {
         arbiter::Owner,
         layout::{Identity, NodeId, Slot, ViewPath},
         prefs::PluginHealth,
-        stage::StageEvent,
     };
     let f = Fixture::new();
     f.install_fault_module();
@@ -364,6 +498,7 @@ fn diagnostics_coalesce_changes_and_route_faults_after_the_generation_exits() {
     let button = banner.views.expanded.bottom.unwrap();
     assert!(matches!(button.kind, ViewKind::Button { .. }));
     assert!(host.route(StageEvent::Click {
+        serial: 1,
         owner: Owner::Alert(banner.id),
         toggle: None,
         node: NodeId::Stable(Identity::Key(button.common.key.unwrap())),

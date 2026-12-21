@@ -1,7 +1,11 @@
 #[path = "../../src/fs_retry.rs"]
 mod fs_retry;
 use island_core::{
-    Stage, activity::HostCommand, geometry::Viewport, layout::Monospace, stage::StageEvent,
+    Stage,
+    activity::{HostCommand, TransientSnapshot},
+    geometry::Viewport,
+    layout::Monospace,
+    stage::StageEvent,
     view::Rect,
 };
 use island_script::{PluginEvent, PluginHost};
@@ -106,6 +110,14 @@ pub fn next(host: &PluginHost) -> HostCommand {
 }
 
 #[track_caller]
+pub fn transient(host: &PluginHost) -> Box<TransientSnapshot> {
+    match next(host) {
+        HostCommand::Transient(snapshot) => snapshot,
+        other => panic!("expected Transient, received {other:?}"),
+    }
+}
+
+#[track_caller]
 pub fn send_event(host: &PluginHost, plugin: &str, name: &str) {
     assert!(host.send(
         plugin,
@@ -126,6 +138,19 @@ pub fn test_stage(reduced: bool) -> Stage<Monospace> {
         reduced,
         Monospace,
     )
+}
+
+#[track_caller]
+pub fn settle_stage(stage: &mut Stage<Monospace>, now: &mut Duration) {
+    let step = Duration::from_millis(16);
+    for _ in 0..90 {
+        *now += step;
+        stage.advance(step.as_secs_f32(), *now);
+        if stage.is_settled() {
+            return;
+        }
+    }
+    panic!("Stage did not settle");
 }
 
 #[track_caller]

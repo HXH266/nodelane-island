@@ -129,16 +129,19 @@ impl<M: TextMeasurer> Stage<M> {
 
     pub(super) fn editor_target(&self, hit: &Hit) -> Option<DrawCommand<'_>> {
         let (node, path) = hit.button.as_ref()?;
-        if path.slot != layout::Slot::Bottom {
+        if !matches!(path.slot, layout::Slot::Bottom | layout::Slot::Root) {
             return None;
         }
+        // 显式唤出的临时岛首帧就要接字；编辑框随轮廓淡入，指针仍按实际热区命中。
+        let reserved = self.editing() || self.is_transient() && self.pending_editor.is_some();
         let mut result = None;
         self.content
             .visit(self.body(&hit.blob)?, self.reduced, true, |cmd| {
                 // 已获焦的同一文档不重复走淡入阈值。退场、隐藏或撤回后不再保留热区。
-                if (cmd.interactive || self.editing() && cmd.blocks_input)
+                if (cmd.interactive || reserved && cmd.blocks_input)
                     && cmd.node == node
-                    && cmd.path == path
+                    // 自由根在同一文档前增删兄弟节点时，仍由稳定 Key 和文档代次续接。
+                    && cmd.path.same_scope(path)
                     && Some(cmd.owner) == hit.owner.as_ref()
                     && cmd.paint.editor().is_some()
                 {

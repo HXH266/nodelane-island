@@ -16,7 +16,7 @@ use crate::{
 };
 use island_core::{
     IslandScale, MonitorPolicy, Stage,
-    activity::ActivityId,
+    activity::{ActivityId, HostCommand, TransientStart},
     arbiter::Owner,
     geometry::Point,
     hotkey::Bindings,
@@ -82,6 +82,25 @@ fn cursor_position() -> Option<POINT> {
     unsafe { GetCursorPos(&mut point) }.ok().map(|()| point)
 }
 
+// 窗口满批和试绘结束时只让未处理的新操作先行。保留原消息，由消息泵按顺序交给原窗口。
+fn pending_gesture(hook: Option<&hook::OutsideHook>) -> bool {
+    let peek = |kind| {
+        let mut msg = MSG::default();
+        // SAFETY: 只查看本线程指定种类的消息，不移除或分发它。
+        unsafe { PeekMessageW(&mut msg, None, kind, kind, PM_NOREMOVE) }
+            .as_bool()
+            .then_some(msg)
+    };
+    [WM_HOTKEY, WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MOUSEWHEEL]
+        .into_iter()
+        .any(|kind| peek(kind).is_some())
+        || hook.is_some_and(|h| {
+            peek(hook::DOWN).is_some_and(|msg| h.take_down(&msg).is_some())
+                || peek(hook::MENU_KEY)
+                    .is_some_and(|msg| h.take_menu_key(&msg) == Some((VK_ESCAPE, false)))
+        })
+}
+
 struct App {
     transient: Option<Box<transient::Transient>>,
     foreground: Option<foreground::Watcher>,
@@ -90,6 +109,7 @@ struct App {
     menu_keys: hook::MenuKeys,
     unobserved_expansion: Option<Owner>,
     hotkeys: Option<Hotkeys<Registration>>,
+    command_pointer: Option<POINT>,
     editor: Option<editor::Editor>,
     keyboard_focus: Option<KeyboardFocus>,
     /// 同一次指针按下结束编辑时，等松手后再归还前台与焦点；提前归还会让
@@ -98,7 +118,7 @@ struct App {
     tracker: monitor::Tracker,
     renderer: Option<Renderer>,
     _power: Option<DisplayPower>,
-    display_off: bool,
+    display_on: Option<bool>,
     render_window: Window,
     input_window: Window,
     target: HMONITOR,
@@ -172,13 +192,14 @@ impl App {
             menu_keys: hook::MenuKeys::default(),
             unobserved_expansion: None,
             hotkeys: None,
+            command_pointer: None,
             editor: None,
             keyboard_focus: None,
             return_focus_after_press: false,
             tracker: monitor::Tracker::default(),
             renderer: None,
             _power: None,
-            display_off: false,
+            display_on: None,
             render_window,
             input_window,
             target,
@@ -531,7 +552,7 @@ impl App {
         }
         let reason = msg.wParam.0 as u32;
         if reason == WM_POWERBROADCAST && msg.lParam.0 != 0 {
-            self.display_off = msg.lParam.0 < 0;
+            self.display_on = Some(msg.lParam.0 > 0);
         }
         if !self.testing() {
             match reduced_motion() {
@@ -584,19 +605,21 @@ impl App {
         Ok(())
     }
 
-    fn messages(
+    fn apply_inputs(
         &mut self,
+        inputs: impl Iterator<Item = Message>,
         rx: &mailbox::InputReceiver,
         start: Instant,
-        dispatch: &mut impl FnMut(&mut Stage<TextLayouts>),
     ) -> Result<bool, Error> {
-        if rx.quitting() {
-            return Ok(false);
+        // 合并通知可能跳过中间前台。先作废旧授权，再处理本批操作或迟到的快照。
+        if self
+            .foreground
+            .as_ref()
+            .is_some_and(foreground::Watcher::take_switch)
+        {
+            self.stage.next_interaction();
         }
-        let was_concealed = self.stage.concealed();
-        let mut inputs = std::mem::take(&mut self.inputs);
-        rx.batch(&mut inputs)?;
-        for input in inputs.drain(..) {
+        for input in inputs {
             if rx.quitting() {
                 return Ok(false);
             }
@@ -625,14 +648,13 @@ impl App {
                         self.configure_hotkeys(config, rx);
                     }
                 }
-                Message::Input(Input::ExpandCommand(id, generation, serial)) => {
-                    if self
-                        .hotkeys
-                        .as_mut()
-                        .is_some_and(|keys| keys.allow_expand(&id, generation, serial))
-                    {
+                Message::Input(Input::ExpandCommand(id, generation, serial, lifetime)) => {
+                    if lifetime.active() && self.allow_command(&id, generation, serial) {
                         self.open_activity(id, false, now);
                     }
+                }
+                Message::Input(Input::Command(HostCommand::Transient(snapshot))) => {
+                    self.publish_transient(snapshot, now);
                 }
                 Message::ReserveHotkey(key, binding, reply) => {
                     let window = self.input_window.0;
@@ -671,9 +693,41 @@ impl App {
             self.sync_hook(now)?;
             self.follow_monitor(now)?;
         }
-        self.inputs = inputs;
+        Ok(true)
+    }
+
+    fn messages(
+        &mut self,
+        rx: &mailbox::InputReceiver,
+        start: Instant,
+        dispatch: &mut impl FnMut(&mut Stage<TextLayouts>),
+    ) -> Result<bool, Error> {
+        if rx.quitting() {
+            return Ok(false);
+        }
+        let was_concealed = self.stage.concealed();
+        let mut inputs = std::mem::take(&mut self.inputs);
+        if inputs.is_empty() {
+            rx.batch(&mut inputs)?;
+        }
+        // 配置和目录按原顺序生效。首帧及其后续更新要等旧窗口已投递的 Esc、外按和新手势。
+        let split = inputs
+            .iter()
+            .position(|m| {
+                matches!(
+                    m,
+                    Message::Input(
+                        Input::Command(HostCommand::Transient(_)) | Input::ExpandCommand(..)
+                    )
+                )
+            })
+            .unwrap_or(inputs.len());
+        if !self.apply_inputs(inputs.drain(..split), rx, start)? {
+            return Ok(false);
+        }
         let edge = self.stage.committed_dock_position().edge();
         let mut cursor_moved = false;
+        let mut full = false;
         let mut msg = MSG::default();
         for i in 0..=WINDOW_BATCH {
             if rx.quitting() {
@@ -687,6 +741,7 @@ impl App {
             if !unsafe { PeekMessageW(&mut msg, None, filter, filter, PM_REMOVE) }.as_bool() {
                 // 满批仅查询了 WM_QUIT，下一批可能还有更早的指针或键盘消息。
                 let through = if i == WINDOW_BATCH {
+                    full = true;
                     Duration::ZERO
                 } else {
                     checked_at
@@ -740,27 +795,25 @@ impl App {
             {
                 self.discard_renderer();
             }
-            // 岛内点击不切换前台。主岛、临时岛和编辑框收到的新手势都优先于迟到的展开请求。
+            // 临时岛和编辑框有独立的输入窗，主 Stage 也要知道用户已开始新手势。
             if matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MOUSEWHEEL)
-                && let Some(keys) = &mut self.hotkeys
+                && msg.hwnd != self.input_window.0
             {
-                keys.cancel_expand();
+                self.stage.next_interaction();
+            }
+            if let Some(t) = &mut self.transient
+                && t.window.dispatch_editor(&msg, now)?
+            {
+                // 编辑框已翻译并分发过字符；先把本次输入交给主 Stage，再处理下一条消息。
+                self.sync_hook(now)?;
+                continue;
             }
             self.transient_message(&msg, now);
             if msg.hwnd == self.input_window.0 && msg.message == WM_HOTKEY {
                 self.hotkey_message(&msg, now, rx)?;
                 continue;
             }
-            if msg.hwnd == self.input_window.0 && msg.message == EDITOR_CHANGED {
-                if let Some(editor) = &mut self.editor
-                    && editor.hwnd().0 as usize == msg.wParam.0
-                {
-                    editor.changed(&mut self.stage);
-                }
-                continue;
-            }
-            if self.editor.as_ref().is_some_and(|e| e.hwnd() == msg.hwnd) {
-                self.editor_message(&msg, now)?;
+            if self.dispatch_editor(&msg, now)? {
                 continue;
             }
             if (msg.hwnd == self.input_window.0
@@ -788,6 +841,11 @@ impl App {
                 DispatchMessageW(&msg);
             }
         }
+        let pending = full && !inputs.is_empty() && pending_gesture(self.hook.as_ref());
+        if !pending && !inputs.is_empty() && !self.apply_inputs(inputs.drain(..), rx, start)? {
+            return Ok(false);
+        }
+        self.inputs = inputs;
         let now = start.elapsed();
         if let Some(hook) = &self.hook {
             // Only the current activation can contribute a sample or an installation error.
@@ -854,7 +912,8 @@ impl App {
         if keyboard::intercepted(msg, |id| rx.capture_hotkey(id, binding)) {
             return Ok(());
         }
-        let serial = keys.trigger(&target);
+        keys.trigger(&target);
+        let serial = self.stage.next_interaction();
         match target {
             Target::Preferences => {
                 self.stage.queue_command(StageEvent::Menu(
@@ -868,12 +927,16 @@ impl App {
                 plugin,
                 generation,
                 id,
-            } => self.stage.queue_command(StageEvent::Command {
-                plugin,
-                generation,
-                id,
-                serial,
-            }),
+            } => {
+                // Lua 回调可能稍后才完成，指针锚点取触发时的位置。
+                self.command_pointer = cursor_position();
+                self.stage.queue_command(StageEvent::Command {
+                    plugin,
+                    generation,
+                    id,
+                    serial,
+                });
+            }
             Target::Toggle(id) => {
                 self.open_activity(id, true, now);
                 self.sync_hook(now)?;
@@ -882,8 +945,16 @@ impl App {
         Ok(())
     }
 
+    fn allow_command(&mut self, id: &ActivityId, generation: u64, serial: u64) -> bool {
+        self.stage.take_expansion(serial)
+            && self
+                .hotkeys
+                .as_mut()
+                .is_some_and(|keys| keys.allow_expand(id, generation))
+    }
+
     fn open_activity(&mut self, id: ActivityId, toggle: bool, now: Duration) {
-        if self.captured.is_none() {
+        if self.surfaces().all(|w| w.captured.is_none()) {
             self.stage.handle(Input::OpenActivity(id, toggle), now);
         }
     }
@@ -1040,8 +1111,8 @@ impl App {
             self.update_region()?;
             self.sync_cursor(now)?;
         }
-        // 同一 UI 线程上的两个输入窗共用一代 Esc 与岛外按下监听。
-        if self.stage.is_transient() {
+        // 试绘和交接期间绝不借焦点，首帧显示后才允许挂载系统编辑框。
+        if self.stage.is_transient() && !self.windows_visible {
             return Ok(());
         }
         self.sync_transient(now);
@@ -1073,6 +1144,10 @@ impl App {
                 focus.allow_preferences();
             }
         }
+        // 同一 UI 线程上的两个输入窗共用一代 Esc 与岛外按下监听。
+        if self.stage.is_transient() {
+            return Ok(());
+        }
         let escape_only = self.escape_only();
         let scope = if navigating || self.testing() {
             None
@@ -1089,6 +1164,10 @@ impl App {
         // 结束编辑的按压期间仍占前台，等松手归还焦点后再启动岛外监听。
         // 单独显示 Alert 时，输入窗的移动和离开消息足以维护悬停。
         if self.stage.editing()
+            || self
+                .transient
+                .as_ref()
+                .is_some_and(|t| t.window.keyboard_focus.is_some())
             || self.return_focus_after_press
             || !interacting && matches!(expanded, None | Some(Owner::Alert(_)))
         {
@@ -1420,9 +1499,6 @@ impl App {
         let outside_down = matches!(input, Input::OutsideDown);
         self.stage.handle(input, now);
         if outside_down {
-            if let Some(keys) = &mut self.hotkeys {
-                keys.cancel_expand();
-            }
             // 一次操作可能同时投递按下和窗口事件，退役本代监听，避免影响下一次交互。
             self.hook = None;
             if self.captured.is_some() && !self.stage.capturing() {
@@ -1531,21 +1607,25 @@ impl App {
         true
     }
 
+    fn create_renderer(&mut self) -> Result<(), Error> {
+        self.renderer = Some(Renderer::new(
+            self.render_window.0,
+            self.display.scale,
+            self.layouts.clone(),
+            #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
+            self.test,
+        )?);
+        Ok(())
+    }
+
     fn draw(&mut self, overlay: bool, now: Duration) -> Result<(), Error> {
         let _span = tracing::trace_span!("frame").entered();
 
         let has_blobs = !self.stage.frame().blobs.is_empty();
         let show = self.needs_windows();
         let visibility_changed = show != self.windows_visible;
-        self.set_windows_visible(show)?;
         if self.renderer.is_none() && has_blobs {
-            self.renderer = Some(Renderer::new(
-                self.render_window.0,
-                self.display.scale,
-                self.layouts.clone(),
-                #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
-                self.test,
-            )?);
+            self.create_renderer()?;
         }
         if let Some(renderer) = &mut self.renderer {
             renderer.draw_desktop(
@@ -1554,6 +1634,8 @@ impl App {
                 self.desktop.as_ref(),
             )?;
         }
+        // 临时窗必须先用交接后的实际来源覆盖试绘帧，才能显示。
+        self.set_windows_visible(show)?;
         let region_changed = self.captured.is_none() && self.update_region()?;
         // 输入窗随交互轮廓移动后，按新的客户区原点重新放置分层编辑子窗。
         if region_changed && self.editor.is_some() {
@@ -1769,25 +1851,23 @@ fn run_app<F: FnMut(StageEvent)>(
         if app.needs_windows() {
             app.set_windows_visible(true)?;
         }
-        if let Some(t) = &mut app.transient
-            && t.window.needs_windows()
-            && let Err(error) = t.window.set_windows_visible(true)
-        {
-            app.transient_failed(error, start.elapsed());
-            dispatch(&mut app.stage);
-        }
         // 直切文字等单帧更新不需要动画时钟，熄屏时也要留到亮屏再提交。
-        if (!probing && app.display_off) || app.surfaces().any(App::needs_clock) {
-            let status = if app.display_off {
+        if (!probing && app.display_on == Some(false)) || app.surfaces().any(App::needs_clock) {
+            let status = if app.display_on == Some(false) {
                 0
             } else {
                 wait_for_frame(app.display.hz)
             };
+            // 部分亮屏会话能正常合成，但 Win11 时钟持续报告遮挡。只在明确亮屏时借用 Win10 节拍。
+            let occluded = status == STATUS_GRAPHICS_PRESENT_OCCLUDED.0 as u32;
+            if occluded && app.display_on == Some(true) && !probing {
+                wait_for_flush(app.display.hz);
+            }
             if !app.messages(&rx, start, &mut dispatch)? {
                 break;
             }
-            // Win10 要在消费消息后再判断熄屏，避免错过刚到达的亮屏通知。
-            if app.display_off || status == STATUS_GRAPHICS_PRESENT_OCCLUDED.0 as u32 {
+            let display_off = app.display_on == Some(false);
+            if display_off || occluded {
                 #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                 if probing {
                     if !offscreen {
@@ -1796,8 +1876,10 @@ fn run_app<F: FnMut(StageEvent)>(
                     }
                     std::thread::sleep(Duration::from_secs_f64(1. / f64::from(app.display.hz)));
                 }
-                // 熄屏覆盖所有窗口，主岛已隐藏时也不能让临时岛单独空转。
-                if !probing && (app.display_off || !app.settle_occluded_hidden()) {
+                // 消费消息后再核对：熄屏暂停所有窗口，刚收到亮屏通知时不能按旧遮挡状态睡回去。
+                if !probing
+                    && (display_off || app.display_on.is_none() && !app.settle_occluded_hidden())
+                {
                     previous = None;
                     app.stage.suspend_sampling();
                     if let Some(t) = &mut app.transient {

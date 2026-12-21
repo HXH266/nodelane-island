@@ -531,7 +531,28 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn editor_message(&mut self, msg: &MSG, now: Duration) -> Result<(), Error> {
+    pub(super) fn dispatch_editor(&mut self, msg: &MSG, now: Duration) -> Result<bool, Error> {
+        if msg.hwnd == self.input_window.0 {
+            if msg.message == FOCUS_LOST {
+                return self.keyboard_message(msg, now);
+            }
+            if msg.message == EDITOR_CHANGED {
+                if let Some(editor) = &mut self.editor
+                    && editor.hwnd().0 as usize == msg.wParam.0
+                {
+                    editor.changed(&mut self.stage);
+                }
+                return Ok(true);
+            }
+        }
+        if self.editor.as_ref().is_some_and(|e| e.hwnd() == msg.hwnd) {
+            self.editor_message(msg, now)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn editor_message(&mut self, msg: &MSG, now: Duration) -> Result<(), Error> {
         let editor = self.editor.as_mut().expect("消息目标是当前编辑框");
         if msg.message == WM_CHAR {
             // WM_CHAR 分条投递代理对，收齐才交给 EDIT，防止异步采样把高代理误当成粘贴残片。
@@ -594,7 +615,39 @@ impl App {
             let submit = key == VK_RETURN
                 && !down(VK_MENU)
                 && (ctrl || !editor.multiline || editor.submit_on_enter && !down(VK_SHIFT));
+            // 单行上下键仅在订阅后接管；组词期间仍交给输入法选字。
+            if !editor.multiline
+                && matches!(key, VK_UP | VK_DOWN)
+                && msg.message == WM_KEYDOWN
+                && !down(VK_CONTROL)
+                && !down(VK_MENU)
+                && !down(VK_SHIFT)
+                && !down(VK_LWIN)
+                && !down(VK_RWIN)
+            {
+                let kind = if key == VK_UP {
+                    EditorEvent::Previous
+                } else {
+                    EditorEvent::Next
+                };
+                if editor.options.listens(kind) && !editor.composing() {
+                    if editor.sample(&mut self.stage) {
+                        editor.notify(&mut self.stage, kind);
+                    }
+                    return Ok(());
+                }
+            }
             if close || (key == VK_ESCAPE || submit || key == VK_TAB) && !editor.composing() {
+                // 临时岛由插件决定确认后是否关闭，例如空结果时允许继续输入。
+                if submit
+                    && self.stage.is_transient()
+                    && editor.options.listens(EditorEvent::Submit)
+                {
+                    if msg.lParam.0 & (1 << 30) == 0 && editor.sample(&mut self.stage) {
+                        editor.notify(&mut self.stage, EditorEvent::Submit);
+                    }
+                    return Ok(());
+                }
                 if key == VK_ESCAPE && editor.options.listens(EditorEvent::Cancel) {
                     editor.edit.kind = EditorEvent::Cancel;
                 } else if submit {

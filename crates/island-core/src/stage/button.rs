@@ -154,6 +154,7 @@ impl<M: TextMeasurer> Stage<M> {
             .repeat_ms
             .and_then(|ms| self.now.checked_add(Duration::from_millis(ms.get().into())));
         self.events.push(StageEvent::ButtonHold {
+            serial: self.interaction,
             owner: owner.clone(),
             node,
             path,

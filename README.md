@@ -106,7 +106,7 @@ git clone https://github.com/Wy2926/nodelane-island-plugin.git ..\island-plugins
 <details>
 <summary>插件兼容性与 Windows 通知</summary>
 
-插件沿用 `@api 1`。[临时岛](docs/plugin-api/publication.md#transient)和[画布循环滚动](docs/plugin-api/views/canvas.md#循环滚动)要求 `@min_host 0.2.0`。使用[全幅背景](docs/plugin-api/views/canvas.md#全幅背景)或[滚动正文](docs/plugin-api/views/content.md#滚动正文)时声明 `@min_host 0.3.0`。
+插件沿用 `@api 1`。[临时岛](docs/plugin-api/publication.md#transient)的指针旁胶囊和[画布循环滚动](docs/plugin-api/views/canvas.md#循环滚动)要求 `@min_host 0.2.0`。使用[全幅背景](docs/plugin-api/views/canvas.md#全幅背景)或[滚动正文](docs/plugin-api/views/content.md#滚动正文)时声明 `@min_host 0.3.0`。可选锚点、直接展开和单根 View 需要支持扩展契约的新宿主。
 
 插件可用 [`island.notifications.watch`](docs/plugin-api/notifications.md) 接收指定应用的 Windows 通知变化。自 `0.4.7` 起也可订阅所有应用，自动跳过已有专属适配或指定接收方的来源。在「插件 → 已安装」的插件设置中可切换接收范围。实验性监听不拦截系统横幅。
 

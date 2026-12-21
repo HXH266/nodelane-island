@@ -26,6 +26,68 @@ fn pixel_or_clear(image: &Pixels, x: i32, y: i32) -> [u8; 4] {
     }
 }
 
+#[test]
+fn transient_pivot_keeps_half_pixel_edges_fixed_during_resize() -> TestResult {
+    use island_core::activity::TransientAnchor;
+
+    // 两轴的定位点都恰好在半像素上。直接检查 GPU 回读的第一行、第一列，DIP 容差会漏掉整像素跳动。
+    for (scale, side, align, edge, from, to) in [
+        (1., 1002., 0.25, 255, 200., 200.1),
+        (150. / 96., 720., 0.24, 277, 402., 152.),
+    ] {
+        let mut d = Desktop::new(scale, false)?;
+        let work = Rect::new(0., 0., side, side);
+        d.input(Input::Viewport(Viewport {
+            monitor: work,
+            work,
+        }));
+        let mut t =
+            TransientSnapshot::new(ActivityId::new("test", "pin"), ActivityViews::default());
+        t.initial = TransientStart::Expanded(1);
+        t.anchor = TransientAnchor::WorkArea {
+            align: Point::new(align, align),
+            pivot: Point::default(),
+        };
+        let square = |side| {
+            Box::new(TransientRoot {
+                width: Extent::Dip(side),
+                height: Extent::Dip(side),
+                min: Size::default(),
+                max: Size::new(500., 500.),
+                view: View::symbol("Clock"),
+            })
+        };
+        t.root = Some(square(from));
+        let mut main = publish_transient(&mut d, t.clone(), Rect::default());
+        d.settle();
+        let mut frame = 0;
+        loop {
+            let image = d.capture(None)?;
+            for (x, y, dx, dy) in [(edge, edge + 80, 1, 0), (edge + 80, edge, 0, 1)] {
+                assert!(
+                    pixel(&image, x - dx, y - dy)[3] < 128 && pixel(&image, x, y)[3] > 200,
+                    "scale={scale} frame={frame} edge=({x}, {y})"
+                );
+            }
+            if frame == 0 {
+                t.root = Some(square(to));
+                main.handle(
+                    Input::Command(HostCommand::UpdateTransient(Box::new(t.clone()))),
+                    d.now,
+                );
+                assert!(main.sync_transient(&mut d.stage, Rect::default(), d.now));
+            }
+            if !d.advance(Duration::from_secs_f64(1. / 60.)) {
+                break;
+            }
+            frame += 1;
+            assert!(frame < 100);
+        }
+        assert_idle(&mut d)?;
+    }
+    Ok(())
+}
+
 fn sharp_edges_match_input(d: &Desktop, image: &Pixels) -> Result<()> {
     let display = display(d);
     let contour = d.stage.menu().unwrap().hit_contour();
