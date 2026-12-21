@@ -1195,6 +1195,11 @@ fn render_and_input_window_bounds_styles_and_hidden_visibility() -> Result<(), E
         // SAFETY: Observe styles and physical bounds of the test's own windows.
         unsafe {
             GetWindowRect(window.0, &mut rect)?;
+            // 首次显示前检查渲染窗的全屏豁免；系统通知状态还受其他进程影响。
+            assert_eq!(
+                GetPropW(window.0, w!("NonRudeHWND")).0 as usize,
+                usize::from(window.0 == app.render_window.0)
+            );
             assert_eq!(
                 GetWindowLongPtrW(window.0, GWL_EXSTYLE) as u32 & style.0,
                 style.0

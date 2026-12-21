@@ -28,6 +28,7 @@ pub(crate) const CHECK_DEVICE: u32 = WM_APP + 5;
 pub(crate) const FOCUS_LOST: u32 = WM_APP + 19;
 pub(crate) const EDITOR_CHANGED: u32 = WM_APP + 22;
 const CLASS: PCWSTR = w!("Island.Blob");
+const NON_RUDE: PCWSTR = w!("NonRudeHWND");
 const BASE: WINDOW_EX_STYLE =
     WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0);
 
@@ -147,6 +148,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 PostQuitMessage(0);
                 LRESULT(0)
             }
+            WM_NCDESTROY => {
+                let _ = RemovePropW(hwnd, NON_RUDE);
+                DefWindowProcW(hwnd, msg, w, l)
+            }
             WM_CAPTURECHANGED | WM_CANCELMODE => {
                 let _ = PostMessageW(
                     Some(hwnd),
@@ -224,6 +229,12 @@ impl Window {
         if style.contains(WS_EX_LAYERED) {
             // SAFETY: The window has WS_EX_LAYERED and is owned by this thread.
             unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)? };
+        }
+        if style.contains(WS_EX_LAYERED | WS_EX_TRANSPARENT) {
+            // 渲染窗覆盖虚拟桌面，首次显示前排除 Shell 的全屏判定，避免系统通知误报 QUNS_BUSY。
+            let enabled = HANDLE(std::ptr::without_provenance_mut(1));
+            // SAFETY: 当前线程持有新建的窗口，属性值仅表示 TRUE，不解引用。
+            unsafe { SetPropW(hwnd, NON_RUDE, Some(enabled))? };
         }
         Ok(window)
     }
