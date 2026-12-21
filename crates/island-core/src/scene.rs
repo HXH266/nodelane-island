@@ -188,6 +188,8 @@ pub struct SceneBlob {
     pub stroke: Color,
     /// Top/bottom opacity of the inset stroke.
     pub stroke_alpha: (f32, f32),
+    /// Straight-alpha capsule backdrop fill. Transparent alphas let the desktop show through.
+    pub fill: Color,
     pub interactive: bool,
     /// Changes when local View content needs repainting, independent of Blob translation.
     pub content_revision: u64,
@@ -238,6 +240,7 @@ pub(crate) struct Body {
     pub presence: Presence,
     pub wait_shape: Option<std::time::Duration>,
     pub stroke: Option<Color>,
+    pub fill: Color,
     pub z: (u8, u64),
     pub bridge_motion: BridgeMotion,
     pub drop_target: bool,
@@ -288,6 +291,7 @@ impl Body {
             presence: Presence::Live,
             wait_shape: None,
             stroke: None,
+            fill: Color::ISLAND_BG,
             z: (0, 0),
             bridge_motion: BridgeMotion::Resting,
             drop_target: false,
@@ -407,6 +411,7 @@ impl Body {
             shadows: shadows(self.shadow.value),
             stroke,
             stroke_alpha,
+            fill: self.fill,
             z: self.z,
             content_revision: self.content_revision,
             interactive: self.presence == Presence::Live && self.hidden.target != 0.,

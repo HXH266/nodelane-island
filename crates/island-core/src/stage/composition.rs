@@ -1,5 +1,10 @@
 use super::*;
 
+/// 任务栏玻璃胶囊的底色：深蓝灰，约 68% 不透明度，在亮色窗口上仍保证白字清晰同时可透出壁纸。
+fn glass_fill() -> Color {
+    Color::rgba(0x0E1420AD)
+}
+
 // Preserve the attachment's near edge while growing or shrinking its silhouette.
 fn at_attachment_edge(mut slot: Rect, expansion: Rect, anchor: Point, side: bool) -> Rect {
     if side {
@@ -54,11 +59,17 @@ impl<M: TextMeasurer> Stage<M> {
         } else {
             Size::default()
         };
+        let bar_height = if self.in_taskbar(owner) {
+            layout::TASKBAR_HEIGHT
+        } else {
+            crate::geometry::MIN_COMPACT.height
+        };
         let key = LayoutKey {
             owner: owner.clone(),
             form,
             omit,
             expanded_limits: [limits.width.to_bits(), limits.height.to_bits()],
+            bar_height: bar_height.to_bits(),
         };
         if let Some(layout) = self.cache.get(&key) {
             return layout.clone();
@@ -95,9 +106,14 @@ impl<M: TextMeasurer> Stage<M> {
                     .filter(|s| &s.owner == owner)
                     .map(|s| &s.item),
             ),
-            Form::Compact(kind, limit) => {
-                layout::compact(v, f32::from_bits(limit), kind, prune, &self.measurer)
-            }
+            Form::Compact(kind, limit) => layout::compact_with_height(
+                v,
+                f32::from_bits(limit),
+                kind,
+                prune,
+                &self.measurer,
+                bar_height,
+            ),
             Form::Minimal => layout::minimal(v, prune, &self.measurer),
             Form::Vertical(limit) => layout::narrow(
                 v,
@@ -274,6 +290,8 @@ impl<M: TextMeasurer> Stage<M> {
             let moving = a == Anchor::Dock && self.dock_drag.is_some();
             let raised = attachment.is_some() || a == Anchor::Dock && self.more_open();
             let taskbar = self.anchor_taskbar(a);
+            // 任务栏贴靠的胶囊与展开体使用圆角矩形和半透明深色玻璃底，让桌面透出来。
+            let glass = taskbar.is_some();
             let mut rect = match (park, taskbar) {
                 (Some(_), Some((side, slot))) => side.in_slot(slot, size),
                 (Some(p), None) => Rect::around(p.center, size),
@@ -333,7 +351,12 @@ impl<M: TextMeasurer> Stage<M> {
                     Target {
                         id: BlobId::Expanded(a),
                         taskbar_slot: None,
-                        radius,
+                        radius: if glass { 18. } else { radius },
+                        fill: if glass {
+                            glass_fill()
+                        } else {
+                            Color::ISLAND_BG
+                        },
                         rect,
                         origin: Some(origin),
                         segments: vec![SegmentPlan {
@@ -376,7 +399,12 @@ impl<M: TextMeasurer> Stage<M> {
                 taskbar_slot: taskbar.map(|(_, slot)| slot),
                 segments,
                 rect,
-                radius: rect.capsule_radius(),
+                radius: if glass { 12. } else { rect.capsule_radius() },
+                fill: if glass {
+                    glass_fill()
+                } else {
+                    Color::ISLAND_BG
+                },
                 origin: None,
                 absorbed,
                 anchor: attachment.is_some(),
@@ -461,6 +489,7 @@ impl<M: TextMeasurer> Stage<M> {
             rect,
             origin: Some(anchor),
             radius: 17.,
+            fill: Color::ISLAND_BG,
             segments: vec![SegmentPlan {
                 accent: self.accent(&owner),
                 owner,
@@ -663,6 +692,7 @@ impl<M: TextMeasurer> Stage<M> {
         b.exponent.target = if expanded && !readout { 3.6 } else { 2. };
         b.z = target.z;
         b.stroke = target.stroke;
+        b.fill = target.fill;
         b.drop_target = !expanded
             && !target.id.more()
             && !target.anchor

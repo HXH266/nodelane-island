@@ -314,6 +314,7 @@ struct LayoutKey {
     form: Form,
     omit: Option<ExpandedSize>,
     expanded_limits: [u32; 2],
+    bar_height: u32,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -427,6 +428,7 @@ struct Target {
     segments: Vec<SegmentPlan>,
     rect: Rect,
     radius: f32,
+    fill: Color,
     /// Screen-space destination inside the anchor, also used for generation.
     origin: Option<Rect>,
     absorbed: bool,

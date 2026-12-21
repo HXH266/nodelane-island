@@ -1576,12 +1576,26 @@ pub enum CompactKind {
 
 /// Expanded is supplied only for an anchor of the same Activity. An empty layout here is
 /// meaningful: the caller uses it to decide whether the anchor can be absorbed.
+/// 任务栏贴靠时的收起胶囊高度（DIP），比桌面胶囊更高，便于放大文字与图标。
+pub(crate) const TASKBAR_HEIGHT: f32 = 46.;
+
 pub fn compact(
     views: &ActivityViews,
     max_width: f32,
     kind: CompactKind,
     anchor: Option<&Layout>,
     text: &dyn TextMeasurer,
+) -> Layout {
+    compact_with_height(views, max_width, kind, anchor, text, MIN_COMPACT.height)
+}
+
+pub fn compact_with_height(
+    views: &ActivityViews,
+    max_width: f32,
+    kind: CompactKind,
+    anchor: Option<&Layout>,
+    text: &dyn TextMeasurer,
+    bar_height: f32,
 ) -> Layout {
     let mut m = Measure::new(text, None, anchor);
     let leading = m.root(views.compact_leading.as_ref(), Slot::CompactLeading, 132.);
@@ -1602,9 +1616,10 @@ pub fn compact(
         .as_ref()
         .or(leading.as_ref())
         .map_or(12., |n| edge_padding(n, false));
-    let (left, right, gap, min, max, height) = match kind {
+    let (left, right, gap, min, max, height, slot_h) = match kind {
         CompactKind::Single => {
-            let height = MIN_COMPACT.height;
+            let height = bar_height.max(MIN_COMPACT.height);
+            let slot_h = (height - 10.).max(24.);
             let min = if anchor.is_some() || fit {
                 height
             } else if leading.is_none() && trailing.is_none() {
@@ -1612,16 +1627,21 @@ pub fn compact(
             } else {
                 MIN_COMPACT.width
             };
-            (left, right, 20., min, max_width.min(320.), height)
+            (left, right, 20., min, max_width.min(320.), height, slot_h)
         }
-        CompactKind::Segment { first, last } => (
-            if first && left == 6. { 2. } else { 8. },
-            if last && right == 6. { 2. } else { 8. },
-            6.,
-            26.,
-            max_width,
-            26.,
-        ),
+        CompactKind::Segment { first, last } => {
+            let height = (bar_height - 8.).max(26.);
+            let slot_h = (height - 2.).max(24.);
+            (
+                if first && left == 6. { 2. } else { 8. },
+                if last && right == 6. { 2. } else { 8. },
+                6.,
+                26.,
+                max_width,
+                height,
+                slot_h,
+            )
+        }
     };
     let gap = if leading.is_some() && trailing.is_some() {
         gap
@@ -1651,13 +1671,23 @@ pub fn compact(
     let tw = slot_w(rw, lw);
     m.slot(
         leading,
-        Rect::new(left + inset, (height - 24.) * 0.5, slot_w(lw, rw), 24.),
+        Rect::new(
+            left + inset,
+            (height - slot_h) * 0.5,
+            slot_w(lw, rw),
+            slot_h,
+        ),
         Align::Start,
         &mut out,
     );
     m.slot(
         trailing,
-        Rect::new(width - right - tw - inset, (height - 24.) * 0.5, tw, 24.),
+        Rect::new(
+            width - right - tw - inset,
+            (height - slot_h) * 0.5,
+            tw,
+            slot_h,
+        ),
         Align::End,
         &mut out,
     );

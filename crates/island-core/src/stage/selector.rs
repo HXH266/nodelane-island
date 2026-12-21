@@ -164,6 +164,7 @@ impl<M: TextMeasurer> Stage<M> {
                 segments,
                 rect,
                 radius: size.height * 0.5,
+                fill: Color::ISLAND_BG,
                 origin: Some(origin),
                 absorbed: false,
                 anchor: false,

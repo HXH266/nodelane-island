@@ -173,12 +173,25 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     /// Rects are local to the capsule center. Pure translation never relays out the ink.
+    pub(super) fn in_taskbar(&self, owner: &Owner) -> bool {
+        let anchor = match owner {
+            Owner::Activity(id) => self.anchor_for(id),
+            _ => None,
+        };
+        anchor.is_some_and(|anchor| self.anchor_taskbar(anchor).is_some())
+    }
+
     pub(super) fn capsule(
         &mut self,
         anchor: Anchor,
         mut owners: Vec<Owner>,
         expanded: Option<(&Owner, ExpandedSize)>,
     ) -> (Vec<SegmentPlan>, Size) {
+        let bar_height = if self.anchor_taskbar(anchor).is_some() {
+            layout::TASKBAR_HEIGHT
+        } else {
+            crate::geometry::MIN_COMPACT.height
+        };
         let viewport = self.anchor_viewport(anchor);
         let work = viewport.work;
         let edge = self.edge(anchor);
@@ -233,6 +246,7 @@ impl<M: TextMeasurer> Stage<M> {
                 budget.limit,
                 selector.map(|_| anchor),
                 minimal,
+                bar_height,
             )
         } else {
             let peek = self.peek_origin.filter(|_| {
@@ -271,7 +285,7 @@ impl<M: TextMeasurer> Stage<M> {
             if side {
                 return self.vertical_capsule(plans, expanded);
             }
-            self.horizontal_capsule(plans, expanded, pointed, budget.limit)
+            self.horizontal_capsule(plans, expanded, pointed, budget.limit, bar_height)
         }
     }
 
@@ -307,6 +321,7 @@ impl<M: TextMeasurer> Stage<M> {
         budget: f32,
         selector: Option<Anchor>,
         minimal: bool,
+        bar_height: f32,
     ) -> (Vec<SegmentPlan>, Size) {
         let entry = selector.map(|a| self.segment_plan(Owner::Overflow(a), Form::Selector));
         let form = if minimal {
@@ -321,17 +336,23 @@ impl<M: TextMeasurer> Stage<M> {
             p.layout = self.layout(&p.owner, p.form, Some(tier));
         }
         let size = p.layout.size;
+        let slot_h = (bar_height - 10.).max(24.);
         if let Some(mut entry) = entry {
             let width = size.width + 4. + entry.layout.size.width;
             // 正文与入口的热区同高，两侧端盖各留 4 DIP，正文内容仍按单项居中。
-            p.rect = Rect::new(4. - width * 0.5, -13., size.width - 8., 26.);
-            entry.rect = Rect::new(p.rect.right() + 4., -13., entry.layout.size.width, 26.);
-            return (vec![p, entry], Size::new(width, MIN_COMPACT.height));
+            p.rect = Rect::new(4. - width * 0.5, -slot_h * 0.5, size.width - 8., slot_h);
+            entry.rect = Rect::new(
+                p.rect.right() + 4.,
+                -slot_h * 0.5,
+                entry.layout.size.width,
+                slot_h,
+            );
+            return (vec![p, entry], Size::new(width, bar_height));
         }
         p.rect = Rect::around(Point::default(), size);
         // 预览只展示一个同舱单元，仍保留胶囊两侧各 4 DIP 的外缘。
         let capsule = if self.preview == Some(Presentation::Minimal) {
-            Size::new(size.width + 8., MIN_COMPACT.height)
+            Size::new(size.width + 8., bar_height)
         } else {
             size
         };
@@ -344,6 +365,7 @@ impl<M: TextMeasurer> Stage<M> {
         expanded: Option<(&Owner, ExpandedSize)>,
         peek: Option<(PeekOrigin, Owner)>,
         budget: f32,
+        bar_height: f32,
     ) -> (Vec<SegmentPlan>, Size) {
         if plans.is_empty() {
             return (plans, IDLE_SIZE);
@@ -381,13 +403,16 @@ impl<M: TextMeasurer> Stage<M> {
         let mut visible = false;
         for (i, p) in plans.iter_mut().enumerate() {
             let w = p.layout.size.width;
+            // 精简单元保持 26 DIP 内容高度并在更高的任务栏胶囊内垂直居中。
+            let h = p.layout.size.height.max(26.);
+            let top = -h * 0.5;
             if w == 0. {
                 let seam = x + if visible && last.is_some_and(|last| i < last) {
                     2.
                 } else {
                     0.
                 };
-                p.rect = Rect::new(seam, -13., 0., 26.);
+                p.rect = Rect::new(seam, top, 0., h);
                 continue;
             }
             if visible {
@@ -406,14 +431,14 @@ impl<M: TextMeasurer> Stage<M> {
                 } else {
                     (origin.center_x - w * 0.5 - x).clamp(0., slack)
                 };
-                p.rect = Rect::new(x + left, -13., w, 26.);
+                p.rect = Rect::new(x + left, top, w, h);
                 x += slack + w;
             } else {
-                p.rect = Rect::new(x, -13., w, 26.);
+                p.rect = Rect::new(x, top, w, h);
                 x += w;
             }
         }
-        (plans, Size::new(width, MIN_COMPACT.height))
+        (plans, Size::new(width, bar_height))
     }
 
     fn omit_migrated(&mut self, p: &mut SegmentPlan, tier: ExpandedSize) {

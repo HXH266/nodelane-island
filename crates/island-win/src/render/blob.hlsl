@@ -6,6 +6,7 @@ struct Blob {
     float bottom, key_y, key_sigma, key_alpha;
     float contact_y, contact_sigma, contact_alpha;
     uint background;
+    float4 fill;                 // Straight-alpha capsule backdrop color.
 };
 struct Coupling { uint a, b; float k; uint layer; };
 cbuffer Scene : register(b0) {
@@ -69,16 +70,20 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
         return content.Load(int4(position.xy, 0, 0)) * blobs[0].opacity;
     }
     float3 distances[8], strokes[8];
+    float strokes_a[8];
     float opacities[8];
     float4 result = 0;
     [loop] for (uint group=0; group<groups; ++group) {
         float nearest=1e20, opacity=0, base=0, shade=0;
         float3 stroke=0, field=0;
+        float stroke_a=0, decor_a=0;
         float3 decor=0;
         float occupied=0;
+        float4 gfill=float4(0,0,0,1);
         [loop] for (uint i=0; i<count; ++i) {
             Blob b = blobs[i];
             if (b.layer != group) continue;
+            gfill = b.fill;
             float2 p = position.xy - b.center;
             float edge = i == flat_slot ? flat_edge : 0;
             float3 d = contour(p,b,edge);
@@ -93,7 +98,9 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
                     float4 bg = content.Load(int4(position.xy, b.background, 0));
                     // 各画布已有动效透明度，多层叠加后仍不能超出底面的预乘上限。
                     float mask = coverage(local_d + 1) * min(1, b.opacity / max(bg.a, 1e-4));
-                    decor = bg.rgb*mask + decor*(1-individual);
+                    float bg_a = bg.a * mask;
+                    decor = bg.rgb * mask + decor * (1 - bg_a);
+                    decor_a = bg_a + decor_a * (1 - bg_a);
                 }
             }
             base = individual + base*(1-individual);
@@ -103,13 +110,17 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
             shade = s + shade*(1-s);
             float t = saturate(0.5 + p.y / max(2*b.half_size.y,1e-4));
             strokes[i] = b.stroke.rgb * lerp(b.stroke.a,b.bottom,t) * b.opacity;
+            float sa = lerp(b.stroke.a,b.bottom,t) * b.opacity;
             // 贴合处不留亮线，侧边和朝向工作区的圆角仍保留内描边。
-            strokes[i] *= 1 - saturate(edge * (b.half_size.x < b.half_size.y ? d.y : d.z));
+            float keep = 1 - saturate(edge * (b.half_size.x < b.half_size.y ? d.y : d.z));
+            strokes[i] *= keep;
+            strokes_a[i] = sa * keep;
             opacities[i] = b.opacity;
             if (d.x <= nearest) {
                 nearest = d.x;
                 field = d;
                 stroke = strokes[i];
+                stroke_a = strokes_a[i];
                 opacity = b.opacity;
             }
         }
@@ -120,8 +131,10 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
                 float h = e.k <= 1e-4 ? step(a.x,b.x) : saturate(0.5+0.5*(b.x-a.x)/e.k);
                 field = bridge(a,b,e.k,h);
                 stroke = lerp(strokes[e.b],strokes[e.a],h);
+                stroke_a = lerp(strokes_a[e.b],strokes_a[e.a],h);
                 opacity = lerp(opacities[e.b],opacities[e.a],h);
                 strokes[e.b]=stroke;
+                strokes_a[e.b]=stroke_a;
                 opacities[e.b]=opacity;
                 distances[e.b] = field;
             }
@@ -130,11 +143,22 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
         float cover = coverage(d);
         float fill = max(base,cover*opacity);
         float4 ink = content.Load(int4(position.xy,group,0));
-        float rim = cover-coverage(d+1);
+        float rim = saturate(cover - coverage(d+1));
         // 内容已带自身动效的透明度，包括锚点被吸收时的淡出。
-        float ink_a = ink.a*cover;
-        float3 surface = stroke*rim + decor*(1-occupied);
-        float4 layer = float4(ink.rgb*cover + surface*(1-ink_a), ink_a + fill*(1-ink_a));
+        float ink_a = ink.a * cover;
+        float3 ink_rgb = ink.rgb * cover;
+        // 半透明底色位于插件背景与内描边下方，未覆盖处透出桌面。
+        float occ = 1 - occupied;
+        float d_a = decor_a * occ;
+        float3 d_rgb = decor * occ;
+        float fill_a = fill * gfill.a;
+        float3 fill_rgb = gfill.rgb * fill_a;
+        float3 surface_rgb = d_rgb + fill_rgb * (1 - d_a);
+        float surface_a = d_a + fill_a * (1 - d_a);
+        float sa = stroke_a * rim;
+        float3 body_rgb = stroke * rim + surface_rgb * (1 - sa);
+        float body_a = sa + surface_a * (1 - sa);
+        float4 layer = float4(ink_rgb + body_rgb * (1 - ink_a), ink_a + body_a * (1 - ink_a));
         layer.a += shade*(1-layer.a);
         result = layer + result*(1-layer.a);
     }

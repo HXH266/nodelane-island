@@ -34,6 +34,7 @@ pub(super) struct Blob {
     key: [f32; 3],
     contact: [f32; 3],
     pub background: u32,
+    fill: [f32; 4],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -67,7 +68,7 @@ pub(super) struct Constants {
     pub blobs: [Blob; MAX_CLUSTER_BLOBS],
     edges: [Edge; MAX_CLUSTER_BLOBS - 1],
 }
-const _: () = assert!(size_of::<Constants>() == 32 + 8 * 80 + 7 * 16);
+const _: () = assert!(size_of::<Constants>() == 32 + 8 * 96 + 7 * 16);
 
 impl Constants {
     pub fn from_cluster(
@@ -139,6 +140,12 @@ impl Constants {
                 key: shadow(b.shadows.key),
                 contact: shadow(b.shadows.contact),
                 background,
+                fill: [
+                    f32::from(b.fill.r) / 255.,
+                    f32::from(b.fill.g) / 255.,
+                    f32::from(b.fill.b) / 255.,
+                    f32::from(b.fill.a) / 255.,
+                ],
             };
         }
         for (slot, e) in result.edges.iter_mut().zip(c.folds()) {

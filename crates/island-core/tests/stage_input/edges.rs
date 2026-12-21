@@ -379,7 +379,8 @@ fn taskbar_allows_one_capsule_per_side_and_merges_only_at_the_pointer() {
     assert!(!parked(&h, "waiting"));
     let waiting = h.center(h.anchor("waiting"));
     let contour = |name| h.blob(&BlobId::Anchor(h.anchor(name))).contour;
-    near(contour_gap(contour("first"), contour("waiting")), 16.);
+    // 任务栏胶囊更高（46 DIP），与普通停靠胶囊相邻时的轮廓净距相应变小。
+    near(contour_gap(contour("first"), contour("waiting")), 12.27);
     h.begin_drag(h.anchor("first"), Point::new(300., 300.));
     h.input(Input::Key(NavigationKey::Escape));
     assert!(parked(&h, "first") && !parked(&h, "waiting"));
@@ -632,7 +633,7 @@ fn taskbar_wheel_and_auto_hide_keep_every_frame_inside_the_hit_slot() {
         near(h.blob(&DOCK).contour.rect().width, 64.);
         h.input(Input::Move(h.center(Anchor::Dock)));
         check(&mut h, 210);
-        near(h.blob(&DOCK).contour.rect().height, 34.);
+        near(h.blob(&DOCK).contour.rect().height, 46.);
         h.input(Input::AutoHideDock(false));
         assert_eq!(h.ticks(60), 0);
     }

@@ -171,6 +171,7 @@ impl<M: TextMeasurer> Stage<M> {
             taskbar_slot: None,
             id,
             radius,
+            fill: Color::ISLAND_BG,
             rect,
             origin: Some(start),
             segments: vec![SegmentPlan {
