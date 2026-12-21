@@ -22,7 +22,7 @@ pub(super) fn scan(
         if let Some(local) = plugins.remove(&record.id) {
             rejected.push(duplicate(local, &source));
         }
-        let mut spec = match entry(root, release, &source) {
+        let mut spec = match entry(release, &source) {
             Ok(spec) => spec,
             Err(error) => {
                 rejected.push(error);
@@ -40,9 +40,9 @@ pub(super) fn scan(
     Ok(())
 }
 
-fn entry(root: &Path, release: &Release, source: &Path) -> Result<PluginSpec, RejectedEntry> {
+fn entry(release: &Release, source: &Path) -> Result<PluginSpec, RejectedEntry> {
     let invalid = |error: io::Error| RejectedEntry::new(source, error.into());
-    managed::check_source(root, &release.id, source).map_err(invalid)?;
+    managed::plain(source).map_err(invalid)?;
     let script = read_source(source).map_err(invalid)?;
     let origin = Credentials::managed_origin(&release.key).map_err(invalid)?;
     let spec = header::parse(source, Some(origin), script.into(), true)

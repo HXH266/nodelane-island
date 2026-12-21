@@ -97,11 +97,7 @@ pub fn install(
     {
         return Err(io::Error::other("安装记录已变化，请刷新"));
     }
-    fs::create_dir_all(root)?;
-    plain(root)?;
-    let dir = folder(root, &release.id);
-    fs::create_dir_all(&dir)?;
-    plain(&dir)?;
+    fs::create_dir_all(folder(root, &release.id))?;
     // 解包完成前记录仍指向旧目录。异常退出遗留的半包绝不复用。
     let mut revision = record.revision;
     let destination = loop {
@@ -116,7 +112,6 @@ pub fn install(
     // 只有索引原子替换成功才算安装完成；Lua 运行结果只进入诊断。
     (|| {
         extract(&destination)?;
-        plain(&destination)?;
         plain(&destination.join("init.lua"))?;
         record.retire();
         record.revision = revision;
@@ -168,7 +163,7 @@ fn validate(release: &Release, id: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn plain(path: &Path) -> io::Result<()> {
+pub(crate) fn plain(path: &Path) -> io::Result<()> {
     if fs::symlink_metadata(path)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
         return Err(invalid());
     }
@@ -190,10 +185,7 @@ fn version_dir(root: &Path, release: &Release, revision: u64) -> PathBuf {
 
 fn read(root: &Path) -> io::Result<Index> {
     let path = index_path(root);
-    let text = match plain(root)
-        .and_then(|()| plain(&path))
-        .and_then(|()| fs::read_to_string(&path))
-    {
+    let text = match plain(&path).and_then(|()| fs::read_to_string(&path)) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Index::default()),
         Err(e) => return Err(e),
@@ -268,12 +260,6 @@ impl Record {
     }
 }
 
-pub(crate) fn check_source(root: &Path, id: &str, path: &Path) -> io::Result<()> {
-    plain(&folder(root, id))?;
-    plain(path.parent().ok_or_else(invalid)?)?;
-    plain(path)
-}
-
 pub(crate) fn is_current(root: &Path, spec: &crate::PluginSpec) -> io::Result<bool> {
     Ok(read(root)?
         .records
@@ -300,6 +286,7 @@ pub(crate) fn cleanup(root: &Path, live: &[crate::PluginSpec]) -> io::Result<()>
     for record in index.records.values_mut() {
         let dir = folder(root, &record.id);
         let count = record.retired.len();
+        // 可以安装到用户链接的插件目录，但不沿可能已改指的链接递归删除旧版。
         if count == 0 || plain(&dir).is_err() {
             continue;
         }

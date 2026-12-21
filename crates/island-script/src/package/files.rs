@@ -106,7 +106,7 @@ pub fn lock_directory(path: &Path, publishing: bool) -> Result<File, Error> {
     Ok(file)
 }
 
-/// 安装与更新目标的任何一级都不能是目录联接。
+/// ZIP 版更新会替换现有程序文件，程序路径的任何一级都不能是目录联接。
 pub fn lock_destination(dest: &Path, publishing: bool) -> Result<File, Error> {
     for parent in dest.ancestors().skip(1) {
         if reparse(&fs::symlink_metadata(parent)?) {
@@ -283,8 +283,9 @@ pub(super) fn collect(input: &Path) -> Result<(Files, PathBuf), Error> {
 }
 
 pub(super) fn install(files: Files, dest: &Path) -> Result<(), Error> {
-    let dest = absolute(dest)?;
-    let _root = lock_destination(&dest, false)?;
+    // 用户可通过目录联接或符号链接迁移插件。只解析一次，后续写入都使用锁定的实际目录。
+    let dest = dest.canonicalize()?;
+    let _root = directory(&dest)?;
     if fs::read_dir(&dest)?.next().transpose()?.is_some() {
         return Err(Error::Invalid("安装目录必须为空"));
     }

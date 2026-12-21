@@ -514,19 +514,24 @@ fn rejects_links_duplicate_names_zip_header_disagreement_and_expansion_limits() 
 }
 
 #[test]
-fn refuses_a_windows_junction_as_the_install_directory_or_its_parent() {
+fn extracts_through_a_directory_link_at_or_above_the_install_directory() {
     let f = Fixture::new();
-    fs::create_dir_all(f.dir.join("real/staging")).unwrap();
     let result = std::process::Command::new("cmd.exe")
         .current_dir(&f.dir)
-        .args(["/d", "/c", "mklink", "/j", "junction", "real"])
+        .args(["/d", "/c", "mklink", "/j", "junction", "plugins"])
         .output()
         .unwrap();
     assert!(result.status.success());
     let (bytes, v) = signed(&zip(&[("init.lua", SOURCE.as_bytes())]));
-    assert!(extract(&bytes, &v, &f.dir.join("junction/staging")).is_err());
-    fs::remove_dir(f.dir.join("real/staging")).unwrap();
-    assert!(extract(&bytes, &v, &f.dir.join("junction")).is_err());
-    assert_eq!(fs::read_dir(f.dir.join("real")).unwrap().count(), 0);
-    fs::remove_dir(f.dir.join("junction")).unwrap();
+    let link = f.dir.join("junction");
+    let real = f.dir.join("plugins");
+    extract(&bytes, &v, &link).unwrap();
+    assert_eq!(fs::read_to_string(real.join("init.lua")).unwrap(), SOURCE);
+    assert!(extract(&bytes, &v, &link).is_err());
+
+    let staging = link.join("staging");
+    fs::create_dir(&staging).unwrap();
+    extract(&bytes, &v, &staging).unwrap();
+    let init = real.join("staging/init.lua");
+    assert_eq!(fs::read_to_string(init).unwrap(), SOURCE);
 }

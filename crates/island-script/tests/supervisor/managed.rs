@@ -68,6 +68,65 @@ fn blocked(event: HANDLE) -> String {
 }
 
 #[test]
+fn directory_symlinks_allow_install_and_hot_reload() -> io::Result<()> {
+    use std::os::windows::fs::symlink_dir;
+    use windows::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Temp::new();
+    let root = fixture.0.join("packages");
+    let data = fixture.0.join("data");
+    let versions = fixture.0.join("versions");
+    fs::create_dir(&data)?;
+    fs::create_dir(&versions)?;
+    if let Err(error) = symlink_dir(&data, &root) {
+        // 未启用开发者模式的普通账户可能没有创建符号链接的权限。
+        if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD.0 as i32) {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    symlink_dir(&versions, data.join("p-demo"))?;
+    let a = release("demo", 1);
+    let b = release("demo", 2);
+    install(&root, &a, Mode::Manual, "island.activity {priority=11}");
+    let rt = Runtime::open(&fixture.0);
+    running(&rt, &root, &a, 11);
+    install(&root, &b, Mode::Update(&a), "island.activity {priority=22}");
+    rt.host.as_ref().unwrap().refresh_preferences();
+    running(&rt, &root, &b, 22);
+    rt.wait_for_scan();
+    assert_eq!(record(&data).current, Some(b));
+    assert!(versions.join("v1.0.0-1/init.lua").is_file());
+    assert!(versions.join("v2.0.0-2/init.lua").is_file());
+    Ok(())
+}
+
+#[test]
+fn redirected_uninstall_does_not_delete_another_plugins_version() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Temp::new();
+    let root = fixture.0.join("packages");
+    let body = "island.activity {priority=11}";
+    for id in ["a", "b"] {
+        install(&root, &release(id, 1), Mode::Manual, body);
+    }
+    // 两个插件的版本目录同名，卸载前 p-a 被重新指向 p-b。
+    fs::rename(root.join("p-a"), fixture.0.join("old")).unwrap();
+    let link = std::process::Command::new("cmd.exe")
+        .current_dir(&root)
+        .args(["/d", "/c", "mklink", "/j", "p-a", "p-b"])
+        .output()
+        .unwrap();
+    assert!(link.status.success());
+    assert!(uninstall(&root, "a").unwrap());
+    let rt = Runtime::open(&fixture.0);
+    rt.until(|i| upsert(i, "b", 11));
+    rt.wait_for_scan();
+    assert!(root.join("p-b/v1.0.0-1/init.lua").is_file());
+}
+
+#[test]
 fn hot_reload_uses_the_installed_version_and_credentials_follow_the_key_across_sources() {
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Temp::new();
