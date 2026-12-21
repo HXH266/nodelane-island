@@ -22,7 +22,7 @@ plugin_sources = [{name="官方源", url="https://island.nodelane.net/v3/index.j
 
 ### 发现分类与计数
 
-「发现」默认选中「全部」，切源时重置。客户端固定提供 **消息、效率、系统、影音、生活、开发、AI、网络、设备、财经、游戏、资讯**。分类只匹配 [Header](../plugin-api/header.md) 的 `@tags` 中与分类同名的完整标签。未声明分类的插件仅在「全部」中显示。
+「发现」默认选中「全部」，切源时重置。[商店分类](plugin-publishing.md#打包与发布)只匹配 [Header](../plugin-api/header.md) 的 `@tags` 中与分类同名的完整标签。未声明分类的插件仅在「全部」中显示。
 
 分页时仅单源「全部」显示 [NuGet V3](https://learn.microsoft.com/nuget/api/search-query-service-resource) 的 `totalHits`，如「已显示 20 / 21」。多源、分类或离线时只数已显示的卡片；全部加载成功后显示去重总数。
 

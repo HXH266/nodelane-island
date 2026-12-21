@@ -2,6 +2,8 @@
 
 ## 打包与发布
 
+首发和更新时，`@tags` 必须从以下 12 个商店分类中**至少选一个**：消息、效率、系统、影音、生活、开发、AI、网络、设备、财经、游戏、资讯。
+
 **仓库插件**：按 `island-plugins` 的 [docs/guide/publish.md](https://github.com/Wy2926/nodelane-island-plugin/blob/main/docs/guide/publish.md) 执行，提交 `packages/` 中联测通过的原包。
 
 ### 开发者平台提审
@@ -80,7 +82,7 @@ CLI 从 [Header](../plugin-api/header.md) 生成 [`.nuspec`](https://learn.micro
 | `@author` | `authors` | 可选署名，缺省时仅为 NuGet 填入「未署名」。官方插件使用 `@author NodeLane`，所有作者适用相同的[验签和选版规则](updates-and-store.md#签名与凭据) |
 | `@api`、可选 `@min_host` | 签名清单 | 内核 API 主版本、最低宿主版本（三段非负整数） |
 | `@icon` | 签名清单 | 可选的插件图标 |
-| `@tags` | `tags` | 可选，空格分隔；CLI 自动加入检索标签 `island` |
+| `@tags` | `tags` | [发布时必填](#打包与发布)，用空格分隔，可追加自定义标签。CLI 自动加入的 `island` 仅用于检索 |
 | `@license` | `license type="expression"` | 可选，SPDX 许可表达式 |
 | `@source` | `repository` | 可选，HTTPS 仓库链接 |
 | `quota.store/README.md`、`quota.store/icon.png` | `readme`、`icon` | 分别指向包内 `store/README.md`、`store/icon.png` |
