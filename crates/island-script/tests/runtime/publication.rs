@@ -335,6 +335,45 @@ fn chip_fits_measured_content_and_keeps_its_label_when_the_icon_appears() {
 }
 
 #[test]
+fn capsule_background_publishes_with_activities_alerts_and_transients() {
+    let f = Fixture::new();
+    f.plugin(
+        "sky",
+        r#"
+        local ui = island.ui
+        local sky = ui.canvas(1, 1, function(g) g:rect(0, 0, 1, 1) end, {key="sky"})
+        local view = {compact={leading=ui.text("compact")}, background=sky,
+                      expanded={center=ui.text("expanded")}}
+        island.activity {id="a", view=function() return view end}
+        island.alert {id="b", view=view}
+        island.transient {view=view}
+        for _, bad in ipairs {
+            ui.text("x"), ui.canvas(1, 1, function() end),
+            ui.canvas(1, 1, function(g) g:rect(0, 0, 1, 1) end, {on_hover=function() end}),
+        } do
+            local invalid = {compact={leading=ui.text("compact")}, background=bad,
+                             expanded={center=ui.text("expanded")}}
+            assert(not pcall(island.activity, {view=function() return invalid end}))
+            assert(not pcall(island.alert, {view=invalid}))
+            assert(not pcall(island.transient, {view=invalid}))
+        end
+    "#,
+    );
+    let host = f.start();
+    for views in [
+        &activity(&host).views,
+        &alert(&host).views,
+        &transient(&host).views,
+    ] {
+        assert!(matches!(
+            views.background.as_ref().map(|v| &v.kind),
+            Some(ViewKind::Canvas(c)) if c.width == 1. && c.height == 1.
+        ));
+    }
+    assert!(host.try_recv().is_none());
+}
+
+#[test]
 fn alert_view_tables_publish_and_update_in_place_and_replacement_retires_old_handle() {
     let f = Fixture::new();
     f.plugin("messages", r##"

@@ -119,10 +119,17 @@ pub enum Slot {
     Center,
     Trailing,
     Bottom,
+    /// 展开体全幅背景。
     Background,
+    /// 胶囊主体背景，铺满 Activity 所在胶囊。
+    CapsuleBackground,
 }
 
 impl Slot {
+    pub fn is_background(self) -> bool {
+        matches!(self, Self::Background | Self::CapsuleBackground)
+    }
+
     /// 未声明 size 时的图像设计尺寸；插件线程据此换算静态滤镜的 DIP，不追随动画重采样。
     pub fn image_size(self, tier: ExpandedSize) -> Size {
         match self {
@@ -130,6 +137,8 @@ impl Slot {
                 let (w, h, _) = tier.dimensions(f32::MAX);
                 Size::new(w, h)
             }
+            // 胶囊横排最高 480 DIP、高 34 DIP；竖排由 draw 时按实时轮廓缩放。
+            Self::CapsuleBackground => Size::new(480., MIN_COMPACT.height),
             Self::Minimal => square(22.),
             Self::Leading | Self::Center | Self::Trailing | Self::Bottom => {
                 square(tier_metrics(tier).row)
@@ -143,7 +152,8 @@ impl Slot {
             Slot::CompactLeading
             | Slot::CompactTrailing
             | Slot::CompactVertical
-            | Slot::Overflow => Presentation::Compact,
+            | Slot::Overflow
+            | Slot::CapsuleBackground => Presentation::Compact,
             Slot::Minimal => Presentation::Minimal,
             Slot::Leading | Slot::Center | Slot::Trailing | Slot::Bottom | Slot::Background => {
                 Presentation::Expanded
@@ -172,8 +182,10 @@ impl ViewPath {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Identity {
     Key(Key),
-    /// 背景在各次更新间续接，但不能迁走锚点的同名元素。
+    /// 全幅背景在各次更新间续接，但不能迁走锚点的同名元素。
     Background(Key),
+    /// 胶囊主体背景与全幅背景分开续接，同一份 View 可同时用于两者。
+    CapsuleBackground(Key),
     /// 未指定 Key 的后代按相对路径随最近的带 Key 容器迁移。
     Child(Key, Arc<[usize]>),
     /// 分段选择按组和选项的 Key 路由，不能与作者的普通按钮 Key 碰撞。
@@ -400,7 +412,7 @@ pub struct Layout {
 }
 impl Layout {
     pub fn has_elements(&self) -> bool {
-        !self.primitives.is_empty()
+        self.primitives.iter().any(|p| !p.path.slot.is_background())
     }
     pub fn buttons(&self) -> impl Iterator<Item = &Primitive> {
         self.primitives.iter().filter(|p| p.paint.button())
@@ -762,10 +774,10 @@ impl<'a> Measure<'a> {
                     self.reserve_descendants(view);
                     return None;
                 }
-                Some(if slot == Slot::Background {
-                    Identity::Background(key.clone())
-                } else {
-                    Identity::Key(key.clone())
+                Some(match slot {
+                    Slot::Background => Identity::Background(key.clone()),
+                    Slot::CapsuleBackground => Identity::CapsuleBackground(key.clone()),
+                    _ => Identity::Key(key.clone()),
                 })
             }
             Some(_) => None,
@@ -1082,7 +1094,7 @@ impl<'a> Measure<'a> {
                 let space = StackSpace::new(&n.children, axis, length, s.spacing);
                 let mut pos = 0.;
                 for c in &n.children {
-                    let child_rect = if n.path.slot == Slot::Background {
+                    let child_rect = if n.path.slot.is_background() {
                         rect
                     } else if matches!(axis, Axis::Overlay) {
                         aligned(c, rect, s.align, s.align)
@@ -1210,8 +1222,8 @@ impl<'a> Measure<'a> {
                     cells: cells.into(),
                 })
             }
-            // 全幅背景按原图比例铺满实时轮廓；只由展开体内轮廓裁剪，不再叠加图片圆角。
-            ViewKind::Image(i) if n.path.slot == Slot::Background => {
+            // 背景按原图比例铺满实时轮廓；只由所属 Blob 内轮廓裁剪，不再叠加图片圆角。
+            ViewKind::Image(i) if n.path.slot.is_background() => {
                 Paint::Image(i.source.clone(), ImageFit::Cover)
             }
             ViewKind::Image(i) => {
@@ -1626,6 +1638,16 @@ pub fn compact(
     };
     let slot_w = |w: f32, other: f32| w.min((room - other.min(room * 0.5)).max(0.));
     let mut out = blank(Size::new(width, height), height * 0.5);
+    // 背景先于正文写入；用独立的 Key 作用域，允许与正文复用同名 Key。
+    let content_seen = std::mem::take(&mut m.seen);
+    if let Some(layer) = m.root(
+        views.background.as_ref().filter(|v| v.is_background()),
+        Slot::CapsuleBackground,
+        width,
+    ) {
+        m.draw(&layer, Rect::new(0., 0., width, height), 1., None, &mut out);
+    }
+    m.seen = content_seen;
     let tw = slot_w(rw, lw);
     m.slot(
         leading,
@@ -1651,6 +1673,7 @@ pub fn compact(
 
 // 竖排和 Minimal 共用 22 DIP 内容宽度，只有竖排允许按内容增高。
 pub(crate) fn narrow(
+    views: &ActivityViews,
     view: Option<&View>,
     slot: Slot,
     max_height: f32,
@@ -1663,6 +1686,15 @@ pub(crate) fn narrow(
         .as_ref()
         .map_or(26., |n| (n.max.height + 4.).clamp(26., max_height));
     let mut out = blank(Size::new(26., height), 13.);
+    let content_seen = std::mem::take(&mut m.seen);
+    if let Some(layer) = m.root(
+        views.background.as_ref().filter(|v| v.is_background()),
+        Slot::CapsuleBackground,
+        26.,
+    ) {
+        m.draw(&layer, Rect::new(0., 0., 26., height), 1., None, &mut out);
+    }
+    m.seen = content_seen;
     m.slot(
         node,
         Rect::new(2., 2., 22., height - 4.),
@@ -1673,7 +1705,14 @@ pub(crate) fn narrow(
 }
 
 pub fn minimal(views: &ActivityViews, anchor: Option<&Layout>, text: &dyn TextMeasurer) -> Layout {
-    narrow(views.minimal.as_ref(), Slot::Minimal, 26., anchor, text)
+    narrow(
+        views,
+        views.minimal.as_ref(),
+        Slot::Minimal,
+        26.,
+        anchor,
+        text,
+    )
 }
 
 pub(crate) fn more(text: &dyn TextMeasurer) -> Layout {

@@ -18,7 +18,8 @@ impl SegmentPlan {
 // 空画布和定宽空文本也会生成图元，不能把单元换成空白热区。
 fn visible(layout: &Layout) -> bool {
     layout.primitives.iter().any(|p| {
-        p.opacity > 0.
+        !p.path.slot.is_background()
+            && p.opacity > 0.
             && p.rect.width > 0.
             && p.rect.height > 0.
             && match &p.paint {

@@ -628,6 +628,7 @@ record!(
     compact_vertical,
     plugin_icon,
     minimal,
+    background,
     expanded
 );
 record!(Size, width, height);

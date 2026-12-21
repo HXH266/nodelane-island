@@ -520,11 +520,7 @@ impl Snapshot {
                 register(*generation, Action::Slider, 2)?;
             }
             Kind::Built(ViewKind::Canvas(c))
-                if visible
-                    && slot != Slot::Background
-                    && c.hover
-                    && c.width > 0.
-                    && c.height > 0. =>
+                if visible && !slot.is_background() && c.hover && c.width > 0. && c.height > 0. =>
             {
                 register(c.generation, Action::CanvasHover, 2)?;
             }
@@ -742,7 +738,7 @@ pub(crate) fn views(table: Table) -> Result<(ActivityViews, Actions)> {
     tree.keys.clear();
     let compact_vertical = tree.slot(&compact, "vertical", Slot::CompactVertical)?;
     tree.keys.clear();
-    let minimal = tree.slot(&Options(Some(table)), "minimal", Slot::Minimal)?;
+    let minimal = tree.slot(&Options(Some(table.clone())), "minimal", Slot::Minimal)?;
     tree.keys.clear();
     tree.actions.expanded_size = match expanded.get::<String>("size")?.as_deref() {
         None | Some("m") => ExpandedSize::M,
@@ -755,6 +751,17 @@ pub(crate) fn views(table: Table) -> Result<(ActivityViews, Actions)> {
     if background.as_ref().is_some_and(|v| !v.is_background()) {
         return Err(Error::runtime(
             "expanded.background requires an image, a nonempty positive-size canvas or a flat zstack of these layers with default layout",
+        ));
+    }
+    tree.keys.clear();
+    let capsule_background =
+        tree.slot(&Options(Some(table)), "background", Slot::CapsuleBackground)?;
+    if capsule_background
+        .as_ref()
+        .is_some_and(|v| !v.is_background())
+    {
+        return Err(Error::runtime(
+            "background requires an image, a nonempty positive-size canvas or a flat zstack of these layers with default layout",
         ));
     }
     tree.keys.clear();
@@ -776,6 +783,7 @@ pub(crate) fn views(table: Table) -> Result<(ActivityViews, Actions)> {
             compact_vertical,
             plugin_icon: None,
             minimal,
+            background: capsule_background,
             expanded,
         },
         tree.actions,

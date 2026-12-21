@@ -42,7 +42,7 @@ act = island.activity {
 
 - 命中可见画布时，`x`、`y` 为相对画布左上角的归一化坐标，范围 `0..1`（按 View 实际显示框换算，不随 `scroll` 相位偏移）。移出画布、被上层控件遮挡、翻页、收起、进入拖动或菜单打开时回传 `nil, nil`。`act:set` 浅合并表字段，示例用 `false` 清空旧读数。
 - 宿主按帧合并指针移动，坐标未变不重复调用，静止时不产生额外帧；慢插件积压的同一画布通知只保留最新一条。
-- 宿主按同一代次、同一呈现的最新快照查找回调。宽高为零、全透明、外层按钮禁用或移除 `on_hover` 后旧通知失效。全幅背景与临时岛 Compact 不接收 `on_hover`；悬停回调不能用于打开设置或激活系统通知。
+- 宿主按同一代次、同一呈现的最新快照查找回调。宽高为零、全透明、外层按钮禁用或移除 `on_hover` 后旧通知失效。全幅背景、主体背景与临时岛 Compact 不接收 `on_hover`；悬停回调不能用于打开设置或激活系统通知。
 
 ## 循环滚动
 
@@ -75,6 +75,30 @@ local expanded = { background = ui.zstack { sky, stars }, center = ui.text("夜�
 - 每幅画布宽高须为正有限数，至少有一条绘制指令，不能设 `on_hover`。栈不能为空，子项只能是画布或图像。可设 `key`、`opacity`，每幅画布可单独设 `scroll`。`frame`、`padding`、`layout_priority` 和 `shrink` 须保留默认值。栈保持 `align = "center"`、`spacing = 0`。
 - 宿主按顺序由下至上铺满各层，画布沿两轴缩放，按展开体实时轮廓裁剪并保留描边。开始收起时停滚并淡出。预览与降低动态效果沿用[循环滚动规则](#循环滚动)。
 - Activity、Transient 和 Alert 均可使用。背景与正文分别匹配 Key。背景不算内容、不接收动作，也不迁移。
+
+## 主体背景
+
+声明 `@min_host 0.4.10` 后，Activity、Transient 和 Alert 的顶层视图表可用 `background` 为胶囊主体提供背景。下面的星点在收起后的胶囊上持续滚动。
+
+```lua
+local ui = island.ui
+local sky = ui.canvas(1, 1, function(g) g:rect(0, 0, 1, 1, { color = "#1B3150" }) end)
+local stars = ui.canvas(168, 34, function(g)
+  g:rect(12, 8, 2, 2)
+end, { scroll = { axis = "x", period_ms = 45000 } })
+local view = {
+  background = ui.zstack { sky, stars },
+  compact = { leading = ui.text("夜间观测") },
+  expanded = { center = ui.text("夜间观测") },
+}
+```
+
+- 与[全幅背景](#全幅背景)接受相同的层：单幅画布、单幅 `ui.image` 或一层图像与画布混合的 `ui.zstack`，宽高、绘制指令、`on_hover`、默认布局和 Key、`opacity`、`scroll` 规则相同。图像同样按 `cover` 居中裁剪铺满，忽略正文的 `fit` 和圆角。
+- 宿主按顺序由下至上铺满该 Activity 所在胶囊 **Blob** 的实时轮廓，沿两轴缩放，按胶囊实时轮廓裁剪并保留 `1` 物理像素的内切描边。横排、竖排、Minimal、Detached Blob、Alert `peek` 和 Transient 胶囊均适用；内容、悬停浅底与焦点环绘在背景上方，液桥和其他 Blob 保持各自的背景或纯黑。
+- 每个胶囊 Blob 独立选择主体背景：取胶囊内单元顺序中第一个提供 `background` 的 Activity（`peek` Alert 优先于常驻单元）；其余单元共用该背景，没有提供者时保持纯黑。提供者改变时默认淡换，可在画布上设 `transition = "none"` 直切。
+- 主体背景与 [`expanded.background`](#全幅背景)相互独立，可复用同一份 View；同一 Key 在两处分别续接。展开时锚点胶囊保留主体背景，展开体使用自己的全幅背景。
+- 胶囊可见时持续播放循环滚动，收起展开体不会停止胶囊上的滚动；进入隐藏态、开启降低动态效果、移除背景或被上层不透明图层完全遮住时停止。预览与降低动态效果沿用[循环滚动规则](#循环滚动)。
+- 背景不算内容、不接收动作、不迁移，也不参与命中。
 
 ## 几何与裁剪
 

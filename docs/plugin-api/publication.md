@@ -46,7 +46,7 @@ local a = island.alert { id = "low", channel = "low", view = warning(20) }
 a:update { view = warning(10) }
 ```
 
-`view` 可传表或返回表的函数。发布、更新和预览都必须同时提供有内容的 Compact 和 Expanded，用户可以更改打扰等级。空字符串、空容器、空白占位和无绘制指令的画布不算内容。[全幅背景](views/canvas.md#全幅背景)仅作装饰，不计入内容。
+`view` 可传表或返回表的函数。发布、更新和预览都必须同时提供有内容的 Compact 和 Expanded，用户可以更改打扰等级。空字符串、空容器、空白占位和无绘制指令的画布不算内容。[全幅背景](views/canvas.md#全幅背景)和[主体背景](views/canvas.md#主体背景)仅作装饰，不计入内容。
 
 `id` 默认自动生成。同 ID 原地更新。`a:update` 只改提供的字段，其中 `view` 整份替换。更新失败保留原快照；按钮与 `on_end` 以最新有效快照为准。`a:dismiss()` 主动撤回。
 

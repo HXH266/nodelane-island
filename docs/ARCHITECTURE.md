@@ -99,7 +99,7 @@ D3D11 设备以 `D3D11_CREATE_DEVICE_BGRA_SUPPORT` 创建，使用 `DXGI_FORMAT_
 2. **SDF 外形与合成（D3D11 像素着色器单次 pass）**。每簇绘制一个全屏三角形，解析评估至多 8 个 **Blob** 的 `L2` 胶囊、圆或 `L_n` 连续曲率超椭圆。正宽耦合边以 `smooth-min` 融合，已连接的 Blob 在深重叠处以零宽边取精确并集。没有耦合边的分量按 Z 序叠放。着色器计算双层环境阴影与物理 `1px` 内切描边，将离屏内容纹理乘以实时 SDF 覆盖率后合成到 swapchain 后备缓冲。[ADR-0010](adr/0010-seamless-multi-segment-fusion.md)
 3. **提交**：渲染窗口带 `WS_EX_NOREDIRECTIONBITMAP`。每簇一条三缓冲 swapchain 挂在各自的 DirectComposition visual 上，尺寸为簇包围盒加出血区并按 64 物理像素分桶。[形变期间固定画布原点](adr/0010-seamless-multi-segment-fusion.md#渲染输入与持久化)，整簇平移只改 visual 的整像素偏移，静止的簇不提交。全屏三角形每帧覆盖整个后备缓冲，使用 `FLIP_DISCARD`，驱动明确拒绝此描述时回退到三缓冲 `FLIP_SEQUENTIAL`。
 
-全幅背景在正文下方单独合成，按所属展开体的实时 SDF 裁剪。收起时停滚，沿用合成帧时钟淡出。
+全幅背景与胶囊主体背景在各自正文下方单独合成，按所属展开体或胶囊的实时 SDF 裁剪。展开体收起时全幅背景停滚淡出；主体背景随胶囊可见性续帧或停滚。
 
 GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重建，布局/弹簧状态来自 core，位图从 CPU 侧 `Arc<DecodedImage>` 重新上传，渲染层无独占状态。
 

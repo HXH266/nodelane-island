@@ -685,11 +685,9 @@ impl Content {
     }
 
     pub fn has_background(&self, id: &BlobId) -> bool {
-        matches!(id, BlobId::Expanded(_))
-            && self
-                .tracks
-                .iter()
-                .any(|t| &t.blob == id && t.item.path.slot == Slot::Background)
+        self.tracks
+            .iter()
+            .any(|t| &t.blob == id && t.item.path.slot.is_background())
     }
 
     pub fn cycle_visible(
@@ -703,7 +701,7 @@ impl Content {
         for i in 0..self.tracks.len() {
             let t = &self.tracks[i];
             if t.blob != body.id
-                || t.item.path.slot == Slot::Background
+                || t.item.path.slot.is_background()
                     && (!t.live || body.presence != Presence::Live || body.hidden.target <= 0.)
             {
                 continue;
@@ -817,8 +815,8 @@ impl Content {
         let (bounds, scale) = self.sample(t, body, self.timing.reduced, false);
         let Some(canvas) = canvas else {
             // 背景图总是铺满同一轮廓；正文图只在实际圆角内遮挡，抗锯齿边缘不算。
-            return if t.item.path.slot == Slot::Background {
-                slot == Slot::Background
+            return if t.item.path.slot.is_background() {
+                slot.is_background()
             } else {
                 let radius =
                     (t.geom.radius.value * scale).min(bounds.width.min(bounds.height) * 0.5);
@@ -829,8 +827,8 @@ impl Content {
             return false;
         }
         // 背景各层共用同一轮廓裁剪，且始终在正文之后。
-        if t.item.path.slot == Slot::Background {
-            return slot == Slot::Background
+        if t.item.path.slot.is_background() {
+            return slot.is_background()
                 && covers(&canvas.ops, Rect::new(0., 0., canvas.width, canvas.height));
         }
         // 先检查实际裁剪框，留出抗锯齿边缘；再按绘制时的两轴缩放反算局部墨迹。
@@ -1000,11 +998,27 @@ impl Content {
         for t in &mut self.tracks {
             t.seen = false;
         }
+        // 多单元胶囊只保留单元顺序中第一个提供者的主体背景，其余单元共用该背景或纯黑。
+        let mut capsule_background: HashMap<&BlobId, &Owner> = HashMap::new();
+        for plan in plans {
+            if plan
+                .layout
+                .primitives
+                .iter()
+                .any(|p| p.path.slot == Slot::CapsuleBackground)
+            {
+                capsule_background.entry(&plan.blob).or_insert(plan.owner);
+            }
+        }
         // Moving existing tracks into paint order also preserves stack Z order after keyed reorders.
         let mut next = Vec::new();
         for plan in plans {
             let (blob, owner, layout) = (&plan.blob, plan.owner, plan.layout);
+            let owns_background = capsule_background.get(blob) == Some(&owner);
             for p in &layout.primitives {
+                if p.path.slot == Slot::CapsuleBackground && !owns_background {
+                    continue;
+                }
                 let local = translated(
                     p.rect,
                     plan.center.x - layout.size.width * 0.5,
@@ -1697,7 +1711,7 @@ impl Content {
 
     /// 屏幕坐标下的墨迹范围和继承按钮、单元变换后的样式缩放。
     fn sample(&self, t: &Track, body: &Body, reduced: bool, hit_test: bool) -> (Rect, f32) {
-        if t.item.path.slot == Slot::Background {
+        if t.item.path.slot.is_background() {
             return (body.contour(reduced).rect(), 1.);
         }
         let center = t.center(body, reduced);
@@ -1793,7 +1807,7 @@ impl Content {
             }
         }
         for t in self.tracks.iter().filter(|t| t.blob == body.id) {
-            let background = t.item.path.slot == Slot::Background;
+            let background = t.item.path.slot.is_background();
             if hit_test && background {
                 continue;
             }

@@ -11,7 +11,7 @@
 
 `ui.canvas` 在插件线程记录一次绘制指令，可声明[单轴循环滚动](../plugin-api/views/canvas.md#循环滚动)。宿主按合成帧时钟平移整幅图并回卷裁剪。图元本身保持不变，因此绘制无需逐帧进入 Lua，也无需插件计时器。不可见、预览和降低动态效果时停止循环重绘。
 
-宿主按展开体实时轮廓裁剪[全幅背景](../plugin-api/views/canvas.md#全幅背景)，并直接处理[滚动正文](../plugin-api/views/content.md#滚动正文)的排版和输入。插件无需跟踪窗口几何或滚动位置。
+宿主按展开体实时轮廓裁剪[全幅背景](../plugin-api/views/canvas.md#全幅背景)，按胶囊实时轮廓裁剪[主体背景](../plugin-api/views/canvas.md#主体背景)，并直接处理[滚动正文](../plugin-api/views/content.md#滚动正文)的排版和输入。插件无需跟踪窗口几何或滚动位置。
 
 [单行滚动](../plugin-api/views/content.md#单行滚动)只累计可见时间。[进度绑定](../plugin-api/views/progress.md#时钟快照与进度绑定)则描述读数：插件采样时创建时钟快照，UI 用同一单调时间基准直接定位，隐藏、丢帧和重复提交均不重置基准。给绑定值再套弹簧会使不同 View 在跳转后失步，因此弹簧只负责一般数值过渡和几何变化。
 

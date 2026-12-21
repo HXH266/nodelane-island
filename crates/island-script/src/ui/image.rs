@@ -301,7 +301,7 @@ pub(super) fn layer(
     tier: ExpandedSize,
 ) -> Result<ViewKind> {
     let mut image = image.clone();
-    let size = if slot == Slot::Background {
+    let size = if slot.is_background() {
         image.fit = ImageFit::Cover;
         slot.image_size(tier)
     } else {

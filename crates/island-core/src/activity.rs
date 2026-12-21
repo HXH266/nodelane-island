@@ -230,6 +230,8 @@ pub struct ActivityViews {
     /// 仅在侧边没有可用呈现时使用，不参与横向精简。
     pub plugin_icon: Option<View>,
     pub minimal: Option<View>,
+    /// 胶囊主体背景，铺满该 Activity 所在胶囊的实时轮廓；多单元胶囊取首个提供者。
+    pub background: Option<View>,
     pub expanded: ExpandedViews,
 }
 
