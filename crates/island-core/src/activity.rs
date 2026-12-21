@@ -4,7 +4,10 @@
 //! Display rules follow ADR-0008 and ADR-0010: plugins publish intent, users override per Channel,
 //! and the Arbiter decides what is shown.
 
-use crate::view::{Color, Size, View};
+use crate::{
+    geometry::Point,
+    view::{Color, Key, Size, View},
+};
 use std::{
     sync::{
         Arc, Weak,
@@ -260,10 +263,10 @@ pub enum TransientAnchor {
     Pointer,
     Activity(ActivityId),
     Dock,
-    /// 两轴在工作区剩余空间中的对齐比例。
+    /// 工作区的定位点与窗口自身的支点，均按各自宽高归一化。
     WorkArea {
-        x: f32,
-        y: f32,
+        align: Point,
+        pivot: Point,
     },
     /// 外部应用提供的虚拟桌面物理像素边界；窗口层选屏后才转换为本屏 DIP。
     ScreenRect {
@@ -272,6 +275,17 @@ pub enum TransientAnchor {
         right: i32,
         bottom: i32,
     },
+}
+
+impl TransientAnchor {
+    /// 支点与定位点取相同比例时，等价于按剩余空间对齐。
+    pub fn work_area(x: f32, y: f32) -> Self {
+        let align = Point::new(x, y);
+        Self::WorkArea {
+            align,
+            pivot: align,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -346,6 +360,8 @@ pub struct TransientSnapshot {
     /// 复用胶囊和旧版分栏。自由根独占整个展开体，不经过分栏布局。
     pub views: ActivityViews,
     pub root: Option<Box<TransientRoot>>,
+    /// 在插件线程登记唯一的编辑文档，收件箱无需遍历自由根。
+    pub editor: Option<(Key, u64)>,
 }
 
 impl TransientSnapshot {
@@ -360,6 +376,7 @@ impl TransientSnapshot {
             notify_layout: false,
             views,
             root: None,
+            editor: None,
         }
     }
 }

@@ -1,7 +1,7 @@
 mod compat;
 mod desktop;
 pub use compat::FONTS;
-pub(crate) use compat::{CLOCK, wait_for_frame};
+pub(crate) use compat::{wait_for_flush, wait_for_frame};
 pub use desktop::attached_monitors;
 pub(crate) use desktop::{Desktop, Projection};
 use island_core::{
@@ -119,16 +119,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 }
                 LRESULT(0)
             }
-            WM_POWERBROADCAST
-                if w.0 == PBT_POWERSETTINGCHANGE as usize && l.0 != 0 && CLOCK.is_none() =>
-            {
-                // SAFETY: 系统仅在回调内借出设置指针。Win10 的 DwmFlush 不报告熄屏，
-                // 只转发电源状态标记；x64 小端 DWORD 的 0/1/2 分别为关、开、调暗。
+            WM_POWERBROADCAST if w.0 == PBT_POWERSETTINGCHANGE as usize && l.0 != 0 => {
+                // SAFETY: 系统仅在回调内借出设置指针，只转发状态标记。
+                // x64 小端 DWORD 的 0/1/2 分别为关、开、调暗，未知值不改变状态。
                 let setting = &*(l.0 as *const POWERBROADCAST_SETTING);
                 let state = if setting.PowerSetting == GUID_SESSION_DISPLAY_STATUS
                     && setting.DataLength == 4
                 {
-                    if setting.Data[0] == 0 { -1 } else { 1 }
+                    match setting.Data[0] {
+                        0 => -1,
+                        1 | 2 => 1,
+                        _ => 0,
+                    }
                 } else {
                     0
                 };

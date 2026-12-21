@@ -52,7 +52,7 @@ Alert 可声明整条提醒的主操作 `on_click`，无需额外按钮。点击
 
 ## Transient
 
-[临时岛](../plugin-api/publication.md#transient)承载短时交互。统一使用 `island.transient`，首发指定锚点和初始形态，内容快照指定展开布局与尺寸。默认在指针旁显示胶囊；也可定位到本插件 Activity、Dock、工作区或外部矩形。宿主管理最终位置、可用空间与 DPI，保持 Dock 所在显示器和 Placement 不变。复用 Activity 渠道与交互，`off` 抑制。
+[临时岛](../plugin-api/publication.md#transient)承载短时交互。统一使用 `island.transient`，首发指定锚点和初始形态，内容快照指定展开布局与尺寸。默认在指针旁显示胶囊；也可定位到本插件 Activity、Dock、工作区或外部矩形。使用工作区锚点时，插件分别声明工作区定位点和窗口伸缩支点，宿主按两轴比例计算可用空间与动效，不按内容推断方向。宿主管理最终位置与 DPI，保持 Dock 所在显示器和 Placement 不变。复用 Activity 渠道与交互，`off` 抑制。
 
 宿主同时最多显示一个临时岛。胶囊不占展开位，点按后原地展开。显式操作也可直达 Expanded，首个有效快照和目标窗口就绪后交接，失败时保留原界面。单根 View 与固定分栏互斥，沿用同一布局、命中和内容迁移机制。按发布身份核对事件，已关闭或已替换的句柄无法更新下一次发布。外部关闭时用 `on_end()` 通知插件。临时岛不排入 Alert 队列，不占 Dock 单元，也不进入 Placement。
 

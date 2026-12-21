@@ -253,11 +253,10 @@ pub(super) fn offset(
 ) -> ((f32, f32), (f32, f32)) {
     // 簇首在画布内落整像素，纯平移可复用光栅。先对齐世界锚点再减去画布内偏移，
     // 避免负出血区的半像素与静止描边向相反方向取整。
-    let top = reference.contour.rect().y;
-    let (x, y) = (reference.raster_x * scale, top * scale);
+    let (x, y) = (reference.raster_x * scale, reference.raster_y * scale);
     let visual = fixed.unwrap_or_else(|| {
         let dx = ((reference.raster_x - bounds.x) * scale).round();
-        let dy = ((top - bounds.y) * scale).round();
+        let dy = ((reference.raster_y - bounds.y) * scale).round();
         (x.round() - dx, y.round() - dy)
     });
     (
@@ -288,15 +287,14 @@ pub(super) fn raster_anchor(b: &SceneBlob, scale: f32, settled: bool) -> (f32, f
         // 画布、静止轮廓和焦点环须沿用同一参照，避免收放末帧重新对齐中心。
         let anchor_x = b.raster_x * scale;
         // 黑条高度在自定义 DPI 下可能不是整数像素，贴底时应对齐底边，避免最后一行透底。
-        let anchor = if contour.flat_edge > 0. && contour.blob.width >= contour.blob.height {
-            contour.blob.height * scale
+        let top = if contour.flat_edge > 0. && contour.blob.width >= contour.blob.height {
+            let height = contour.blob.height * scale;
+            (top + height).round() - height
         } else {
-            0.
+            let anchor_y = b.raster_y * scale;
+            top + (anchor_y.round() - anchor_y)
         };
-        (
-            x + (anchor_x.round() - anchor_x),
-            (top + anchor).round() - anchor,
-        )
+        (x + (anchor_x.round() - anchor_x), top)
     } else {
         (x, top)
     }

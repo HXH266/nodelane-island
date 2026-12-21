@@ -87,7 +87,7 @@ flowchart LR
 ## 帧循环
 
 - 平时 UI 线程阻塞在 `MsgWaitForMultipleObjectsEx` 上：等 Win32 消息或插件快照的事件句柄。**没有动画就没有帧。**
-- 有活动弹簧、可见的不确定进度、循环滚动画布或需要连续采样的墨迹时等待[合成器节拍](adr/0001-windows-only-native-rendering.md)（Win11 原生时钟，Win10 用 `DwmFlush`），每轮分别消费最多 64 条邮箱输入和 64 条 Win32 消息（退出优先），再推进闭式解析弹簧、插值布局、绘制并调用 `Present(1, 0)`。有余量时保留事件或消息唤醒，不等生产者停下。弹簧静止且无连续变化时退出动画循环。
+- 有活动弹簧、可见的不确定进度、循环滚动画布或需要连续采样的墨迹时等待[合成器节拍](adr/0001-windows-only-native-rendering.md)（Win11 优先原生时钟，明确亮屏却报告遮挡时与 Win10 共用 `DwmFlush`），每轮分别消费最多 64 条邮箱输入和 64 条 Win32 消息（退出优先），再推进闭式解析弹簧、插值布局、绘制并调用 `Present(1, 0)`。有余量时保留事件或消息唤醒，不等生产者停下。弹簧静止且无连续变化时退出动画循环。
 - [时钟快照](plugin-api/views/progress.md#时钟快照与进度绑定)以插件线程创建时的单调时间为基准，与 UI 共用进程原点。进度绑定按帧时刻采样，经过消息合并或恢复可见时直接定位；偏好预览跨进程前冻结读数。单行自主滚动单独累计可见时间。低速读数、起止停留和逐段变色通过 `Stage::next_deadline` 唤醒，`clock:at` 在插件消息泵使用同一基准反算单次到期时间。
 - 转场全部由宿主的弹簧完成，可随时打断并从当前速度续接（见 [ADR-0004](adr/0004-host-owns-all-animation.md)）。不确定进度与循环滚动画布按合成帧间隔推进。画布按指定周期平移与裁剪预录图元，只使可见内容所在簇重绘，不新增定时器。降低动态效果默认跟随系统 `SPI_GETCLIENTAREAANIMATION`（Phase 4 支持在 `NodeLane Island 插件与偏好` 中按三态覆盖：`跟随系统` / `始终降低动态` / `始终完整动效`），生效时冻结相位，复用同一套弹簧管线，切换为快响应临界阻尼预设（`0.12 s / 1.00`、`k_meta = 0`、无缩放与模糊）。
 
@@ -105,7 +105,7 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
 
 ## 窗口与输入
 
-- **Dock** 默认跟随光标，也可跟随前台窗口、跟随主屏或固定在指定显示器（按接口路径或设备名摘要标识，离线暂回主屏，接回恢复）。`DockPosition` 独立选择八个预设、沿边万分比或任务栏侧别，默认上中。**Detached Blob** 留在各自的停放屏幕。**Transient** 首发时确定屏幕和物理锚点。来源单元按自身所在屏投影，外部矩形按最大相交面积选屏。临时岛按需使用同一 UI 线程上的非激活窗口对，独立核对工作区、DPI 和全屏状态，不参与吸附。
+- **Dock** 默认跟随光标，也可跟随前台窗口、跟随主屏或固定在指定显示器（按接口路径或设备名摘要标识，离线暂回主屏，接回恢复）。`DockPosition` 独立选择八个预设、沿边万分比或任务栏侧别，默认上中。**Detached Blob** 留在各自的停放屏幕。**Transient** 首发时确定屏幕和物理锚点。来源单元按自身所在屏投影，外部矩形按最大相交面积选屏。临时岛按需使用同一 UI 线程上的窗口对，默认不激活，独立核对工作区、DPI 和全屏状态，不参与吸附。
 - [双窗口分离](adr/0006-split-render-and-input-windows.md)：渲染窗口以 `WS_EX_LAYERED | WS_EX_TRANSPARENT` 跨进程穿透，覆盖虚拟桌面，按簇使用所在屏的缩放。[输入窗口](adr/0010-seamless-multi-segment-fusion.md)只接收各屏工作区内可交互 Blob、它们之间的液桥和菜单上的输入；在任务栏内只接收各自实测空隙内的 Dock 或 Detached Blob 本体，在外部桌面顶栏上只接收贴顶 Dock 及其吸收展开体。输入窗的窗口矩形只包住当帧可交互像素行的外接矩形，随交互轮廓收紧，避免截图工具的窗口识别把透明工作区当成整屏窗口；`screenshot_hide` 只负责捕获像素亲和性，两者互不替代。
 - **底部任务栏**：MTA 后台线程通过 UI Automation 批量读取控件边界，拖动或停靠期间订阅结构和几何变化，合并成最新快照交给 UI。宿主只在空隙内布局。[可选扩展](../scripts/taskbar/README.md)以未显示的标记窗口为占位请求，在 Explorer 内调整按钮组边距；宿主仍以实测结果为准。
 - **避让关闭按钮**：默认开启。仅在开启且 Dock 停靠在没有外部桌面顶栏的顶边时采集。前台与已跟踪窗口的移动、可见性变化先在 UI 线程读取 DWM 标题栏按钮边界并平移既有快照，再由按需启动的独立 MTA 线程合并 `100 ms` 内的窗口变更，受限读取顶部标签栏关闭按钮。标签栏订阅结构、位置、可见性、选中和启用变化，静默 `230 ms` 后复核已订阅窗口，连续变化时限时采样并在结束后复核。不监听窗口标题，不轮询。收起的 Compact 留出 `6 DIP` 间距向右寻找空位；本行放不下时，越过本行最先让出空间的按钮下沿，从原横坐标重新向右找。原位恢复安全 `1 s` 后归位，不改写 `DockPosition`。停用时撤销订阅并取消临时落点。
@@ -132,7 +132,7 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
 
 - `HostCommand::Upsert(ActivitySnapshot)` / `HostCommand::End(id)`：快照包含所属 Channel、Priority、[活跃状态](plugin-api/publication.md#activity)、强调色和各 Presentation 的 View。插件可自行排版或使用[呈现令牌](design/plugin-presentation.md)。`island.presentation` 通过 `package.preload` 在首次 `require` 时由插件 VM 编译，源码与 LuaLS 共用；桌面只接收普通 View。
 - `HostCommand::Alert(AlertSnapshot)` / `HostCommand::Dismiss(id)`：Alert 带所属 Channel、`duration`、`ttl` 和 View。
-- [Transient](plugin-api/publication.md#transient) 复用 Activity 渠道与 View。`HostCommand::Transient` 确定身份、初始形态和锚点，`UpdateTransient` 替换同一发布的内容和尺寸，`End` 撤回。直达首帧在插件回调内暂存。主 Stage 统一核销岛上操作与快捷命令的序号，新窗口试绘成功后再交接展开位和按需单元。每个在途发布预留一个结束回执，优先撤销同一身份未处理的布局和展开通知。同插件交接只撤销旧句柄。可用宽高变化独立合并，UI 不等待回调。
+- [Transient](plugin-api/publication.md#transient) 复用 Activity 渠道与 View。`HostCommand::Transient` 确定身份、初始形态和锚点，`UpdateTransient` 替换同一发布的内容和尺寸，`End` 撤回。直达首帧在插件回调内暂存。主 Stage 统一核销岛上操作与快捷命令的序号，新窗口试绘成功后再交接展开位和按需单元。每个在途发布预留一个结束回执，优先撤销同一身份未处理的布局、展开和编辑通知。同插件交接只撤销旧句柄。可用宽高变化独立合并，UI 不等待回调。
 - 临时窗口的 Stage 复用内容轨道、命中和弹簧。单根 View 走 `Slot::Root`，以可用宽高为布局缓存键的一部分；先定宽，再按换行结果定高。首帧直达先选定 Expanded，省去 Compact 帧。普通更新只改目标，动效帧不重新求值 View。
 
 宿主回传 `PluginEvent::AlertEnded(id, revision, reason)`，仅当前版本的 Alert 接收结束原因。

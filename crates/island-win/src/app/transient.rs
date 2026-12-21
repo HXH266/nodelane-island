@@ -238,6 +238,9 @@ impl App {
             if !t.retiring {
                 t.retiring = true;
                 self.hook = None;
+                // HWND 隐藏后系统可能另选前台，先按原编辑会话归还焦点。
+                w.editor = None;
+                w.keyboard_focus = None;
                 w.input_window.visible(false);
             }
             if !w.windows_visible || w.stage.frame().blobs.iter().all(|b| b.opacity == 0.) {
@@ -245,10 +248,13 @@ impl App {
                 return;
             }
         }
-        if w.captured.is_some()
+        if (w.captured.is_some() || w.stage.editing() || w.keyboard_focus.is_some())
             && let Err(error) = w.sync_hook(now)
         {
             self.transient_failed(error, now);
+        } else if w.keyboard_focus.is_some() {
+            // 单击借焦点后，下一条消息就可能是本次前台切换；立即撤销主窗旧的 Esc 监听。
+            self.hook = None;
         }
     }
 

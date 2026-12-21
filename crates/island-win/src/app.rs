@@ -118,7 +118,7 @@ struct App {
     tracker: monitor::Tracker,
     renderer: Option<Renderer>,
     _power: Option<DisplayPower>,
-    display_off: bool,
+    display_on: Option<bool>,
     render_window: Window,
     input_window: Window,
     target: HMONITOR,
@@ -199,7 +199,7 @@ impl App {
             tracker: monitor::Tracker::default(),
             renderer: None,
             _power: None,
-            display_off: false,
+            display_on: None,
             render_window,
             input_window,
             target,
@@ -552,7 +552,7 @@ impl App {
         }
         let reason = msg.wParam.0 as u32;
         if reason == WM_POWERBROADCAST && msg.lParam.0 != 0 {
-            self.display_off = msg.lParam.0 < 0;
+            self.display_on = Some(msg.lParam.0 > 0);
         }
         if !self.testing() {
             match reduced_motion() {
@@ -801,21 +801,19 @@ impl App {
             {
                 self.stage.next_interaction();
             }
+            if let Some(t) = &mut self.transient
+                && t.window.dispatch_editor(&msg, now)?
+            {
+                // 编辑框已翻译并分发过字符；先把本次输入交给主 Stage，再处理下一条消息。
+                self.sync_hook(now)?;
+                continue;
+            }
             self.transient_message(&msg, now);
             if msg.hwnd == self.input_window.0 && msg.message == WM_HOTKEY {
                 self.hotkey_message(&msg, now, rx)?;
                 continue;
             }
-            if msg.hwnd == self.input_window.0 && msg.message == EDITOR_CHANGED {
-                if let Some(editor) = &mut self.editor
-                    && editor.hwnd().0 as usize == msg.wParam.0
-                {
-                    editor.changed(&mut self.stage);
-                }
-                continue;
-            }
-            if self.editor.as_ref().is_some_and(|e| e.hwnd() == msg.hwnd) {
-                self.editor_message(&msg, now)?;
+            if self.dispatch_editor(&msg, now)? {
                 continue;
             }
             if (msg.hwnd == self.input_window.0
@@ -1113,8 +1111,8 @@ impl App {
             self.update_region()?;
             self.sync_cursor(now)?;
         }
-        // 同一 UI 线程上的两个输入窗共用一代 Esc 与岛外按下监听。
-        if self.stage.is_transient() {
+        // 试绘和交接期间绝不借焦点，首帧显示后才允许挂载系统编辑框。
+        if self.stage.is_transient() && !self.windows_visible {
             return Ok(());
         }
         self.sync_transient(now);
@@ -1146,6 +1144,10 @@ impl App {
                 focus.allow_preferences();
             }
         }
+        // 同一 UI 线程上的两个输入窗共用一代 Esc 与岛外按下监听。
+        if self.stage.is_transient() {
+            return Ok(());
+        }
         let escape_only = self.escape_only();
         let scope = if navigating || self.testing() {
             None
@@ -1162,6 +1164,10 @@ impl App {
         // 结束编辑的按压期间仍占前台，等松手归还焦点后再启动岛外监听。
         // 单独显示 Alert 时，输入窗的移动和离开消息足以维护悬停。
         if self.stage.editing()
+            || self
+                .transient
+                .as_ref()
+                .is_some_and(|t| t.window.keyboard_focus.is_some())
             || self.return_focus_after_press
             || !interacting && matches!(expanded, None | Some(Owner::Alert(_)))
         {
@@ -1846,17 +1852,22 @@ fn run_app<F: FnMut(StageEvent)>(
             app.set_windows_visible(true)?;
         }
         // 直切文字等单帧更新不需要动画时钟，熄屏时也要留到亮屏再提交。
-        if (!probing && app.display_off) || app.surfaces().any(App::needs_clock) {
-            let status = if app.display_off {
+        if (!probing && app.display_on == Some(false)) || app.surfaces().any(App::needs_clock) {
+            let status = if app.display_on == Some(false) {
                 0
             } else {
                 wait_for_frame(app.display.hz)
             };
+            // 部分亮屏会话能正常合成，但 Win11 时钟持续报告遮挡。只在明确亮屏时借用 Win10 节拍。
+            let occluded = status == STATUS_GRAPHICS_PRESENT_OCCLUDED.0 as u32;
+            if occluded && app.display_on == Some(true) && !probing {
+                wait_for_flush(app.display.hz);
+            }
             if !app.messages(&rx, start, &mut dispatch)? {
                 break;
             }
-            // Win10 要在消费消息后再判断熄屏，避免错过刚到达的亮屏通知。
-            if app.display_off || status == STATUS_GRAPHICS_PRESENT_OCCLUDED.0 as u32 {
+            let display_off = app.display_on == Some(false);
+            if display_off || occluded {
                 #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                 if probing {
                     if !offscreen {
@@ -1865,8 +1876,10 @@ fn run_app<F: FnMut(StageEvent)>(
                     }
                     std::thread::sleep(Duration::from_secs_f64(1. / f64::from(app.display.hz)));
                 }
-                // 熄屏覆盖所有窗口，主岛已隐藏时也不能让临时岛单独空转。
-                if !probing && (app.display_off || !app.settle_occluded_hidden()) {
+                // 消费消息后再核对：熄屏暂停所有窗口，刚收到亮屏通知时不能按旧遮挡状态睡回去。
+                if !probing
+                    && (display_off || app.display_on.is_none() && !app.settle_occluded_hidden())
+                {
                     previous = None;
                     app.stage.suspend_sampling();
                     if let Some(t) = &mut app.transient {

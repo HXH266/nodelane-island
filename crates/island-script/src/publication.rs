@@ -11,6 +11,7 @@ use island_core::{
         InterruptionLevel, PublicationLifetime, TransientAnchor, TransientSnapshot, TransientStart,
     },
     arbiter::Owner,
+    geometry::Point,
     layout::{NodeId, ViewPath},
     view::{Color, Key, Size},
 };
@@ -271,20 +272,22 @@ fn transient_anchor(value: Value) -> Result<TransientAnchor> {
         Value::Nil => Ok(TransientAnchor::Pointer),
         Value::String(s) if s == "pointer" => Ok(TransientAnchor::Pointer),
         Value::String(s) if s == "dock" => Ok(TransientAnchor::Dock),
-        Value::String(s) if s == "work_area" => Ok(TransientAnchor::WorkArea { x: 0.5, y: 0.5 }),
+        Value::String(s) if s == "work_area" => Ok(TransientAnchor::work_area(0.5, 0.5)),
         Value::Table(t) => {
             // __index 可能逐次生成坐标，不能先探测字段再读值。
-            let align = |key| match t.get::<Value>(key)? {
+            let ratio = |key| match t.get::<Value>(key)? {
                 Value::Nil => Ok(None),
                 Value::Integer(n @ 0..=1) => Ok(Some(n as f32)),
                 Value::Number(n) if (0.0..=1.0).contains(&n) => Ok(Some(n as f32)),
-                _ => Err(Error::runtime("work area alignment must be 0–1")),
+                _ => Err(Error::runtime(format!("{key} must be 0–1"))),
             };
-            let (x, y) = (align("align_x")?, align("align_y")?);
-            if x.is_some() || y.is_some() {
+            let (x, y) = (ratio("align_x")?, ratio("align_y")?);
+            let (px, py) = (ratio("pivot_x")?, ratio("pivot_y")?);
+            if x.is_some() || y.is_some() || px.is_some() || py.is_some() {
+                let align = Point::new(x.unwrap_or(0.5), y.unwrap_or(0.5));
                 return Ok(TransientAnchor::WorkArea {
-                    x: x.unwrap_or(0.5),
-                    y: y.unwrap_or(0.5),
+                    align,
+                    pivot: Point::new(px.unwrap_or(align.x), py.unwrap_or(align.y)),
                 });
             }
             // 屏幕矩形来自外部应用；拒绝隐式取整和越界加法。
@@ -316,6 +319,7 @@ type PendingTransient = Rc<RefCell<Option<Box<TransientSnapshot>>>>;
 #[derive(Clone)]
 struct Transient {
     channel: Arc<str>,
+    editor: Rc<Cell<Option<(Key, u64)>>>,
     lifetime: PublicationLifetime,
     accent: Option<Color>,
     anchor: TransientAnchor,
@@ -328,8 +332,11 @@ struct Transient {
 
 impl Transient {
     fn snapshot(&self, id: &ActivityId, spec: &Table) -> Result<(Box<TransientSnapshot>, Actions)> {
-        let (views, root, actions) =
+        let (views, mut root, mut actions) =
             ui::transient_views(spec.get("view")?, self.initial == TransientStart::Compact)?;
+        let field = actions.root_editor(root.as_deref_mut())?;
+        let editor = actions.bind_editor(field, self.editor.take());
+        self.editor.set(editor.clone());
         let snapshot = TransientSnapshot {
             id: id.clone(),
             lifetime: self.lifetime.clone(),
@@ -340,6 +347,7 @@ impl Transient {
             notify_layout: self.on_layout.is_some(),
             views,
             root,
+            editor,
         };
         Ok((Box::new(snapshot), actions))
     }
@@ -742,6 +750,7 @@ pub(crate) fn install(
             };
             let identity = Arc::new(());
             let transient = Transient {
+                editor: Default::default(),
                 lifetime: registry.out.lifetime(Arc::downgrade(&identity), source),
                 channel: activity_channel(&spec)?,
                 accent: accent(&spec)?,

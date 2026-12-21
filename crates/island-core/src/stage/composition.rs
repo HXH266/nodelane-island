@@ -153,7 +153,8 @@ impl<M: TextMeasurer> Stage<M> {
         monitors: impl IntoIterator<Item = (u32, Viewport)>,
         now: Duration,
     ) {
-        if self.menu_open() || self.navigating() || self.more_open() {
+        // 临时岛换屏由宿主直接撤回；同屏缩放只重排文档，不能模拟编辑失焦。
+        if !self.is_transient() && (self.menu_open() || self.navigating() || self.more_open()) {
             self.handle(Input::EndNavigation, now);
         }
         if self.capturing() || self.pressed.is_some() {
@@ -193,13 +194,14 @@ impl<M: TextMeasurer> Stage<M> {
         // Hidden has no visible layout, but its Blobs must also reveal on the new monitor.
         let hidden_targets = self.concealed().then(|| self.targets());
         let targets = hidden_targets.as_deref().unwrap_or(&self.last_targets);
+        let pivot = self.work_pivot();
         self.bodies.retain_mut(|body| {
             // 只换停靠位置时，独立停放的胶囊继续自己的动画。
             if moving.is_some_and(|a| !body.id.moves_with(a) && body.merge_into != Some(a)) {
                 return true;
             }
             if let Some(target) = targets.iter().find(|t| t.id == body.id) {
-                body.geom = BoxMotion::new(target.rect, target.radius);
+                body.geom = BoxMotion::new_at(target.rect, target.radius, pivot);
                 body.taskbar_slot = target.taskbar_slot;
                 // 胶囊变窄时，同一帧就可能把单元折叠到三点入口。
                 for segment in &mut body.segments {
@@ -498,7 +500,7 @@ impl<M: TextMeasurer> Stage<M> {
                         })
                         .flatten()
                 })
-                .or_else(|| source.map(|b| b.geom.rect()))
+                .or_else(|| source.map(|b| b.surface_rect(b.geom.rect())))
                 .or(target.origin)
                 .unwrap_or(target.rect),
             BlobId::Anchor(Anchor::More(_)) if !self.reduced => {
@@ -511,7 +513,8 @@ impl<M: TextMeasurer> Stage<M> {
             ),
             _ => target.rect,
         };
-        if self.reduced && matches!(target.id, BlobId::Expanded(_)) {
+        let offset = self.pin.as_ref().and_then(transient::Pin::center_offset);
+        if self.reduced && offset.is_none() && matches!(target.id, BlobId::Expanded(_)) {
             // Grow on the expansion side of the gap; keep the source ink on
             // its own silhouette throughout the fade out.
             rect = at_attachment_edge(
@@ -523,9 +526,10 @@ impl<M: TextMeasurer> Stage<M> {
         }
         let mut body = Body::new(
             target.id,
-            BoxMotion::new(rect, rect.capsule_radius()),
+            BoxMotion::new_at(rect, rect.capsule_radius(), self.work_pivot()),
             source.map_or(0., |b| b.shadow.value),
         );
+        body.center_offset = offset.unwrap_or_default();
         if self.is_transient() && target.id.dock() {
             body.opacity.snap(0.);
             if !self.reduced {
@@ -574,6 +578,7 @@ impl<M: TextMeasurer> Stage<M> {
         let edge = self.dock_position.edge();
         let moving_dock = self.dock_drag.is_some() && target.id.dock();
         let readout = expanded && matches!(target.segments[0].form, Form::Compact(..));
+        let pivot = self.work_pivot();
         let b = self.body_mut(&target.id).expect("target has a Body");
         if target.id.moves_with(Anchor::Dock) {
             b.reveal_side = edge.vertical();
@@ -616,7 +621,7 @@ impl<M: TextMeasurer> Stage<M> {
         };
         if changed || !existed {
             b.shape = shape;
-            b.geom.target(target.rect, target.radius);
+            b.geom.target_at(target.rect, target.radius, pivot);
         }
         b.position = match flight {
             _ if moving_dock => Preset::DRAG,
@@ -690,6 +695,7 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     fn retire_bodies(&mut self, targets: &[Target]) {
+        let pivot = self.work_pivot();
         for b in &mut self.bodies {
             if targets.iter().any(|t| t.id == b.id) {
                 continue;
@@ -739,7 +745,7 @@ impl<M: TextMeasurer> Stage<M> {
                                     anchor.rect.midpoint().y,
                                 )
                             });
-                        let origin = if self.reduced {
+                        let origin = if self.reduced && pivot.is_none() {
                             at_attachment_edge(
                                 origin,
                                 b.geom.rect(),
@@ -749,16 +755,20 @@ impl<M: TextMeasurer> Stage<M> {
                         } else {
                             origin
                         };
-                        b.geom.target(origin, origin.capsule_radius());
+                        b.geom.target_at(origin, origin.capsule_radius(), pivot);
                         b.exponent.target = 2.;
                     } else if self.pin.is_some() && self.reduced && new_exit {
-                        b.geom = BoxMotion::new(b.geom.rect(), b.geom.radius.value);
+                        b.geom = BoxMotion::new_at(
+                            b.geom.rect(),
+                            b.geom.radius.value,
+                            Some(b.geom.center()),
+                        );
                         b.exponent.snap(b.exponent.value);
                     } else if self.pin.is_some()
                         && !self.reduced
                         && let Some(origin) = self.last_targets.first().and_then(|t| t.origin)
                     {
-                        b.geom.target(origin, origin.capsule_radius());
+                        b.geom.target_at(origin, origin.capsule_radius(), pivot);
                         b.exponent.target = 2.;
                     }
                     b.shape = Preset::MORPH_COLLAPSE;

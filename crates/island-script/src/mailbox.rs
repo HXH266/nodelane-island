@@ -124,11 +124,16 @@ enum AlertSlot {
     Ended { order: u64 },
 }
 
+struct EditorSlot {
+    document: (Key, u64),
+    missed_step: Option<Arc<str>>,
+}
+
 #[derive(Default)]
 struct Incoming {
     queue: VecDeque<(u64, PluginEvent)>,
     // 正文与偏好输入互不挤占。历史提交有上限，每个在途编辑框仍能交付最后一份全文。
-    editors: HashMap<ActivityId, (Key, u64)>,
+    editors: HashMap<ActivityId, EditorSlot>,
     edits: VecDeque<(u64, TextEdit)>,
     next_order: u64,
     alerts: HashMap<AlertId, AlertSlot>,
@@ -162,18 +167,35 @@ impl Incoming {
             return false;
         };
         self.transients.swap_remove(i);
+        self.forget_editor(id);
         true
+    }
+
+    fn forget_editor(&mut self, id: &ActivityId) {
+        // 切换文档或撤回时一并清掉待处理的草稿和确认。
+        if self.editors.remove(id).is_some() {
+            self.edits.retain(|(_, edit)| &edit.id != id);
+        }
     }
 
     // 迟到或已被覆盖的通知不入队，也不唤醒插件。
     fn enqueue_edit(&mut self, edit: TextEdit) -> bool {
         use EditorEvent::*;
 
-        if !matches!((self.editors.get(&edit.id), &edit.node),
-            (Some((key, generation)), NodeId::Stable(Identity::Key(node)))
-            if node == key && edit.path.generation == *generation)
+        let Some(slot) = self.editors.get_mut(&edit.id) else {
+            return false;
+        };
+        if !matches!(&edit.node, NodeId::Stable(Identity::Key(node)) if *node == slot.document.0)
+            || edit.path.generation != slot.document.1
         {
             return false;
+        }
+        // 上下键缺一步就不能确认旧选项。Change 和 Blur 可不订阅，须按实际草稿核对。
+        if edit.kind == Submit && slot.missed_step.take().as_ref() == Some(&edit.text) {
+            return false;
+        }
+        if matches!(edit.kind, Change | Focus | Cancel | Blur) {
+            slot.missed_step = None;
         }
         // 只合并相邻的同类快照，不能跨过按钮、焦点交接或显式确认。
         if matches!(edit.kind, Change | SelectionChange | Commit)
@@ -186,6 +208,9 @@ impl Incoming {
             let transient = |kind| matches!(kind, SelectionChange | Focus);
             if let Some(i) = self.edits.iter().position(|(_, e)| transient(e.kind)) {
                 self.edits.remove(i);
+            } else if matches!(edit.kind, Previous | Next) {
+                slot.missed_step = Some(edit.text);
+                return false;
             } else if transient(edit.kind) {
                 return false;
             } else if let Some(group) = self.superseded_edit(&edit.id, edit.kind) {
@@ -218,6 +243,10 @@ impl Incoming {
         for (at, old) in self.edits.iter().rev() {
             if &old.id != id {
                 continue;
+            }
+            // 不淘汰已接收的步进及其前置草稿。步进本身受 CAPACITY 限制。
+            if matches!(old.kind, Previous | Next) {
+                break;
             }
             if !matches!(
                 (old.kind, next),
@@ -345,15 +374,21 @@ impl Inbox {
 
     fn track_editor(&self, id: &ActivityId, document: Option<(Key, u64)>) {
         let mut inbox = self.pending.lock().expect("inbox lock");
-        if inbox.closed || inbox.editors.get(id) == document.as_ref() {
+        if inbox.closed || inbox.editors.get(id).map(|s| &s.document) == document.as_ref()
+            // 关闭回执可能在异步更新前抵达，不能重新登记已结束的输入框。
+            || id.id.starts_with(TRANSIENT_PREFIX) && !inbox.transients.contains(id)
+        {
             return;
         }
-        // 文档切换或撤回后，不把旧草稿留到同名编辑框再次出现时交付。
-        if inbox.editors.remove(id).is_some() {
-            inbox.edits.retain(|(_, edit)| &edit.id != id);
-        }
+        inbox.forget_editor(id);
         if let Some(document) = document {
-            inbox.editors.insert(id.clone(), document);
+            inbox.editors.insert(
+                id.clone(),
+                EditorSlot {
+                    document,
+                    missed_step: None,
+                },
+            );
         }
     }
 
@@ -1118,7 +1153,12 @@ impl Sender {
                 self.state.inbox.track_alert(&a.id, Some(a.revision));
             }
             HostCommand::Dismiss(id) => self.state.inbox.track_alert(id, None),
-            HostCommand::Transient(a) => self.state.inbox.track_transient(&a.id, true),
+            HostCommand::Transient(a) | HostCommand::UpdateTransient(a) => {
+                if matches!(command, HostCommand::Transient(_)) {
+                    self.state.inbox.track_transient(&a.id, true);
+                }
+                self.state.inbox.track_editor(&a.id, a.editor.clone());
+            }
             HostCommand::End(id) if matches!(key, Subject::Transient(_)) => {
                 self.state.inbox.track_transient(id, false);
             }
@@ -1422,6 +1462,36 @@ mod tests {
         assert!(post("同 Key 旧代迟到的原文"));
         assert!(inbox.pop().is_none());
         inbox.track_editor(&id, Some((key.clone(), 1)));
+        // 满队列也不能挤掉一步选择再确认；若新方向键根本放不下，撤销依赖它的确认。
+        for (extra, draft) in [(false, ""), (true, ""), (true, "新搜索")] {
+            for _ in 0..CAPACITY {
+                assert!(emit(EditorEvent::Next, ""));
+            }
+            if extra {
+                assert!(emit(EditorEvent::Previous, ""));
+            }
+            if draft.is_empty() {
+                assert!(emit(Submit, draft));
+            }
+            for _ in 0..CAPACITY {
+                assert!(
+                    matches!(inbox.pop(), Some(PluginEvent::TextEditor(e)) if e.kind == EditorEvent::Next)
+                );
+            }
+            // 仅订阅方向键和确认时，Tab 后重进同一文档也没有 Change 或 Blur。
+            if !draft.is_empty() {
+                assert!(emit(Submit, draft));
+            }
+            if !extra || !draft.is_empty() {
+                assert!(
+                    matches!(inbox.pop(), Some(PluginEvent::TextEditor(e)) if e.kind == Submit && &*e.text == draft)
+                );
+            }
+            assert!(inbox.pop().is_none());
+        }
+        assert!(emit(Change, "新搜索") && emit(Submit, "新搜索"));
+        assert!(matches!(inbox.pop(), Some(PluginEvent::TextEditor(e)) if e.kind == Change));
+        assert!(matches!(inbox.pop(), Some(PluginEvent::TextEditor(e)) if e.kind == Submit));
         assert!(post("撤回"));
         inbox.track_editor(&id, None);
         assert!(inbox.pop().is_none());

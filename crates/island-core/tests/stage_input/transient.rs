@@ -35,7 +35,7 @@ fn settled_card(child: &mut Host) -> Rect {
 fn direct_root_reflows_in_place_without_a_capsule_or_stealing_focus() {
     for reduced in [false, true] {
         let (mut h, mut child) = (Host::new(reduced), Host::new(reduced));
-        let mut t = panel(TransientAnchor::WorkArea { x: 1., y: 0. });
+        let mut t = panel(TransientAnchor::work_area(1., 0.));
         t.notify_layout = true;
         h.input(Input::Command(HostCommand::Transient(t.clone())));
         let p = Point::new(800., 500.);
@@ -88,6 +88,140 @@ fn direct_root_reflows_in_place_without_a_capsule_or_stealing_focus() {
                 .eq([StageEvent::TransientEnded(id("panel"))])
         );
     }
+}
+
+#[test]
+fn work_area_pivot_pins_both_axes_through_reversal_and_limits_fill() {
+    for reduced in [false, true] {
+        let (mut h, mut child) = (Host::new(reduced), Host::new(reduced));
+        let mut t = panel(TransientAnchor::WorkArea {
+            align: Point::new(0.75, 0.25),
+            pivot: Point::new(1., 0.),
+        });
+        t.notify_layout = true;
+        let root = t.root.as_mut().unwrap();
+        root.max = Size::new(f32::MAX, f32::MAX);
+        root.min = Size::default();
+        let p = Point::default();
+        h.input(Input::Command(HostCommand::Transient(t.clone())));
+        assert!(sync(&mut h, &mut child, p));
+        assert!(h.stage.drain_events().eq([
+            StageEvent::TransientLayout(id("panel"), Size::new(1428., 738.)),
+            StageEvent::TransientExpanded(id("panel")),
+        ]));
+        // 从右上支点向左下长出，途中收窄、再打断铺满，始终保持同一支点。
+        for (extent, ticks) in [
+            (None, 18),
+            (Some(Extent::Dip(80.)), 9),
+            (Some(Extent::Fraction(1.)), 210),
+        ] {
+            if let Some(extent) = extent {
+                let root = t.root.as_mut().unwrap();
+                root.width = extent;
+                root.height = extent;
+                h.input(Input::Command(HostCommand::UpdateTransient(t.clone())));
+                assert!(sync(&mut h, &mut child, p));
+                assert!(h.stage.drain_events().next().is_none());
+            }
+            for _ in 0..ticks {
+                child.tick();
+                let card = child.blob(&CARD).contour.rect();
+                near(card.right(), 1116.);
+                near(card.y, 286.);
+            }
+        }
+        assert_eq!(
+            child.blob(&CARD).contour.rect(),
+            Rect::new(-312., 286., 1428., 738.)
+        );
+        assert!(!child.tick());
+    }
+}
+
+#[test]
+fn work_area_pivot_keeps_fixed_slots_visible_near_the_edge() {
+    for tier in [
+        ExpandedSize::S,
+        ExpandedSize::M,
+        ExpandedSize::L,
+        ExpandedSize::Xl,
+    ] {
+        let (mut h, mut child) = (Host::new(false), Host::new(false));
+        let mut t = transient("panel");
+        t.initial = TransientStart::Expanded(1);
+        t.anchor = TransientAnchor::WorkArea {
+            align: Point::new(0.98, 0.5),
+            pivot: Point::new(0., 0.5),
+        };
+        t.views.expanded.size = tier;
+        t.views.expanded.center = Some(View::button(View::symbol("Play")));
+        t.views.expanded.bottom = Some(View::progress(0.5, None));
+        h.input(Input::Command(HostCommand::Transient(t)));
+        assert!(sync(&mut h, &mut child, Point::default()));
+        let card = settled_card(&mut child);
+        near(card.width, 38.08);
+        near(card.right(), viewport().work.right() - 8.);
+        let mut button = None;
+        let mut bottom = false;
+        child.stage.draw_commands(|cmd| {
+            if matches!(cmd.paint, Paint::Button(_)) && cmd.interactive {
+                button = Some(cmd.rect);
+            }
+            bottom |= cmd.path.slot == Slot::Bottom && cmd.rect.width > 0.;
+        });
+        let button = button.expect("极窄分栏仍能显示中央操作");
+        assert!(button.width >= 34.);
+        assert!(
+            child
+                .stage
+                .hit_test(button.midpoint())
+                .unwrap()
+                .button
+                .is_some()
+        );
+        assert_eq!(bottom, tier != ExpandedSize::S);
+    }
+}
+
+#[test]
+fn work_area_pivot_fits_both_sides_and_recomputes_on_scale_change() {
+    let (mut h, mut child) = (Host::new(false), Host::new(false));
+    let mut t = panel(TransientAnchor::WorkArea {
+        align: Point::new(0.25, 0.75),
+        pivot: Point::new(0.5, 1.),
+    });
+    t.notify_layout = true;
+    let root = t.root.as_mut().unwrap();
+    root.max = Size::new(f32::MAX, f32::MAX);
+    root.width = Extent::Fraction(1.);
+    root.height = Extent::Fraction(0.5);
+    h.input(Input::Command(HostCommand::Transient(t)));
+    let p = Point::default();
+    assert!(sync(&mut h, &mut child, p));
+    let card = settled_card(&mut child);
+    assert_eq!(card, Rect::new(-312., 409., 952., 369.));
+    h.stage.drain_events().for_each(drop);
+    // 换算到非整数 DIP 后首帧即按新工作区的支点向上展开。
+    let work = Rect::new(-640. / 1.5, 0., 1280. / 1.5, 1024. / 1.5);
+    child.stage.move_to_monitor(
+        Viewport {
+            monitor: work,
+            work,
+        },
+        child.now,
+    );
+    assert!(sync(&mut h, &mut child, p));
+    let card = child.blob(&CARD).contour.rect();
+    let available = Size::new((work.width - 16.) * 0.5, (work.height - 16.) * 0.75);
+    near(card.x, work.x + 8.);
+    near(card.width, available.width);
+    near(card.bottom(), 8. + available.height);
+    near(card.height, available.height * 0.5);
+    assert!(
+        h.stage
+            .drain_events()
+            .eq([StageEvent::TransientLayout(id("panel"), available)])
+    );
 }
 
 #[test]
@@ -144,7 +278,7 @@ fn fill_is_stable_at_fractional_dpi_and_fixed_tiers_clear_the_anchor() {
         let mut v = viewport();
         v.work = Rect::new(-376. / dpi, 32. / dpi, 1920. / dpi, 1048. / dpi);
         child.input(Input::Viewport(v));
-        let mut t = panel(TransientAnchor::WorkArea { x: 1., y: 1. });
+        let mut t = panel(TransientAnchor::work_area(1., 1.));
         let root = t.root.as_mut().unwrap();
         root.max = Size::new(f32::MAX, f32::MAX);
         root.width = Extent::Fraction(1.);
@@ -214,7 +348,10 @@ fn padded_slider_fits_the_available_width_instead_of_only_its_padding() {
 fn root_scroll_and_pager_keep_body_and_page_marks_interactive_in_their_own_areas() {
     let (mut h, mut child) = (Host::new(false), Host::new(false));
     let p = Point::new(400., 360.);
-    let mut t = panel(TransientAnchor::WorkArea { x: 0.5, y: 0.5 });
+    let mut t = panel(TransientAnchor::WorkArea {
+        align: Point::new(0.5, 0.25),
+        pivot: Point::new(0.5, 0.),
+    });
     let root = t.root.as_mut().unwrap();
     root.height = Extent::Fit;
     root.min = Size::default();
@@ -287,6 +424,14 @@ fn root_scroll_and_pager_keep_body_and_page_marks_interactive_in_their_own_areas
     let point = child.blob(&CARD).contour.center;
     child.input(Input::Wheel { point, delta: 120 });
     assert!(sync(&mut h, &mut child, p));
+    child.tick();
+    let mut clip = None;
+    child.stage.draw_commands(|c| {
+        if let Some(rect) = c.page_clip {
+            clip = Some(rect);
+        }
+    });
+    near(clip.unwrap().midpoint().y, point.y);
     assert!(
         h.stage
             .drain_events()

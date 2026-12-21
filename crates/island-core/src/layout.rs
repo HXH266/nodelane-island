@@ -873,6 +873,13 @@ impl<'a> Measure<'a> {
                 parent_axis.size(min.max(0.), 0.)
             }
             ViewKind::Text(t) => self.text.measure_text(t, width, self.lines(t)),
+            ViewKind::TextEditor { options, .. }
+                if slot == Slot::Root && !options.style.multiline && !self.in_button =>
+            {
+                // 单行输入随同排其他控件分配余宽，不随查询文字伸缩。
+                flex_x = true;
+                Size::new(0., options.style.line_height())
+            }
             ViewKind::ScrollText { .. } | ViewKind::TextEditor { .. } => {
                 if !matches!(slot, Slot::Bottom | Slot::Root) || !path.is_empty() || top.is_none() {
                     return None;
@@ -1050,12 +1057,7 @@ impl<'a> Measure<'a> {
                     node: n.id.clone(),
                     path: n.path.clone(),
                     pages: n.children.iter().map(|c| c.id.clone()).collect(),
-                    viewport: Rect::new(
-                        rect.x - out.size.width * 0.5,
-                        rect.y - out.size.height * 0.5,
-                        rect.width,
-                        rect.height,
-                    ),
+                    viewport: rect,
                 }));
                 if count == 1 {
                     return;
@@ -1106,13 +1108,18 @@ impl<'a> Measure<'a> {
             ViewKind::Spacer { .. } => return,
             ViewKind::ScrollText { content, .. } | ViewKind::TextEditor { content, .. } => {
                 if n.path.slot == Slot::Root {
-                    // 让首末行和滚动条避开圆角，否则视口四角在形变期间始终无法进入轮廓。
-                    // 已有的 padding 和居中留白计入安全距离。
-                    let safe = out.radius * 0.5;
-                    let right = rect.right().min(out.size.width - safe);
-                    let bottom = rect.bottom().min(out.size.height - safe);
-                    rect.x = rect.x.max(safe);
-                    rect.y = rect.y.max(safe);
+                    // 滚动正文四边避让圆角；单行编辑框不能裁掉行高，贴顶或贴底时改为左右避让。
+                    let inset = out.radius * 0.5;
+                    let (x, y) = if matches!(n.view.kind, ViewKind::TextEditor { .. }) {
+                        let edge = rect.y.min(out.size.height - rect.bottom());
+                        (if edge < inset { out.radius } else { inset }, 0.)
+                    } else {
+                        (inset, inset)
+                    };
+                    let right = rect.right().min(out.size.width - x);
+                    let bottom = rect.bottom().min(out.size.height - y);
+                    rect.x = rect.x.max(x);
+                    rect.y = rect.y.max(y);
                     rect.width = right - rect.x;
                     rect.height = bottom - rect.y;
                 }
@@ -1863,7 +1870,9 @@ pub(crate) fn expanded_with_scroll(
     spec.row *= ratio;
     spec.y *= ratio;
     spec.gap *= ratio;
-    let x = spec.x.min(w * 0.5);
+    // 极窄时先收紧两侧留白和空栏，尽量给顶行留出一个标准按钮的宽度。
+    let spare = |width: f32| ((width - 36.) * 0.5).max(0.);
+    let x = spec.x.min(spare(w));
     let width = w - 2. * x;
     let mut m = Measure::new(text, Some(tier), None);
     m.previous_scroll = previous_scroll;
@@ -1873,17 +1882,20 @@ pub(crate) fn expanded_with_scroll(
         m.draw(&layer, Rect::new(0., 0., w, h), 1., None, &mut out);
         m.seen.clear();
     }
-    let gap = 12.0f32.min(width * 0.5);
+    let gap = 12.0f32.min(spare(width));
     let room = width - 2. * gap;
     // 窄屏允许中栏截断，左右栏最多占 1/4、1/2，避免把顶行操作挤成零宽。
-    let lw = spec.row.min(room * 0.25);
+    let mut lw = spec.row.min(room * 0.25);
+    if v.leading.is_none() {
+        lw = lw.min(spare(room));
+    }
     let max_trailing = 88.0f32.min(room * 0.5);
     let leading = m.root(v.leading.as_ref(), Slot::Leading, lw);
     let center = m.root(v.center.as_ref(), Slot::Center, (room - lw).max(0.));
     let trailing = m.root(v.trailing.as_ref(), Slot::Trailing, max_trailing);
     let tw = trailing
         .as_ref()
-        .map_or(36., |n| n.max.width.clamp(36., 88.))
+        .map_or(36f32.min(spare(room)), |n| n.max.width.clamp(36., 88.))
         .min(max_trailing);
     let center_rect = Rect::new(x + lw + gap, spec.y, (room - lw - tw).max(0.), spec.row);
     m.slot(

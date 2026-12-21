@@ -6,7 +6,9 @@ Phase 0 采用方案 A。渲染窗口使用 `WS_EX_NOREDIRECTIONBITMAP | WS_EX_L
 
 [正文编辑框](../plugin-api/views/content.md#正文编辑框)只在用户激活后借用输入窗焦点。设置 `autofocus` 时，点击或键盘展开授权一次，正文可交互后兑现，悬停和插件刷新不授权。`WS_EX_NOREDIRECTIONBITMAP` 下普通 GDI 子窗口没有可见表面，故使用 `WS_CHILD | WS_EX_LAYERED` 的单行或多行 `EDIT`，按正文实时位置和 DPI 布局，受输入窗区域裁剪。宿主与桌面测试进程均声明 Windows 10 兼容性，以启用分层子窗口。输入法上下文仅从两个顶层窗解除，子窗口保留系统输入法、选区和撤销栈。
 
-指针所在显示器可能与 Dock 不同。为让 [Transient](0008-display-model-channels-attached-expansion.md#transient) 原地展开，宿主按需在同一 UI 线程上创建另一对非激活窗口，按触发屏的工作区和 DPI 独立布局。这样 Dock 与 Detached Blob 保持原位，两个显示器仍共用输入仲裁与合成帧时钟。
+指针所在显示器可能与 Dock 不同。为让 [Transient](0008-display-model-channels-attached-expansion.md#transient) 原地展开，宿主按需在同一 UI 线程上创建另一对默认不激活的窗口，按触发屏的工作区和 DPI 独立布局。这样 Dock 与 Detached Blob 保持原位，两个显示器仍共用输入仲裁与合成帧时钟。
+
+[临时岛单行输入试验](../plugin-api/views/content.md#临时岛单行输入试验)沿用原生 `EDIT`。子窗口位于绘制层之上，故只允许一个编辑框沿横纵栈布局。隐藏试绘不借焦点；显式自动聚焦在显示首帧后兑现。编辑期间撤掉岛外输入监听，以实际失焦为准，避免误关输入法候选窗。退场先归还焦点再隐藏输入窗。
 
 现行区域更新和输入捕获规则见[窗口与输入](../ARCHITECTURE.md#窗口与输入)。下表为 Phase 0 方案对照，运动时使用内接矩形的探针数据不代表当前实现。
 

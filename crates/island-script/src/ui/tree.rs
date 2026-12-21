@@ -375,17 +375,38 @@ struct Callback {
 pub(crate) struct Actions {
     callbacks: Vec<Callback>,
     expanded_size: ExpandedSize,
+    root_editor: Option<Vec<usize>>,
 }
 
 impl Actions {
+    pub(crate) fn root_editor<'a>(
+        &mut self,
+        root: Option<&'a mut TransientRoot>,
+    ) -> Result<Option<&'a mut View>> {
+        let (Some(root), Some(path)) = (root, self.root_editor.take()) else {
+            return Ok(None);
+        };
+        // 系统 EDIT 总在绘制层上方，仅允许横纵栈，不能盖住其他交互或嵌入按钮。
+        let mut view = &mut root.view;
+        for i in path {
+            let (ViewKind::HStack(s) | ViewKind::VStack(s)) = &mut view.kind else {
+                return Err(Error::runtime(
+                    "Transient text_editor requires hstack or vstack ancestors",
+                ));
+            };
+            view = &mut s.children[i];
+        }
+        Ok(Some(view))
+    }
+
     // End 和下一次 Upsert 可能合并，不能只靠 VM 代次和 Key 识别一篇连续在场的文档。
     // 直接复用 ViewPath 的代次校验，让焦点、输入收件箱和回调同时失效。
     pub(crate) fn bind_editor(
         &mut self,
-        bottom: Option<&mut View>,
+        field: Option<&mut View>,
         previous: Option<(Key, u64)>,
     ) -> Option<(Key, u64)> {
-        let view = bottom?;
+        let view = field?;
         let ViewKind::TextEditor { generation, .. } = &mut view.kind else {
             return None;
         };
@@ -632,6 +653,29 @@ impl Snapshot {
             Kind::Built(ViewKind::Image(image)) => {
                 super::image::layer(&value, image, slot, self.actions.expanded_size)?
             }
+            Kind::Built(kind @ ViewKind::TextEditor { options, .. }) if slot == Slot::Root => {
+                if options.style.multiline
+                    || self.pager.is_some()
+                    || self.actions.root_editor.is_some()
+                    || key.is_none()
+                    || !controls
+                {
+                    return Err(Error::runtime(
+                        "Transient requires a single uniquely keyed, single-line text_editor without pager",
+                    ));
+                }
+                // 临时岛关闭即撤销文档，不能承诺在关闭之后交付草稿。需要保存时显式确认。
+                if [EditorEvent::Commit, EditorEvent::Cancel, EditorEvent::Blur]
+                    .into_iter()
+                    .any(|event| options.listens(event))
+                {
+                    return Err(Error::runtime(
+                        "Transient text_editor uses on_change and on_submit, not on_commit, on_cancel or on_blur",
+                    ));
+                }
+                self.actions.root_editor = Some(self.path.clone());
+                kind.clone()
+            }
             Kind::Built(kind) => {
                 if matches!(
                     kind,
@@ -643,7 +687,7 @@ impl Snapshot {
                     || key.is_none())
                 {
                     return Err(Error::runtime(
-                        "scroll_text and text_editor require a unique key, no pager and expanded.bottom in M, L or XL; scroll_text also supports Transient expanded.root",
+                        "scroll_text and text_editor require a unique key, no pager and expanded.bottom in M, L or XL, or Transient expanded.root",
                     ));
                 }
                 // 头像已在构造时解码，不经 Lua 子树；按布局的树序占用 Key，避免后续动作误接。
@@ -892,10 +936,8 @@ pub(crate) fn transient_views(
         tree.actions.expanded_size = ExpandedSize::Xl;
         let max = Size::new(max_w, max_h);
         let view = tree.node(value, Slot::Root, None, max, true)?;
-        if !content(&view) || matches!(view.kind, ViewKind::TextEditor { .. }) {
-            return Err(Error::runtime(
-                "Transient requires nonempty root content without text_editor",
-            ));
+        if !content(&view) {
+            return Err(Error::runtime("Transient requires nonempty root content"));
         }
         let root = TransientRoot {
             view,
@@ -914,7 +956,9 @@ pub(crate) fn transient_views(
             views.expanded.bottom.as_ref().map(|v| &v.kind),
             Some(ViewKind::TextEditor { .. })
         ) {
-            return Err(Error::runtime("Transient does not support text_editor"));
+            return Err(Error::runtime(
+                "Transient text_editor requires expanded.root",
+            ));
         }
         (views, None, actions)
     };

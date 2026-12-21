@@ -204,12 +204,12 @@
 
 ---@class IslandTextEditorOptions: IslandColorOptions
 ---@field key string # 同一文档使用稳定 Key，切换文档必须换 Key。
----@field placeholder? string # 正文为空时显示，默认「点击输入…」。
+---@field placeholder? string # 阅读态正文为空时显示，默认「点击输入…」。
 ---@field multiline? boolean # 默认 true。单行正文和提示不能含换行。
 ---@field enter_behavior? "newline"|"submit" # 多行默认换行，也可设为确认；单行仅支持确认。
 ---@field max_length? integer # 1..32767，默认 32767。按 UTF-16 计，换行计 CRLF。
 ---@field readonly? boolean # 只读时仍可选取和复制，可省略所有回调。
----@field autofocus? boolean # 默认 false。仅点击或键盘展开时自动进入编辑。
+---@field autofocus? boolean # 默认 false。仅用户展开时自动进入编辑一次，含快捷命令直接展开。
 ---@field style? IslandTextStyle # 默认 subtitle。
 ---@field font? string # 本机字族名称，最多 31 个 UTF-16 单元。
 ---@field font_size? number # 8..48 DIP，默认沿用 style 字号。
@@ -217,10 +217,12 @@
 ---@field on_focus? IslandEditorCallback # 进入编辑，选区已就位。
 ---@field on_change? IslandEditorCallback # 输入后的草稿全文，LF 换行，可合并。
 ---@field on_selection_change? IslandEditorCallback # 光标或选区移动。
----@field on_commit? IslandEditorCallback # 退出编辑且正文有变化时回传全文。用新快照确认。
----@field on_submit? IslandEditorCallback # 显式确认，正文未变也通知。
----@field on_cancel? IslandEditorCallback # 声明后 Esc 放弃草稿，回传入场正文和选区；否则 Esc 提交改动。
----@field on_blur? IslandEditorCallback # 编辑结束时最后通知。可编辑时至少提供 on_change、on_commit、on_submit、on_blur 之一。
+---@field on_previous? IslandEditorCallback # 试验：单行编辑时按 ↑，组词和组合键除外。
+---@field on_next? IslandEditorCallback # 试验：单行编辑时按 ↓，组词和组合键除外。
+---@field on_commit? IslandEditorCallback # 仅 Activity。退出编辑且正文有变化时回传全文。用新快照确认。
+---@field on_submit? IslandEditorCallback # 显式确认，正文未变也通知。临时岛订阅后由插件决定是否关闭。
+---@field on_cancel? IslandEditorCallback # 仅 Activity。声明后 Esc 放弃草稿，回传入场正文和选区；否则 Esc 提交改动。
+---@field on_blur? IslandEditorCallback # 仅 Activity。编辑结束时最后通知。可编辑时至少提供 on_change、on_commit、on_submit、on_blur 之一。
 
 ---@class IslandStepperOptions: IslandColorOptions
 ---@field key string # Non-empty, stable and unique within the presentation. Change it when switching targets.
@@ -318,7 +320,7 @@
 ---@field spacer fun(min?: number, opts?: IslandViewOptions): IslandView
 ---@field text fun(content: string|(string|IslandTextSpan)[], opts?: IslandTextOptions): IslandView # 1–64 个连续片段，按原样拼接为一个 View。
 ---@field scroll_text fun(text: string, opts: IslandScrollTextOptions): IslandView # M/L/XL 的 expanded.bottom 根节点或临时岛的 expanded.root，与 pager 互斥。
----@field text_editor fun(text: string, opts: IslandTextEditorOptions): IslandView # 0.4.7 起，仅限 Activity 的 M/L/XL expanded.bottom 根节点，与 pager 互斥。按 CRLF 计最多 32767 个 UTF-16 单元。
+---@field text_editor fun(text: string, opts: IslandTextEditorOptions): IslandView # 0.4.7 起支持 Activity 的 M/L/XL expanded.bottom 根节点，与 pager 互斥。按 CRLF 计最多 32767 个 UTF-16 单元。试验：临时岛 expanded.root 可直接或经横纵栈放一个单行编辑框，可编辑时需 on_change 或 on_submit。
 ---@field image_source fun(src: IslandImageSource): IslandImageResource # 0.4.7 起，同步拷贝，失败抛错。
 ---@field image fun(src: IslandImageSource|nil, opts?: IslandImageOptions): IslandView # nil requires a placeholder.
 ---@field avatar_group fun(items: IslandAvatar[], opts?: IslandAvatarGroupOptions): IslandView
@@ -399,7 +401,13 @@
 ---@field update fun(self: IslandAlert, spec: IslandAlertPatch)
 ---@field dismiss fun(self: IslandAlert)
 
----@alias IslandTransientAnchor "pointer"|"dock"|"work_area"|IslandActivity|{align_x?: number, align_y?: number}|{x: integer, y: integer, w: integer, h: integer}
+---@class IslandWorkAreaAnchor # 至少指定一项，均为 0–1 的比例。
+---@field align_x? number # 工作区水平定位点，默认 0.5。
+---@field align_y? number # 工作区垂直定位点，默认 0.5。
+---@field pivot_x? number # 窗口水平支点，默认跟随 align_x。0 固定左沿，1 固定右沿。
+---@field pivot_y? number # 窗口垂直支点，默认跟随 align_y。0 固定上沿向下伸缩，1 固定下沿向上伸缩。
+
+---@alias IslandTransientAnchor "pointer"|"dock"|"work_area"|IslandActivity|IslandWorkAreaAnchor|{x: integer, y: integer, w: integer, h: integer}
 ---@alias IslandTransientExtent number|"fit"|"fill"|string # 正数 DIP、按内容、用满可用空间或百分比字符串（如 "75%"）。
 
 ---@class IslandTransientSize
@@ -419,7 +427,7 @@
 ---@class IslandTransientSpec
 ---@field channel? string # Activity 渠道，默认 default。off 时抑制。
 ---@field accent? IslandColor
----@field anchor? IslandTransientAnchor # 默认 pointer。工作区对齐比例 0–1；矩形使用虚拟桌面物理像素。
+---@field anchor? IslandTransientAnchor # 默认 pointer。首发固定定位点与伸缩支点；矩形使用虚拟桌面物理像素。
 ---@field initial? "compact"|"expanded" # 默认 compact。仅岛上操作或快捷命令回调可直接展开。
 ---@field view IslandTransientViews # expanded 必填；直接展开时可省略 compact。
 ---@field on_layout? fun(available: {w: number, h: number}) # 首次和可用宽高变化时异步通知（DIP）。

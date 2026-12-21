@@ -440,11 +440,23 @@ pub(crate) struct ContentPlan<'a> {
     pub accent: Color,
 }
 
+impl ContentPlan<'_> {
+    // 图元和分页裁剪都从布局左上角换算到同一支点，退场继续使用原布局的局部坐标。
+    fn local(&self, rect: Rect) -> Rect {
+        translated(
+            rect,
+            self.center.x - self.layout.size.width * 0.5,
+            self.center.y - self.layout.size.height * 0.5,
+        )
+    }
+}
+
 /// 展开体全局唯一，页内容和右侧指示器共用一个可打断的连续页坐标。
 pub(crate) struct Pager {
     pub blob: BlobId,
     pub owner: Owner,
     pub layout: Arc<PagerLayout>,
+    viewport: Rect,
     pub index: u8,
     pub position: Spring,
     /// 起拖时的指针 Y（DIP）和连续页坐标。
@@ -464,7 +476,7 @@ impl Pager {
     }
 
     pub fn travel(&self) -> f32 {
-        self.layout.viewport.height + 16.
+        self.viewport.height + 16.
     }
 
     fn progress(&self) -> f32 {
@@ -544,6 +556,7 @@ impl Content {
             {
                 if old.layout.pages == layout.pages {
                     old.layout = layout.clone();
+                    old.viewport = plan.local(layout.viewport);
                     return false;
                 }
                 // 增删或重排时跟随原页 Key；原页消失就取就近的有效页，并撤销旧手势。
@@ -574,6 +587,7 @@ impl Content {
                     old.index = index;
                     old.drag_origin = None;
                     old.layout = layout.clone();
+                    old.viewport = plan.local(layout.viewport);
                     return true;
                 }
             }
@@ -593,7 +607,7 @@ impl Content {
                             y.target + offset,
                             y.velocity() - old.position.velocity() * old.travel(),
                         );
-                        t.exit_clip = Some(old.layout.viewport);
+                        t.exit_clip = Some(old.viewport);
                     }
                 }
                 if t.live && matches!(t.item.paint, Paint::PageIndicator { index: None, .. }) {
@@ -606,6 +620,7 @@ impl Content {
             blob: plan.blob,
             owner: plan.owner.clone(),
             layout: layout.clone(),
+            viewport: plan.local(layout.viewport),
             index,
             position: Spring::new(f32::from(index)),
             drag_origin: None,
@@ -662,7 +677,7 @@ impl Content {
             opacity *= alpha;
             if offset != 0. {
                 offset_y = offset;
-                viewport = Some(pager.layout.viewport);
+                viewport = Some(pager.viewport);
             }
         }
         let clip = viewport.map(|rect| {
@@ -1005,11 +1020,7 @@ impl Content {
         for plan in plans {
             let (blob, owner, layout) = (&plan.blob, plan.owner, plan.layout);
             for p in &layout.primitives {
-                let local = translated(
-                    p.rect,
-                    plan.center.x - layout.size.width * 0.5,
-                    plan.center.y - layout.size.height * 0.5,
-                );
+                let local = plan.local(p.rect);
                 // 路径包含 Slot，只能在同一 Presentation 内续接；跨呈现须有显式 Key。
                 let into_page = p.page.is_some() && self.current_page(p);
                 let scroll = matches!(p.paint, Paint::ScrollText(_));

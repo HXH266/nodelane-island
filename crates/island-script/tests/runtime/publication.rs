@@ -437,7 +437,8 @@ fn direct_transient_validates_before_consuming_the_click_and_routes_its_root() {
             for _,size in ipairs {{w=0}, {w="125%"}, {h=0/0}, {w=1/0}, {min_w=70,max_w=50}} do
                 assert(not pcall(island.transient, {initial="expanded", view={expanded={root=ui.text("x"), size=size}}}))
             end
-            for _,anchor in ipairs {"unknown", {align_x=-1}, {x=1,y=2,w=0,h=6}, {x=2147483647,y=0,w=1,h=1}} do
+            for _,anchor in ipairs {"unknown", {align_x=-1}, {pivot_y=0/0}, {align_y=0.2,pivot_y=1.1},
+                {pivot_x="0"}, {x=1,y=2,w=0,h=6}, {x=2147483647,y=0,w=1,h=1}} do
                 assert(not pcall(island.transient, {initial="expanded", anchor=anchor, view=content("bad")}))
             end
             assert(not pcall(island.transient, {initial="expanded", view={expanded={root=ui.text("x"),center=ui.text("y")}}}))
@@ -485,6 +486,89 @@ fn direct_transient_validates_before_consuming_the_click_and_routes_its_root() {
     assert!(host.route(stage_event(&mut main)));
     assert!(matches!(next(&host), HostCommand::End(_)));
     assert_eq!(&*activity(&host).id.id, "clicked");
+}
+
+#[test]
+fn transient_single_line_editor_keeps_its_document_and_revokes_late_submits() {
+    let f = Fixture::new();
+    f.plugin("field", r#"
+        local ui, panel = island.ui
+        local function render(text)
+            local header = {ui.text_editor(text, {
+                    key="q", multiline=false, autofocus=true,
+                    on_change=function(value) panel:update {view=render(value)} end,
+                    on_next=function(value) island.activity {id="next:"..value} end,
+                    on_submit=function(value) island.activity {id="submit:"..value} end,
+            })}
+            if text ~= "" then table.insert(header, 1, ui.symbol("Search")) end
+            return {expanded={size={w=600}, root=ui.vstack {
+                ui.hstack(header), ui.text("结果", {frame={h=text == "" and 300 or 60}})
+            }}}
+        end
+        island.activity {view=function() return {expanded={center=ui.button(ui.text("打开"),function()
+            local a = ui.text_editor("", {key="a", multiline=false, readonly=true})
+            local b = ui.text_editor("", {key="b", multiline=false, readonly=true})
+            for _,root in ipairs {ui.hstack {a,b}, ui.zstack {a}, ui.pager {a,b},
+                ui.button(a, function() end), ui.text_editor("", {key="m", readonly=true}),
+                ui.text_editor("", {key="q", multiline=false, on_commit=function() end})} do
+                assert(not pcall(island.transient, {initial="expanded", view={expanded={root=root}}}))
+            end
+            panel = island.transient {initial="expanded", anchor={align_y=0.25, pivot_y=0}, view=render("")}
+        end)}} end}
+        island.on("check", function() island.activity {id="checked"} end)
+    "#);
+    let host = f.start();
+    let a = activity(&host);
+    assert!(host.route(button(Owner::Activity(a.id), &a.views, 0)));
+    let t = transient(&host);
+    let id = t.id.clone();
+    let (mut main, mut child) = (test_stage(false), test_stage(false));
+    let now = Duration::ZERO;
+    main.handle(Input::Command(HostCommand::Transient(t)), now);
+    assert!(main.sync_transient(&mut child, Rect::default(), now));
+    child.advance(0., now);
+    let (cmd, _) = child.editor_view().unwrap();
+    let editor_y = cmd.rect.y;
+    let edit = |kind| TextEdit {
+        id: id.clone(),
+        node: cmd.node.clone(),
+        path: cmd.path.clone(),
+        text: "记".into(),
+        selection: Default::default(),
+        kind,
+    };
+    let change = edit(EditorEvent::Change);
+    let submit = edit(EditorEvent::Submit);
+    let next_item = edit(EditorEvent::Next);
+    child.editor_event(change);
+    assert!(main.sync_transient(&mut child, Rect::default(), now));
+    for event in main.drain_events() {
+        assert!(host.route(event));
+    }
+    let update = next(&host);
+    assert!(matches!(update, HostCommand::UpdateTransient(_)));
+    main.handle(Input::Command(update), now);
+    assert!(main.sync_transient(&mut child, Rect::default(), now));
+    assert_eq!(
+        child.editor_view().unwrap().0.path.children.as_ref(),
+        &[0, 1]
+    );
+    // 展开途中就收到首个搜索结果，输入框与上沿都不应随高度移动。
+    for i in 1..=90 {
+        child.advance(0.016, Duration::from_millis(i * 16));
+        let top = child.frame().blobs[0].contour.rect().y;
+        assert!((top - 184.).abs() < 0.01, "top={top}");
+        let y = child.editor_view().unwrap().0.rect.y;
+        assert!((y - editor_y).abs() < 0.01, "editor: {editor_y} -> {y}");
+    }
+    assert!(host.route(StageEvent::TextEditor(next_item)));
+    assert_eq!(activity(&host).id.id.as_ref(), "next:记");
+    assert!(host.route(StageEvent::TextEditor(submit.clone())));
+    assert_eq!(activity(&host).id.id.as_ref(), "submit:记");
+    assert!(host.route(StageEvent::TransientEnded(id)));
+    assert!(host.route(StageEvent::TextEditor(submit)));
+    send_event(&host, "field", "check");
+    assert_eq!(activity(&host).id.id.as_ref(), "checked");
 }
 
 #[test]
@@ -590,7 +674,7 @@ fn transient_validates_before_replacement_and_stops_actions_at_end() {
     assert_eq!(first.channel.as_ref(), "default");
     assert_eq!(
         first.anchor,
-        island_core::activity::TransientAnchor::WorkArea { x: 0.5, y: 0.75 }
+        island_core::activity::TransientAnchor::work_area(0.5, 0.75)
     );
     assert_eq!(first.accent, Some(Color::rgb(0xff9f0a)));
     let expanded = StageEvent::TransientExpanded(first.id.clone());

@@ -316,10 +316,12 @@ pub enum EditorEvent {
     Submit,
     Cancel,
     SelectionChange,
+    Previous,
+    Next,
 }
 
 impl EditorEvent {
-    pub const fn bit(self) -> u8 {
+    pub const fn bit(self) -> u16 {
         1 << self as u8
     }
 }
@@ -334,7 +336,7 @@ pub struct EditorOptions {
     pub submit_on_enter: bool,
     pub selection: Option<TextSelection>,
     /// 只传订阅位，不把 Lua 回调带到 UI 线程。
-    pub events: u8,
+    pub events: u16,
 }
 
 impl EditorOptions {

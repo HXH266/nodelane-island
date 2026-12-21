@@ -55,7 +55,10 @@ pub(crate) struct BoxMotion {
 
 impl BoxMotion {
     pub fn new(rect: Rect, radius: f32) -> Self {
-        let center = rect.midpoint();
+        Self::new_at(rect, radius, None)
+    }
+    pub fn new_at(rect: Rect, radius: f32, pivot: Option<Point>) -> Self {
+        let center = pivot.unwrap_or_else(|| rect.midpoint());
         Self {
             x: Spring::new(center.x),
             y: Spring::new(center.y),
@@ -66,7 +69,10 @@ impl BoxMotion {
         }
     }
     pub fn target(&mut self, rect: Rect, radius: f32) {
-        let center = rect.midpoint();
+        self.target_at(rect, radius, None);
+    }
+    pub fn target_at(&mut self, rect: Rect, radius: f32, pivot: Option<Point>) {
+        let center = pivot.unwrap_or_else(|| rect.midpoint());
         self.x.target = center.x;
         self.y.target = center.y;
         self.width.target = rect.width;

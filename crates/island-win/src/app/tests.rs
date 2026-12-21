@@ -1696,7 +1696,7 @@ fn repeated_device_loss_waits_for_a_future_deadline_and_resets_on_success() {
 }
 
 #[test]
-fn display_power_only_pauses_the_flush_clock_and_dim_resumes_it() -> Result<(), Error> {
+fn display_power_distinguishes_unknown_off_on_and_dim_for_both_clocks() -> Result<(), Error> {
     use windows::Win32::System::{
         Power::POWERBROADCAST_SETTING, SystemServices::GUID_SESSION_DISPLAY_STATUS,
     };
@@ -1706,12 +1706,14 @@ fn display_power_only_pauses_the_flush_clock_and_dim_resumes_it() -> Result<(), 
     let mut app = App::on_monitor(true, primary_monitor(), IslandScale::default())?;
     let (_tx, rx) = mailbox::channel(&app.monitor_point)?;
     let start = Instant::now();
-    for (state, length, off) in [
-        (0, 4, true),
-        (1, 0, true),
-        (2, 4, false),
-        (0, 4, true),
-        (1, 4, false),
+    for (state, length, on) in [
+        (1, 0, None),
+        (0, 4, Some(false)),
+        (1, 0, Some(false)),
+        (3, 4, Some(false)),
+        (2, 4, Some(true)),
+        (0, 4, Some(false)),
+        (1, 4, Some(true)),
     ] {
         let setting = POWERBROADCAST_SETTING {
             PowerSetting: GUID_SESSION_DISPLAY_STATUS,
@@ -1728,7 +1730,7 @@ fn display_power_only_pauses_the_flush_clock_and_dim_resumes_it() -> Result<(), 
             );
         }
         assert!(app.messages(&rx, start, &mut |_| {})?);
-        assert_eq!(app.display_off, CLOCK.is_none() && off);
+        assert_eq!(app.display_on, on);
     }
     Ok(())
 }

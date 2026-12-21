@@ -106,7 +106,7 @@ note = island.activity {
 | 选项 | 规则 |
 | --- | --- |
 | `key` | 必填，遵循[滚动正文](#滚动正文)的唯一性要求。同一 Activity 用 `set` 连续刷新同一 Key 时保留草稿、撤销栈和选区。切换文档须换 Key。 |
-| `placeholder` | 空正文提示，默认「点击输入…」，不能全为空白或含 NUL，不写入正文。 |
+| `placeholder` | 阅读态的空正文提示，默认「点击输入…」，不能全为空白或含 NUL，不写入正文。 |
 | `multiline` | 默认 `true`。`false` 使用单行编辑框，输入时水平滚动；正文与提示不能含换行。切换单行与多行在下次进入编辑时生效。 |
 | `enter_behavior` | 多行默认 `"newline"`；设为 `"submit"` 后 `Enter` 确认、`Shift+Enter` 换行。单行仅支持 `"submit"`，可省略。`Ctrl+Enter` 始终确认。 |
 | `max_length` | 整数 1–32,767，默认 32,767，按 Windows UTF-16 单元计。换行占 CRLF 两个单元，替换选区后空间不足时按回车换行无效。粘贴后若有单个换行符无法补成 CRLF，会用空格保留分隔。传入正文超限会报错。编辑时调低上限不会截断已有草稿。 |
@@ -119,13 +119,14 @@ note = island.activity {
 
 ### 编辑事件
 
-所有回调均为 `function(text, selection)`，参数是该次事件的完整正文和选区。只需文字时可省略第二个形参。可编辑时至少提供 `on_change`、`on_commit`、`on_submit`、`on_blur` 之一；只读时均可省略。
+所有回调均为 `function(text, selection)`，参数是该次事件的完整正文和选区。只需文字时可省略第二个形参。以下是 Activity 的规则；[临时岛](#临时岛单行输入试验)的确认和关闭规则不同。可编辑时至少提供 `on_change`、`on_commit`、`on_submit`、`on_blur` 之一；只读时均可省略。
 
 | 回调 | 触发条件 |
 | --- | --- |
 | `on_focus` | 取得原生焦点，初始选区已就位。 |
 | `on_change` | 草稿变化，包括粘贴、删除、撤销和输入法上屏。适合做预览；不要把它当成不可撤销的保存。 |
 | `on_selection_change` | 光标或选区改变，包括只移动光标。 |
+| `on_previous`、`on_next`（试验） | 仅 `multiline = false`。分别订阅无修饰键的 `↑`、`↓`，组词期间留给输入法。若严重积压导致无法接收方向键，宿主会取消同一草稿的下一次确认，避免执行错误选项。 |
 | `on_commit` | 结束时正文不同于入场值，且没有取消。 |
 | `on_submit` | `Ctrl+Enter` 或配置为确认的 `Enter`。在 `on_commit` 之后调用，正文未变也通知。 |
 | `on_cancel` | **声明后才会使 `Esc` 放弃草稿**，传入入场正文和初始选区，跳过 `on_commit`、`on_submit`。若已在 `on_change` 更新插件状态，可在这里恢复。 |
@@ -164,6 +165,41 @@ title = island.activity {
                     on_cancel = function(text) title:set { text = text, status = "已取消" } end,
                 }),
             },
+        }
+    end,
+}
+```
+
+### 临时岛单行输入试验
+
+仅试验构建支持。`expanded.root` 可直接使用一个 `multiline = false` 的编辑框，或用 `ui.hstack`、`ui.vstack` 嵌套。它分配同排余宽，须使用唯一 `key`。同一次发布的 `update` 保留同 Key 的原生草稿、选区和撤销栈。输入法组词期间，方向键、确认和取消优先交给输入法。
+
+- 点击编辑框可借用焦点。设置 `autofocus = true` 后，用户点开胶囊或授权直接展开时，首帧显示后自动聚焦一次。刷新不重新授权。点击面板内按钮时保留编辑。
+- 可编辑时至少订阅 `on_change` 或 `on_submit`。可用 `on_focus`、`on_selection_change`、`on_previous`、`on_next`。订阅 `on_submit` 后，Enter 将完整草稿交给插件，插件可保留面板或调用 `dismiss()`。
+- 未订阅确认时按 Enter、按 Esc 或 Tab、实际失焦均关闭。关闭即撤销未处理的编辑事件，不支持 `on_commit`、`on_cancel`、`on_blur`。需要清理时使用[发布句柄的关闭规则](../publication.md#更新与关闭)。
+
+在 Header 的 `==Commands==` 中声明 `toggle = { label = "快速输入" }`，然后注册：
+
+```lua
+local ui, panel = island.ui
+local function close()
+    panel:dismiss()
+    panel = nil
+end
+island.commands {
+    toggle = function()
+        if panel then return close() end
+        panel = island.transient {
+            initial = "expanded", anchor = { align_y = 0.24, pivot_y = 0 },
+            view = { expanded = {
+                size = { w = 480 },
+                root = ui.text_editor("", {
+                    key = "query", multiline = false, autofocus = true,
+                    padding = { x = 24, y = 16 },
+                    on_submit = function(text) if text ~= "" then close() end end,
+                }),
+            } },
+            on_end = function() panel = nil end,
         }
     end,
 }

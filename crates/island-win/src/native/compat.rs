@@ -18,7 +18,7 @@ type WaitForClock = unsafe extern "system" fn(u32, *const HANDLE, u32) -> u32;
 
 // 两个进程都静态导入 DCompositionCreateDevice，只有 Win11 才导出合成器时钟。
 // 直接链接时钟会让 Win10 在进入 main 前就加载失败。
-pub(crate) static CLOCK: LazyLock<Option<WaitForClock>> = LazyLock::new(|| {
+static CLOCK: LazyLock<Option<WaitForClock>> = LazyLock::new(|| {
     // SAFETY: dcomp.dll 随进程常驻；按 dcomp.h 的原型调用该具名导出。
     unsafe {
         let dll = GetModuleHandleW(w!("dcomp.dll")).ok()?;
@@ -35,6 +35,11 @@ pub(crate) fn wait_for_frame(hz: u32) -> u32 {
         // SAFETY: 没有附加事件，沿用合成器原生的等待参数和返回状态。
         return unsafe { wait(0, std::ptr::null(), INFINITE) };
     }
+    wait_for_flush(hz);
+    0
+}
+
+pub(crate) fn wait_for_flush(hz: u32) {
     let start = Instant::now();
     // SAFETY: 在提交交换链的 UI 线程等待本进程的 DWM 更新。
     let flushed = unsafe { DwmFlush() };
@@ -45,7 +50,6 @@ pub(crate) fn wait_for_frame(hz: u32) -> u32 {
         let hz = if hz <= 1 { 60 } else { hz };
         std::thread::sleep(Duration::from_secs_f64(1. / f64::from(hz)).saturating_sub(elapsed));
     }
-    0
 }
 
 pub struct SystemFonts {

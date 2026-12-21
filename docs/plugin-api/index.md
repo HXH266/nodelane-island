@@ -11,7 +11,7 @@ Windows 11 / Windows 10 22H2 x64 · LuaJIT 2.1（Lua 5.1 语义）· 内核 API 
 - [加载与事件](runtime.md) — 开发目录、热重载、计时器、[时钟快照与进度绑定](views/progress.md#时钟快照与进度绑定)、诊断和恢复。
 - [HTTP 请求](http.md) — 同步请求、异步回调和取消。
 - [Windows 系统通知](notifications.md) — 订阅指定或所有应用、专属适配优先、替换与撤回。
-- [发布与预览](publication.md) — [Activity 活跃状态与按需显示](publication.md#activity)、一次提醒和[临时岛的定位、直接展开与单根 View](publication.md#transient)。
+- [发布与预览](publication.md) — [Activity 活跃状态与按需显示](publication.md#activity)、一次提醒、[临时岛的定位与伸缩支点](publication.md#首发与定位)、[单根 View](publication.md#展开布局)和[单行输入试验](views/content.md#临时岛单行输入试验)。
 
 ## 组织界面
 

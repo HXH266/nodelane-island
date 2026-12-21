@@ -112,7 +112,7 @@ fn transient_root_uses_the_whole_surface_and_sleeps_after_morphing() -> TestResu
         let mut t =
             TransientSnapshot::new(ActivityId::new("test", "direct"), ActivityViews::default());
         t.initial = TransientStart::Expanded(1);
-        t.anchor = TransientAnchor::WorkArea { x: 0.5, y: 0.5 };
+        t.anchor = TransientAnchor::work_area(0.5, 0.5);
         t.root = Some(Box::new(TransientRoot {
             width: Extent::Dip(704.),
             height: Extent::Fit,

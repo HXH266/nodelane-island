@@ -114,25 +114,24 @@ impl<M: TextMeasurer> Stage<M> {
             if !allow_pending || hit.toggle.is_some() {
                 return None;
             }
-            let layout = &self
+            let slot = self
                 .last_targets
                 .iter()
                 .find(|t| t.id == hit.blob)?
                 .segments
-                .first()?
-                .layout;
-            let button = layout
-                .primitives
-                .iter()
-                .find(|p| &p.id == node && p.paint.interactive() && self.content.current_page(p))?;
+                .first()?;
+            let button =
+                slot.layout.primitives.iter().find(|p| {
+                    &p.id == node && p.paint.interactive() && self.content.current_page(p)
+                })?;
             if button.page.is_some() {
                 // 页内容还没到位时不能把焦点环画在上一页的操作上。
                 return None;
             }
             let (center, sx, sy) = body.transform(self.reduced);
             let rect = Rect::new(
-                center.x + (button.rect.x - layout.size.width * 0.5) * sx,
-                center.y + (button.rect.y - layout.size.height * 0.5) * sy,
+                center.x + (slot.rect.x + button.rect.x) * sx,
+                center.y + (slot.rect.y + button.rect.y) * sy,
                 button.rect.width * sx,
                 button.rect.height * sy,
             );

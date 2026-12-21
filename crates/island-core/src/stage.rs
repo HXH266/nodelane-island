@@ -980,8 +980,8 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Input::Leave => self.leave(),
             Input::Down(p, gesture) => {
-                // 编辑框内的按下由系统控件消费。到达这里的是它以外的新操作。
-                if self.editing() {
+                // Activity 点其他控件先提交；临时岛的单行输入与面板同寿命，点选期间保留草稿。
+                if self.editing() && !self.is_transient() {
                     self.exit_interaction();
                 }
                 self.wheel_delta = 0;
@@ -1071,6 +1071,12 @@ impl<M: TextMeasurer> Stage<M> {
             self.emitted_canvas_hover.take_if(|h| &h.owner == owner);
         };
         for notice in self.arbiter.drain_notices() {
+            if let Notice::TransientEnded(id) | Notice::TransientReplaced(id) = &notice {
+                // 同批 Enter 后又关闭或换岛时，先撤销尚未投递的编辑，不能等插件收到关闭回执。
+                self.events
+                    .retain(|e| !matches!(e, StageEvent::TextEditor(edit) if edit.id == *id));
+                forget(&Owner::Activity(id.clone()));
+            }
             match notice {
                 Notice::AlertEnded(id, revision, reason) => {
                     forget(&Owner::Alert(id.clone()));
@@ -1078,11 +1084,9 @@ impl<M: TextMeasurer> Stage<M> {
                         .push(StageEvent::AlertEnded(id, revision, reason));
                 }
                 Notice::TransientEnded(id) => {
-                    forget(&Owner::Activity(id.clone()));
                     self.events.push(StageEvent::TransientEnded(id));
                 }
                 Notice::TransientReplaced(id) => {
-                    forget(&Owner::Activity(id.clone()));
                     self.events.push(StageEvent::TransientReplaced(id));
                 }
                 Notice::UndeclaredChannel(c) => {
@@ -1337,6 +1341,10 @@ impl<M: TextMeasurer> Stage<M> {
         let dock_viewport = self.anchor_viewport(Anchor::Dock);
         let dock_top = self.dock_top(dock_viewport);
         let dragging = self.dragging_blob();
+        let pinned = self
+            .pin
+            .as_ref()
+            .is_some_and(|p| p.center_offset().is_some());
         self.content.begin_frame(self.now, self.reduced);
         for c in &mut self.frame.clusters {
             let mut settled = true;
@@ -1354,11 +1362,16 @@ impl<M: TextMeasurer> Stage<M> {
                     .iter_mut()
                     .find(|b| b.id == id)
                     .expect("frame Blob has a Body");
-                bounds = bounds.union(b.geom.target_rect().outset(BLEED));
+                bounds = bounds.union(b.surface_rect(b.geom.target_rect()).outset(BLEED));
                 morph |= matches!(id, BlobId::Expanded(_)) || id.more();
-                if id.dock() {
+                if pinned {
+                    // 画布和轮廓都对齐变换后的支点，宽高变化不会改变光栅参照。
+                    let p = b.transform(self.reduced).0;
+                    blob.raster_x = p.x;
+                    blob.raster_y = p.y;
+                } else if id.dock() {
                     // 随收窄和贴边进度压平两个角。由实际边距决定方向，换边途中自然恢复圆角。
-                    let r = b.geom.rect();
+                    let r = b.surface_rect(b.geom.rect());
                     let work = dock_viewport.work;
                     let bar = smoothstep(
                         IDLE_SIZE.height,
@@ -1378,10 +1391,11 @@ impl<M: TextMeasurer> Stage<M> {
                 }
                 // 只看决定光栅原点的轴，正文滚动或按钮悬停不能让整个簇切回亚像素。
                 raster_stable &= b.geom.x.is_settled()
-                    && (blob.raster_x == blob.contour.center.x
+                    && (pinned
+                        || blob.raster_x == blob.contour.center.x
                         || b.geom.width.is_settled() && b.scale_x.is_settled())
                     && b.geom.y.is_settled()
-                    && b.geom.height.is_settled()
+                    && (pinned || b.geom.height.is_settled())
                     && b.scale.is_settled()
                     && b.hidden.is_settled()
                     && b.nudge.is_settled();
@@ -1485,6 +1499,7 @@ impl<M: TextMeasurer> Stage<M> {
             // 降动效的宽高弹簧可能先触及限速，按实时尺寸贴边，避免旧胶囊从展开体后露出。
             if self.reduced
                 && let Some(pin) = &self.pin
+                && pin.center_offset().is_none()
                 && matches!(b.id, BlobId::Expanded(_))
                 && !b.geom.settled()
             {
@@ -1508,12 +1523,11 @@ impl<M: TextMeasurer> Stage<M> {
             self.discard_expansion();
         }
         // 先兑现自动聚焦，再把正文的内容版本写入本帧。
-        if let Some(hit) = self.pending_editor.take() {
-            if self.editor_target(&hit).is_some() {
-                self.begin_editing(hit, None);
-            } else {
-                self.pending_editor = Some(hit);
-            }
+        if let Some(hit) = &self.pending_editor
+            && self.editor_target(hit).is_some()
+        {
+            let hit = self.pending_editor.take().expect("已核对自动聚焦目标");
+            self.begin_editing(hit, None);
         }
         self.rebuild_frame(dt);
         self.record_host_alert();
