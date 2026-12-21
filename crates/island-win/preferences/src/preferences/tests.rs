@@ -446,11 +446,11 @@ fn plugins() {
     click(&prefs, 400., 102.);
     shot(&prefs, "discover");
     assert!(searches(&rx).is_empty());
-    // 计时器声明了「效率」，今日待办按名称命中。
+    // 只有计时器声明了「效率」，不从「今日待办」的名称推断分类。
     click(&prefs, 362., 147.);
     shot(&prefs, "discover-efficiency");
     assert!(rx.try_iter().any(|c| matches!(c,
-        Command::Store(Action::Visible(ids)) if ids == ["timer", "task"]
+        Command::Store(Action::Visible(ids)) if ids == ["timer"]
     )));
     click(&prefs, 250., 147.);
     click(&prefs, 320., 232.);
