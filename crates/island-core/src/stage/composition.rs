@@ -107,6 +107,7 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Form::Minimal => layout::minimal(v, prune, &self.measurer),
             Form::Vertical(limit) => layout::narrow(
+                v,
                 v.compact_vertical.as_ref(),
                 layout::Slot::CompactVertical,
                 f32::from_bits(limit),
@@ -115,6 +116,7 @@ impl<M: TextMeasurer> Stage<M> {
             ),
             // Header 未声明图标或图片不可读时，沿用偏好卡片的通用插件符号。
             Form::Icon => layout::narrow(
+                v,
                 Some(
                     v.plugin_icon
                         .as_ref()

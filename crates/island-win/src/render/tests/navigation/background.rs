@@ -118,7 +118,7 @@ fn background_readback() -> Result<()> {
         d.advance(Duration::from_millis(20));
     }
     let moving = d.capture(None)?;
-    near(d.pixel(&moving, at(0.15, 0.75)), bgra(BASE));
+    near(d.pixel(&moving, at(0.3, 0.75)), bgra(BASE));
     near(d.pixel(&moving, at(0.4, 0.75)), bgra(LIGHT));
     let (presents, commits) = (d.gpu.presents, d.gpu.draw_commits);
     let texture = layers(&d).view.clone();
@@ -237,5 +237,67 @@ fn background_preview_skips_overflowing_transforms_and_freezes_scroll() -> Resul
     let first = render(Some(animated()))?;
     assert!(first.bgra.as_chunks::<4>().0.contains(&bgra(LIGHT)));
     assert!(first.bgra == render(Some(animated()))?.bgra);
+    Ok(())
+}
+
+#[test]
+fn capsule_background_fills_the_collapsed_body_below_ink_and_scrolls() -> Result<()> {
+    let scale = 1.25;
+    let mut d = Desktop::new(scale, false)?;
+    let work = Rect::new(336., 0., 280., 512.);
+    d.input(Input::Viewport(Viewport {
+        monitor: work,
+        work,
+    }));
+    d.activity("music", 1, views(None));
+    d.settle();
+    let before = d.capture(None)?;
+
+    // 先在降低动态效果下检查静态首帧，再恢复动效验证胶囊主体持续滚动。
+    d.input(Input::ReducedMotion(true));
+    let mut capsule = views(None);
+    capsule.background = Some(animated());
+    d.activity("music", 1, capsule);
+    d.settle();
+    let full = d.capture(None)?;
+    assert_eq!(layers(&d).count, 2);
+    let r = d.blob(BlobId::Anchor(Anchor::Dock)).contour.rect();
+    assert_eq!(r.height, 34.);
+    let at = |x, y| Point::new(r.x + x * r.width, r.y + y * r.height);
+    let x = (at(0.15, 0.).x * scale) as i32;
+    let top = (r.y * scale).round() as i32;
+    assert_eq!(pixel(&full, x, top), pixel(&before, x, top));
+    near(d.pixel(&full, at(0.3, 0.75)), bgra(BASE));
+    near(d.pixel(&full, at(0.15, 0.75)), bgra(LIGHT));
+    near(d.pixel(&full, at(0.15, 0.25)), over(bgra(LIGHT), SHADE, 1.));
+    let original = before.bgra.as_chunks::<4>().0;
+    let white = bgra(Color::TEXT_PRIMARY);
+    assert!(original.contains(&white));
+    for (&a, &b) in original.iter().zip(full.bgra.as_chunks::<4>().0) {
+        assert_eq!(a[3], b[3]);
+        if a == white {
+            assert_eq!(a, b);
+        }
+    }
+    assert_idle(&mut d)?;
+
+    d.input(Input::ReducedMotion(false));
+    for _ in 0..25 {
+        d.advance(Duration::from_millis(20));
+    }
+    let moving = d.capture(None)?;
+    near(d.pixel(&moving, at(0.3, 0.75)), bgra(BASE));
+    near(d.pixel(&moving, at(0.4, 0.75)), bgra(LIGHT));
+
+    // 移除主体背景后恢复纯黑胶囊和零唤醒。
+    let plain = views(None);
+    d.activity("music", 1, plain);
+    d.settle();
+    let back = d.capture(None)?;
+    assert!(!d.stage.has_background(&BlobId::Anchor(Anchor::Dock)));
+    for (&a, &b) in before.bgra.iter().zip(back.bgra.iter()) {
+        assert!(a.abs_diff(b) <= 1);
+    }
+    assert_idle(&mut d)?;
     Ok(())
 }

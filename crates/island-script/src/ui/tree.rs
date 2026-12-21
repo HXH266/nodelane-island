@@ -464,8 +464,26 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn compact(&mut self, compact: &Options) -> Result<ActivityViews> {
+    fn background(&mut self, opts: &Options, slot: Slot) -> Result<Option<View>> {
+        let background = self.slot(opts, "background", slot)?;
+        if background.as_ref().is_some_and(|v| !v.is_background()) {
+            let prefix = if slot == Slot::Background {
+                "expanded."
+            } else {
+                ""
+            };
+            return Err(Error::runtime(format!(
+                "{prefix}background requires an image, a nonempty positive-size canvas or a flat zstack of these layers with default layout"
+            )));
+        }
+        // 两种背景与正文各自续接 Key。
+        self.keys.clear();
+        Ok(background)
+    }
+
+    fn compact(&mut self, compact: &Options, table: &Options) -> Result<ActivityViews> {
         let views = ActivityViews {
+            background: self.background(table, Slot::CapsuleBackground)?,
             compact_leading: self.slot(compact, "leading", Slot::CompactLeading)?,
             compact_trailing: self.slot(compact, "trailing", Slot::CompactTrailing)?,
             ..Default::default()
@@ -552,11 +570,7 @@ impl Snapshot {
                 register(*generation, Action::Slider, 2)?;
             }
             Kind::Built(ViewKind::Canvas(c))
-                if visible
-                    && slot != Slot::Background
-                    && c.hover
-                    && c.width > 0.
-                    && c.height > 0. =>
+                if visible && !slot.is_background() && c.hover && c.width > 0. && c.height > 0. =>
             {
                 register(c.generation, Action::CanvasHover, 2)?;
             }
@@ -802,10 +816,11 @@ fn slot_views(
     expanded: &Options,
 ) -> Result<(ActivityViews, Actions)> {
     let mut tree = Snapshot::default();
-    let mut views = tree.compact(compact)?;
+    let table = Options(Some(table));
+    let mut views = tree.compact(compact, &table)?;
     views.compact_vertical = tree.slot(compact, "vertical", Slot::CompactVertical)?;
     tree.keys.clear();
-    views.minimal = tree.slot(&Options(Some(table)), "minimal", Slot::Minimal)?;
+    views.minimal = tree.slot(&table, "minimal", Slot::Minimal)?;
     tree.keys.clear();
     tree.actions.expanded_size = match expanded.get::<String>("size")?.as_deref() {
         None | Some("m") => ExpandedSize::M,
@@ -814,16 +829,9 @@ fn slot_views(
         Some("xl") => ExpandedSize::Xl,
         _ => return Err(Error::runtime("expanded.size must be s, m, l or xl")),
     };
-    let background = tree.slot(expanded, "background", Slot::Background)?;
-    if background.as_ref().is_some_and(|v| !v.is_background()) {
-        return Err(Error::runtime(
-            "expanded.background requires an image, a nonempty positive-size canvas or a flat zstack of these layers with default layout",
-        ));
-    }
-    tree.keys.clear();
     views.expanded = ExpandedViews {
         size: tree.actions.expanded_size,
-        background,
+        background: tree.background(expanded, Slot::Background)?,
         leading: tree.slot(expanded, "leading", Slot::Leading)?,
         center: tree.slot(expanded, "center", Slot::Center)?,
         trailing: tree.slot(expanded, "trailing", Slot::Trailing)?,
@@ -928,7 +936,7 @@ pub(crate) fn transient_views(
             ));
         }
         let mut tree = Snapshot::default();
-        let views = tree.compact(&table.get("compact")?)?;
+        let views = tree.compact(&table.get("compact")?, &Options(Some(table)))?;
         if compact_required && !has_compact(&views) {
             return Err(Error::runtime("Transient requires compact content"));
         }

@@ -83,6 +83,7 @@
 ---@class IslandViews
 ---@field compact? { leading?: IslandView, trailing?: IslandView, vertical?: IslandView } # vertical 为侧边正向单视图，缺省回退 minimal、插件图标。
 ---@field minimal? IslandView
+---@field background? IslandView # 宿主 0.4.10 起。胶囊主体背景，铺满该 Activity 所在胶囊的实时轮廓；接受画布、图像或一层 zstack，多单元胶囊取首个提供者。
 ---@field expanded? { size?: "s"|"m"|"l"|"xl", leading?: IslandView, trailing?: IslandView, center?: IslandView, bottom?: IslandView, background?: IslandView } # "xl" 仅限 Activity 和 Transient。0.3.0 起 background 接受画布或单层 zstack，0.4.7 起也支持图像。
 
 ---@class IslandReadoutSpec
@@ -245,7 +246,7 @@
 ---@class IslandCanvasOptions: IslandViewOptions
 ---@field transition? "none" # 宿主 0.4.0 起。同一画布直接换图，不中断循环滚动。
 ---@field scroll? { axis: "x"|"y", period_ms: integer } # 宿主 0.2.0 起。每 500–60000 ms 向右或向下滚过一幅。预览和降低动态效果时静止。
----@field on_hover? fun(x: number?, y: number?) # 宿主 0.4.9 起。命中画布时按帧合并回传归一化坐标 0..1，移出或失活传 nil。全幅背景不支持。
+---@field on_hover? fun(x: number?, y: number?) # 宿主 0.4.9 起。命中画布时按帧合并回传归一化坐标 0..1，移出或失活传 nil。全幅背景和主体背景不支持。
 
 ---@class IslandSeriesOptions: IslandColorOptions
 ---@field transition? "none" # 宿主 0.4.0 起。同类采样图直接更新读数和波形进度，不逐点形变或淡换。
@@ -420,7 +421,8 @@
 
 ---@class IslandTransientRootViews
 ---@field compact? { leading?: IslandView, trailing?: IslandView }
----@field expanded {root: IslandView, size?: IslandTransientSize} # 单根 View 独占展开体，与固定 Slot 和 background 互斥。
+---@field background? IslandView # 宿主 0.4.10 起。仅用于收起胶囊的主体背景。
+---@field expanded {root: IslandView, size?: IslandTransientSize} # 单根 View 独占展开体，与固定 Slot 和 expanded.background 互斥。
 
 ---@alias IslandTransientViews IslandViews|IslandTransientRootViews
 

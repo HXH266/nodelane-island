@@ -11,7 +11,7 @@ use crate::native::{Desktop, Projection};
 use content::{Layers, Painter};
 use island_core::{
     Stage, TextMeasurer,
-    layout::{Paint, Slot},
+    layout::Paint,
     scene::{Anchor, BlobId, Cluster, Frame, MAX_CLUSTER_BLOBS},
 };
 use navigation::{MenuCache, Overlay};
@@ -731,7 +731,7 @@ impl Painter {
                     .position(|&i| &stage.frame().blobs[i].id == cmd.blob)
                     .expect("绘制命令属于当前簇");
                 let b = &constants.blobs[slot];
-                let layer = if cmd.path.slot == Slot::Background {
+                let layer = if cmd.path.slot.is_background() {
                     debug_assert_ne!(b.background, 0);
                     b.background
                 } else {

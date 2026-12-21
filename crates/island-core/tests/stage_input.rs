@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 mod avoidance;
 #[path = "stage_input/button.rs"]
 mod button;
+#[path = "stage_input/capsule_background.rs"]
+mod capsule_background;
 #[path = "stage_input/edges.rs"]
 mod edges;
 #[path = "stage_input/menu_navigation.rs"]

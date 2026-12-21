@@ -6,7 +6,7 @@
 - [按钮、开关、滑块和选择](controls.md)
 - [分页与短列表](navigation.md)
 - [进度、仪表与采样图](progress.md) · [时钟快照与进度绑定](progress.md#时钟快照与进度绑定)
-- [画布指令](canvas.md) · [全幅背景](canvas.md#全幅背景)
+- [画布指令](canvas.md) · [全幅背景](canvas.md#全幅背景) · [主体背景](canvas.md#主体背景)
 
 ## 呈现与 Slot
 
@@ -45,7 +45,7 @@ local compact = { leading = ui.hstack {
 } }
 ```
 
-宿主 0.3.0 起，`expanded.background` 可在四个 Slot 下方铺满画布，0.4.7 起也支持图像。它不占排版空间，也不计入有效内容。Activity 和 Transient 可在 M / L / XL 的 `bottom` 放置滚动正文。
+宿主 0.3.0 起，`expanded.background` 可在四个 Slot 下方铺满画布，0.4.7 起也支持图像。它不占排版空间，也不计入有效内容。宿主 0.4.10 起，顶层 `background` 可按相同规则铺满 Activity 所在的收起胶囊，见[主体背景](canvas.md#主体背景)。Activity 和 Transient 可在 M / L / XL 的 `bottom` 放置滚动正文。
 
 Alert 不能声明 `xl`。强提醒由宿主强制使用 XL，即使声明 `s`，此时 `bottom` 也可交互。切回 S 后，迟到的调整会被丢弃。
 

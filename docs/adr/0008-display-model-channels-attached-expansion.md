@@ -101,4 +101,4 @@ Activity 默认单击展开。开启「鼠标停留时展开」后，指针在 D
 - `ActivitySnapshot` 用 `channel` 替代 `kind`。Alert 单独建模，带 `channel`、`duration`、`ttl`；等级由宿主按 Channel 策略解析。
 - Arbiter 的输入增加 Channel 用户策略、Detached 集合和 Alert 队列。core 测试必须覆盖两层仲裁、抢占与排队。
 - 锚点未被吸收时，Dock 展开纵向最多多占 `40 DIP`。常规 Expanded-XL 从停靠边缘向内最大占用 `8 + 34 + 6 + 260 = 308 DIP`。
-- 宿主需要按元素身份，在锚点与展开体之间做跨 Blob 的过渡。正文沿用簇内 SDF 并集遮罩。全幅背景仅覆盖所属展开体的内轮廓，独立于正文 Key，不跨呈现迁移。
+- 宿主需要按元素身份，在锚点与展开体之间做跨 Blob 的过渡。正文沿用簇内 SDF 并集遮罩。全幅背景仅覆盖所属展开体的内轮廓，主体背景仅覆盖所属胶囊的内轮廓，均独立于正文 Key，不跨呈现迁移。

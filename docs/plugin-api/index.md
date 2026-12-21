@@ -18,7 +18,7 @@ Windows 11 / Windows 10 22H2 x64 · LuaJIT 2.1（Lua 5.1 语义）· 内核 API 
 - [桌面 View](views/index.md) — Slot、布局、控件、[采样图](views/progress.md#采样图)、[滚动正文](views/content.md#滚动正文)、[正文编辑框](views/content.md#正文编辑框)和 `island.presentation`。
 - [分页与短列表](views/navigation.md) — 用 `ui.pager` 的 [`initial_page`](views/navigation.md#首显页) 和 [`on_change`](views/navigation.md#翻页通知) 恢复上次浏览的页，或从 [Compact 图标直达指定页](views/navigation.md#从-compact-直达某一页)。
 - [文字与图像](views/content.md) — [单行滚动](views/content.md#单行滚动)、[片段着色](views/content.md#片段着色)、[图像资源](views/content.md#图像资源)。
-- [画布指令](views/canvas.md) — 静态图形、[悬停回调](views/canvas.md#悬停回调)、[循环滚动](views/canvas.md#循环滚动)与[全幅背景](views/canvas.md#全幅背景)。
+- [画布指令](views/canvas.md) — 静态图形、[悬停回调](views/canvas.md#悬停回调)、[循环滚动](views/canvas.md#循环滚动)、[全幅背景](views/canvas.md#全幅背景)与[主体背景](views/canvas.md#主体背景)。
 - [插件偏好](preferences/index.md) — [从岛上打开设置](preferences/index.md#从岛上打开设置)、静态设置、`island.forms`、自定义页面和凭据。
 
 ## 原生模块与 SDK

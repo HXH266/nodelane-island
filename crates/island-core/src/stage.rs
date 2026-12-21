@@ -1352,9 +1352,9 @@ impl<M: TextMeasurer> Stage<M> {
             let mut bounds = c.bounds;
             let mut raster_stable = true;
             let mut dirty = false;
-            // 同簇共用液桥遮罩，只检查合成在整簇上方的不透明 Blob。
+            // 正文共用液桥遮罩，只检查合成在整簇上方的不透明 Blob。
             let top = *c.blobs().last().expect("簇内至少有一个 Blob");
-            for &i in c.blobs() {
+            for (slot, &i) in c.blobs().iter().enumerate() {
                 let blob = &mut self.frame.blobs[i];
                 let id = blob.id;
                 let b = self
@@ -1404,11 +1404,20 @@ impl<M: TextMeasurer> Stage<M> {
                 } else {
                     b.settled() && self.content.blob_settled(&id, self.now)
                 };
+                // 背景单独裁剪，矮屏上同簇的展开体也可能完全遮住锚点。仅滚动画布需要检查。
+                let background_covered = || {
+                    let rect = self.frame.blobs[i].contour.rect();
+                    c.blobs()[slot + 1..].iter().any(|&j| {
+                        let front = &self.frame.blobs[j];
+                        front.opacity == 1. && front.contour.ink_distance(rect) <= 0.
+                    })
+                };
                 // 仅刷新有可见循环的簇。外形弹簧仍能落位，保持静止吸附与交换链复用。
                 if can_cycle
                     && self.content.cycle_visible(
                         b,
                         &self.frame.blobs[top + 1..],
+                        background_covered,
                         self.monitors
                             .iter()
                             .find(|(_, v)| {

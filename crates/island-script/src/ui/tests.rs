@@ -1739,6 +1739,114 @@ fn malformed_views_and_canvas_errors_leave_the_next_evaluation_usable() -> Resul
 }
 
 #[test]
+fn capsule_background_shares_layer_rules_and_does_not_change_layout() -> Result<()> {
+    let lua = vm()?;
+    lua.load(
+        r#"
+        function draw(g) g:rect(0, 0, 8, 8) end
+        plain = ui.canvas(8, 8, draw)
+        shade = ui.canvas(8, 8, draw, {opacity=.5})
+        hover = ui.canvas(8, 8, draw, {on_hover=function() end})
+        "#,
+    )
+    .exec()?;
+    let (v, _) = views(
+        lua.load(
+            r#"
+        return {compact={leading=ui.text("compact")}, background=ui.zstack{plain, shade},
+                minimal=ui.symbol("Cloud"),
+                expanded={center=ui.text("expanded"), background=plain}}
+        "#,
+        )
+        .eval()?,
+    )?;
+    assert!(matches!(
+        v.background.as_ref().map(|v| &v.kind),
+        Some(ViewKind::ZStack(s)) if s.children.len() == 2
+    ));
+    assert!(matches!(
+        v.expanded.background.as_ref().map(|v| &v.kind),
+        Some(ViewKind::Canvas(_))
+    ));
+    let bare = ActivityViews {
+        background: None,
+        ..v.clone()
+    };
+    let compact = layout::compact(&v, 500., CompactKind::Single, None, &Monospace);
+    let without = layout::compact(&bare, 500., CompactKind::Single, None, &Monospace);
+    assert_eq!(compact.size, without.size);
+    assert_eq!(compact.primitives.len(), without.primitives.len() + 2);
+    assert!(
+        compact.primitives[..2]
+            .iter()
+            .all(|p| p.path.slot == Slot::CapsuleBackground)
+    );
+    assert!(
+        compact.primitives[2..]
+            .iter()
+            .all(|p| p.path.slot != Slot::CapsuleBackground)
+    );
+    let minimal = layout::minimal(&v, None, &Monospace);
+    let without = layout::minimal(&bare, None, &Monospace);
+    assert_eq!(minimal.size, without.size);
+    assert_eq!(minimal.primitives.len(), without.primitives.len() + 2);
+    assert!(
+        minimal.primitives[..2]
+            .iter()
+            .all(|p| p.path.slot == Slot::CapsuleBackground)
+    );
+
+    // 同一份画布可同时用于胶囊主体背景和展开体全幅背景，两层 Key 空间独立。
+    let (both, _) = views(
+        lua.load(
+            r#"return {compact={leading=ui.text("x")}, background=plain,
+                       expanded={center=ui.text("y"), background=plain}}"#,
+        )
+        .eval()?,
+    )?;
+    assert!(both.background.is_some() && both.expanded.background.is_some());
+
+    // 展开时迁移走正文 Key，锚点仅剩背景也不算有内容。
+    let (keyed, _) = views(
+        lua.load(
+            r#"return {compact={leading=ui.text("x", {key="v"})}, background=plain,
+                       expanded={center=ui.text("x", {key="v"})}}"#,
+        )
+        .eval()?,
+    )?;
+    let expanded = layout::expanded(&keyed, ExpandedSize::M, 500., &Monospace);
+    let anchor = layout::compact(
+        &keyed,
+        500.,
+        CompactKind::Single,
+        Some(&expanded),
+        &Monospace,
+    );
+    assert!(!anchor.has_elements());
+    assert!(
+        anchor
+            .primitives
+            .iter()
+            .any(|p| p.path.slot == Slot::CapsuleBackground)
+    );
+
+    for bad in [
+        "ui.text('x')",
+        "ui.canvas(8, 8, function() end)",
+        "hover",
+        "ui.zstack{plain, ui.text('x')}",
+        "ui.zstack{ui.zstack{plain}}",
+        "ui.zstack{plain, spacing=1}",
+    ] {
+        let chunk = format!(
+            "return {{compact={{leading=ui.text('x')}}, background={bad}, expanded={{center=ui.text('y')}}}}"
+        );
+        assert!(views(lua.load(chunk).eval()?).is_err(), "{bad}");
+    }
+    Ok(())
+}
+
+#[test]
 fn xl_is_an_activity_size_not_an_alert_level_override() -> Result<()> {
     let lua = vm()?;
     let (v, _) = views(

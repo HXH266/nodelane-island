@@ -46,7 +46,7 @@ local a = island.alert { id = "low", channel = "low", view = warning(20) }
 a:update { view = warning(10) }
 ```
 
-`view` 可传表或返回表的函数。发布、更新和预览都必须同时提供有内容的 Compact 和 Expanded，用户可以更改打扰等级。空字符串、空容器、空白占位和无绘制指令的画布不算内容。[全幅背景](views/canvas.md#全幅背景)仅作装饰，不计入内容。
+`view` 可传表或返回表的函数。发布、更新和预览都必须同时提供有内容的 Compact 和 Expanded，用户可以更改打扰等级。空字符串、空容器、空白占位和无绘制指令的画布不算内容。[全幅背景](views/canvas.md#全幅背景)和[主体背景](views/canvas.md#主体背景)仅作装饰，不计入内容。
 
 `id` 默认自动生成。同 ID 原地更新。`a:update` 只改提供的字段，其中 `view` 整份替换。更新失败保留原快照；按钮与 `on_end` 以最新有效快照为准。`a:dismiss()` 主动撤回。
 
@@ -70,7 +70,7 @@ a:update { view = warning(10) }
 
 `island.transient` 返回一次发布的句柄。默认在指针旁显示胶囊，点按后原地展开。也可在用户操作中直接展开，省去胶囊。锚点、初始形态和展开布局可独立选择。
 
-旧版胶囊要求 `@min_host 0.2.0`，全幅画布背景和滚动正文要求 `0.3.0`。已发布的 `0.4.9` 及更早版本不支持下述 `anchor`、`initial`、`expanded.root`、尺寸表或 `on_layout`。使用时保留 `@api 1`，将 `@min_host` 设为支持这些字段的宿主版本。
+指针旁胶囊要求 `@min_host 0.2.0`，全幅画布背景和滚动正文要求 `0.3.0`。使用[主体背景](views/canvas.md#主体背景)、`anchor`、`initial`、`expanded.root`、尺寸表或 `on_layout` 时保留 `@api 1`，声明 `@min_host 0.4.10`。
 
 ```lua
 local function detail(text)
@@ -119,7 +119,7 @@ anchor = { pivot_x = 0 }                 -- 左沿固定在工作区中线，向
 `view.expanded` 必须有内容，两种布局任选其一：
 
 - **固定分栏**：沿用 `size = "s" | "m" | "l" | "xl"`、四个 [Slot](views/index.md#呈现与-slot) 和可选[全幅背景](views/canvas.md#全幅背景)。
-- **单根 View**：`root` 独占展开体，与 `leading`、`center`、`trailing`、`bottom`、`background` 互斥。可用栈组合控件和画布，按需给根加 `padding`，给圆角留出空间。`size` 省略或使用下表，控件默认度量沿用 XL。
+- **单根 View**：`root` 独占展开体，与 `leading`、`center`、`trailing`、`bottom`、`expanded.background` 互斥。收起胶囊仍可使用顶层 `background`。可用栈组合控件和画布，按需给根加 `padding`，给圆角留出空间。`size` 省略或使用下表，控件默认度量沿用 XL。
 
 | `expanded.size` 字段 | 含义 |
 | --- | --- |

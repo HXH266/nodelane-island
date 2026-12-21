@@ -156,6 +156,7 @@ pub(crate) struct Track {
     button_scale: Spring,
     live: bool,
     seen: bool,
+    paint_order: usize,
     handoff: Option<Box<Handoff>>,
     fixed_center: Option<Point>,
     exit_clip: Option<Rect>,
@@ -267,6 +268,7 @@ impl Track {
             button_scale: Spring::new(1.),
             live: true,
             seen: true,
+            paint_order: 0,
             handoff: None,
             fixed_center: None,
             exit_clip: None,
@@ -700,17 +702,16 @@ impl Content {
     }
 
     pub fn has_background(&self, id: &BlobId) -> bool {
-        matches!(id, BlobId::Expanded(_))
-            && self
-                .tracks
-                .iter()
-                .any(|t| &t.blob == id && t.item.path.slot == Slot::Background)
+        self.tracks
+            .iter()
+            .any(|t| &t.blob == id && t.item.path.slot.is_background())
     }
 
     pub fn cycle_visible(
         &mut self,
         body: &Body,
         above: &[SceneBlob],
+        background_covered: impl Fn() -> bool,
         monitor: Rect,
         dt: f32,
     ) -> bool {
@@ -718,7 +719,7 @@ impl Content {
         for i in 0..self.tracks.len() {
             let t = &self.tracks[i];
             if t.blob != body.id
-                || t.item.path.slot == Slot::Background
+                || t.item.path.slot.is_background()
                     && (!t.live || body.presence != Presence::Live || body.hidden.target <= 0.)
             {
                 continue;
@@ -744,6 +745,9 @@ impl Content {
                 }
                 Paint::Canvas(c) if !c.ops.is_empty() => {
                     let Some(scroll) = c.scroll else { continue };
+                    if t.item.path.slot.is_background() && background_covered() {
+                        continue;
+                    }
                     Some(scroll.period_ms)
                 }
                 _ => continue,
@@ -832,8 +836,8 @@ impl Content {
         let (bounds, scale) = self.sample(t, body, self.timing.reduced, false);
         let Some(canvas) = canvas else {
             // 背景图总是铺满同一轮廓；正文图只在实际圆角内遮挡，抗锯齿边缘不算。
-            return if t.item.path.slot == Slot::Background {
-                slot == Slot::Background
+            return if t.item.path.slot.is_background() {
+                slot.is_background()
             } else {
                 let radius =
                     (t.geom.radius.value * scale).min(bounds.width.min(bounds.height) * 0.5);
@@ -844,8 +848,8 @@ impl Content {
             return false;
         }
         // 背景各层共用同一轮廓裁剪，且始终在正文之后。
-        if t.item.path.slot == Slot::Background {
-            return slot == Slot::Background
+        if t.item.path.slot.is_background() {
+            return slot.is_background()
                 && covers(&canvas.ops, Rect::new(0., 0., canvas.width, canvas.height));
         }
         // 先检查实际裁剪框，留出抗锯齿边缘；再按绘制时的两轴缩放反算局部墨迹。
@@ -1012,14 +1016,22 @@ impl Content {
             .map(|t| t.owner.clone())
             .collect();
         let new_owners: HashSet<_> = plans.iter().map(|p| p.owner).collect();
-        for t in &mut self.tracks {
+        for (order, t) in self.tracks.iter_mut().enumerate() {
             t.seen = false;
+            t.paint_order = order;
         }
+        let mut capsule_background = HashMap::new();
         // Moving existing tracks into paint order also preserves stack Z order after keyed reorders.
         let mut next = Vec::new();
         for plan in plans {
             let (blob, owner, layout) = (&plan.blob, plan.owner, plan.layout);
             for p in &layout.primitives {
+                // 按单元顺序选择每个胶囊的首个提供者，保留它的所有背景层。
+                if p.path.slot == Slot::CapsuleBackground
+                    && *capsule_background.entry(blob).or_insert(owner) != owner
+                {
+                    continue;
+                }
                 let local = plan.local(p.rect);
                 // 路径包含 Slot，只能在同一 Presentation 内续接；跨呈现须有显式 Key。
                 let into_page = p.page.is_some() && self.current_page(p);
@@ -1033,7 +1045,9 @@ impl Content {
                             || scroll && t.live && t.blob == *blob && t.item.path == p.path)
                         && (t.item.page == p.page
                             || into_page && t.item.page.is_none() && t.blob == *blob)
-                        && (t.blob == *blob || matches!(owner, Owner::Activity(_)))
+                        // 同一 Activity 可同时给停靠区和侧边读数铺底，背景只能在原 Blob 续接。
+                        && (t.blob == *blob
+                            || matches!(owner, Owner::Activity(_)) && !p.path.slot.is_background())
                 };
                 let index = self
                     .tracks
@@ -1408,6 +1422,8 @@ impl Content {
                 None
             };
         }
+        // 续接时 swap_remove 会打乱剩余轨道；退场的多层背景须按上一帧的顺序淡出。
+        self.tracks.sort_unstable_by_key(|t| t.paint_order);
         self.tracks.append(&mut next);
         pages_changed
     }
@@ -1708,7 +1724,7 @@ impl Content {
 
     /// 屏幕坐标下的墨迹范围和继承按钮、单元变换后的样式缩放。
     fn sample(&self, t: &Track, body: &Body, reduced: bool, hit_test: bool) -> (Rect, f32) {
-        if t.item.path.slot == Slot::Background {
+        if t.item.path.slot.is_background() {
             return (body.contour(reduced).rect(), 1.);
         }
         let center = t.center(body, reduced);
@@ -1804,7 +1820,7 @@ impl Content {
             }
         }
         for t in self.tracks.iter().filter(|t| t.blob == body.id) {
-            let background = t.item.path.slot == Slot::Background;
+            let background = t.item.path.slot.is_background();
             if hit_test && background {
                 continue;
             }
