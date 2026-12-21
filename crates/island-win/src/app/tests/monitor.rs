@@ -255,6 +255,7 @@ fn mixed_dpi_taskbars_release_both_hits_as_soon_as_the_gaps_close() -> Result<()
                 let tray = d.rect.right - 300;
                 let width = (184. * d.scale) as i32 - loss;
                 taskbar::Gaps {
+                    window: 0,
                     bounds: d.taskbar_bounds(),
                     left: d.rect.left..d.rect.left + 400,
                     right: tray - width..tray,

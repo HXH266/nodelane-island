@@ -1114,6 +1114,59 @@ fn retrying_a_real_hotkey_conflict_swaps_the_binding_only_after_release() -> Res
 }
 
 #[test]
+fn taskbar_reentry_restores_both_windows_without_activation() -> Result<(), Error> {
+    desktop_fixture(
+        vec![],
+        |app, _| {
+            let mut now = Duration::ZERO;
+            let mut d = app.display;
+            d.work.bottom = d.rect.bottom - (48. * d.scale) as i32;
+            let desktop = crate::native::Desktop::new(vec![(1, d)]);
+            app.apply_layout(app.target, d, Some(desktop), now)?;
+            app.foreground = Some(foreground::Watcher::start()?);
+            app.stage.handle(activity("timer", 1), now);
+            app.stage.handle(
+                Input::DockPosition(island_core::DockPosition::TaskbarLeft),
+                now,
+            );
+            settle(&mut app.stage, &mut now);
+            app.draw(false, now)?;
+
+            // 私有桌面用真实置顶窗模拟 Explorer，先让空隙不足，再模拟菜单关闭后空隙恢复。
+            let bounds = d.taskbar_bounds();
+            let tray = Window::new(w!("Taskbar"), WINDOW_EX_STYLE(0), bounds)?;
+            tray.show()?;
+            // SAFETY: 只查询私有桌面上当前线程的活动窗口。
+            let active = || unsafe { GetActiveWindow() };
+            let before = active();
+            app.gaps.push(taskbar::Gaps {
+                window: tray.0.0 as usize,
+                bounds,
+                left: bounds.left..bounds.left,
+                right: bounds.right..bounds.right,
+            });
+            app.sync_taskbars(now);
+            assert!(app.render_window.below(tray.0));
+            app.gaps[0].left.end = bounds.right;
+            app.sync_taskbars(now);
+            app.draw(false, now)?;
+            let point = d.screen(app.stage.frame().blobs[0].contour.center);
+            assert!(point.y >= bounds.top && app.input_at(point));
+            assert!(tray.below(app.render_window.0));
+
+            // 空隙未变时没有 UIA 消息，前台复核也必须能恢复。
+            tray.show()?;
+            assert!(!app.input_at(point));
+            app.raise_above_bars(None);
+            assert!(app.input_at(point) && tray.below(app.render_window.0));
+            assert_eq!(active(), before);
+            Ok(())
+        },
+        |_| {},
+    )
+}
+
+#[test]
 fn foreground_inversion_restores_render_and_input_without_activation() -> Result<(), Error> {
     desktop_fixture(
         vec![],

@@ -6,7 +6,7 @@ use std::{
     ffi::c_void,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -36,6 +36,7 @@ struct HookState {
     // Only compare HWND identity; a hide or destroy callback can arrive after it is gone.
     sampled_foreground: AtomicPtr<c_void>,
     top_bar_owner: AtomicU64,
+    taskbar_menu_thread: AtomicU32,
     button_owners: std::sync::Mutex<Vec<usize>>,
 }
 
@@ -189,8 +190,10 @@ pub(super) fn observe(hwnd: HWND, bounds: RECT, policy: &HidePolicy) -> (Context
     (context, !window.dwExStyle.contains(WS_EX_TOPMOST))
 }
 
-const EVENTS: [u32; 10] = [
+const EVENTS: [u32; 12] = [
     EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MENUEND,
+    EVENT_SYSTEM_MENUPOPUPEND,
     EVENT_SYSTEM_MINIMIZESTART,
     EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MOVESIZEEND,
@@ -299,7 +302,14 @@ unsafe extern "system" fn win_event(
         };
         let sampled = HWND(state.sampled_foreground.load(Ordering::Acquire));
         let owner = state.top_bar_owner.load(Ordering::Acquire);
-        let top_bar = top_bar_event(event, object, child, hwnd, event_thread, owner);
+        // Esc 关菜单可能既不切换前台也不改变空隙，且弹窗 HWND 此时可能已经销毁。
+        let bar_event = top_bar_event(event, object, child, hwnd, event_thread, owner)
+            || matches!(event, EVENT_SYSTEM_MENUEND | EVENT_SYSTEM_MENUPOPUPEND)
+                && event_thread != 0
+                && state
+                    .taskbar_menu_thread
+                    .compare_exchange(event_thread, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok();
         let tracked = tracked_button_event(event, object, child, hwnd, |handle| {
             state
                 .button_owners
@@ -307,7 +317,7 @@ unsafe extern "system" fn win_event(
                 .unwrap_or_else(|e| e.into_inner())
                 .contains(&handle)
         });
-        if !top_bar
+        if !bar_event
             && !tracked
             && !window_event(event, object, child, hwnd, sampled, || {
                 // SAFETY: Both queries read USER32 handles without sending to the source window.
@@ -320,7 +330,7 @@ unsafe extern "system" fn win_event(
         if event == EVENT_SYSTEM_FOREGROUND {
             state.switched.store(true, Ordering::Release);
         }
-        if top_bar
+        if bar_event
             || matches!(
                 event,
                 EVENT_SYSTEM_FOREGROUND
@@ -534,6 +544,35 @@ impl Watcher {
         self.hooks
             .top_bar_owner
             .store((u64::from(tid) << 32) | u64::from(pid), Ordering::Release);
+    }
+
+    pub fn taskbar_idle(&self, hwnd: HWND, bounds: RECT) -> bool {
+        let (thread, _) = window_owner(hwnd);
+        let mut rect = RECT::default();
+        // SAFETY: 只读核对快照中的窗口，任务栏已销毁、移位或隐藏时放弃本次恢复。
+        if thread == 0
+            || !unsafe {
+                IsWindowVisible(hwnd).as_bool()
+                    && GetWindowRect(hwnd, &mut rect).is_ok()
+                    && rect == bounds
+            }
+        {
+            return false;
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // 先登记再查询，避免在判断礼让和登记之间丢失菜单结束通知。
+        let pending = &self.hooks.taskbar_menu_thread;
+        pending.store(thread, Ordering::Release);
+        // SAFETY: 仅查询任务栏线程的菜单状态，不向 Explorer 同步发送消息。
+        let valid = unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok();
+        if valid && info.flags.contains(GUI_INMENUMODE) {
+            return false;
+        }
+        pending.store(0, Ordering::Release);
+        valid
     }
 
     pub fn track_buttons(&self, handles: impl Iterator<Item = usize>) {
@@ -1044,6 +1083,36 @@ mod tests {
                 state.pending.store(false, Ordering::Release);
                 state.check_order.store(false, Ordering::Release);
                 state.switched.store(false, Ordering::Release);
+            }
+            // 只等被礼让的任务栏线程；即使弹窗已销毁，也复核一次 Z 序但不算切换前台。
+            for event in [EVENT_SYSTEM_MENUPOPUPEND, EVENT_SYSTEM_MENUEND] {
+                assert!(EVENTS.contains(&event));
+                state.taskbar_menu_thread.store(42, Ordering::Release);
+                for thread in [7, 42] {
+                    // SAFETY: 模拟异步菜单结束，回调只向测试自有窗口投递消息。
+                    unsafe {
+                        win_event(
+                            HWINEVENTHOOK::default(),
+                            event,
+                            HWND::default(),
+                            0,
+                            0,
+                            thread,
+                            0,
+                        );
+                    }
+                    assert_eq!(
+                        state.check_order.swap(false, Ordering::AcqRel),
+                        thread == 42
+                    );
+                    assert!(!state.switched.load(Ordering::Acquire));
+                }
+                // SAFETY: 只取出测试接收窗的复核消息。
+                assert!(
+                    unsafe { PeekMessageW(&mut msg, Some(receiver.0), CHECK, CHECK, PM_REMOVE) }
+                        .as_bool()
+                );
+                state.pending.store(false, Ordering::Release);
             }
             Ok(())
         })

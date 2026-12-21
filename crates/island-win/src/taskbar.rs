@@ -1,4 +1,4 @@
-//! 任务栏只提供几何快照。UIA 可能跨进程等待 Explorer，所有 COM 对象都留在后台 MTA。
+//! UIA 可能跨进程等待 Explorer，所有 COM 对象都留在后台 MTA。
 use crate::native::{Display, Window};
 use island_core::{DockPosition, geometry::Taskbar};
 use std::{
@@ -52,12 +52,25 @@ impl Reservation {
 
 #[derive(Clone, PartialEq, Debug)]
 pub(super) struct Gaps {
+    // 跨线程只传窗口标识。Explorer 重建后即使空隙相同也要重新核对 Z 序。
+    pub window: usize,
     pub bounds: RECT,
     pub left: Range<i32>,
     pub right: Range<i32>,
 }
 
-fn measure(uia: &IUIAutomation, root: &IUIAutomationElement, bounds: RECT) -> Result<Option<Gaps>> {
+impl Gaps {
+    pub fn hwnd(&self) -> HWND {
+        HWND(self.window as *mut _)
+    }
+}
+
+fn measure(
+    uia: &IUIAutomation,
+    root: &IUIAutomationElement,
+    hwnd: HWND,
+    bounds: RECT,
+) -> Result<Option<Gaps>> {
     let mut start = None;
     let mut tray = bounds.right;
     let mut controls = Vec::new();
@@ -111,10 +124,10 @@ fn measure(uia: &IUIAutomation, root: &IUIAutomationElement, bounds: RECT) -> Re
             }
         }
     }
-    Ok(start.map(|s| gaps(bounds, s, tray, &controls)))
+    Ok(start.map(|s| gaps(hwnd, bounds, s, tray, &controls)))
 }
 
-fn gaps(bounds: RECT, start: RECT, tray: i32, controls: &[(RECT, bool)]) -> Gaps {
+fn gaps(hwnd: HWND, bounds: RECT, start: RECT, tray: i32, controls: &[(RECT, bool)]) -> Gaps {
     let mut left = bounds.left;
     let mut right = start.right;
     let mut has_tasks = false;
@@ -133,6 +146,7 @@ fn gaps(bounds: RECT, start: RECT, tray: i32, controls: &[(RECT, bool)]) -> Gaps
         right = tray;
     }
     Gaps {
+        window: hwnd.0 as usize,
         bounds,
         left: left..start.left,
         right: right..tray,
@@ -307,7 +321,7 @@ fn watch(target: HWND, state: Arc<State>, changed: Changed, rx: mpsc::Receiver<(
                 let mut bounds = RECT::default();
                 if IsWindowVisible(hwnd).as_bool()
                     && GetWindowRect(hwnd, &mut bounds).is_ok()
-                    && let Ok(Some(gaps)) = measure(&uia, &root, bounds)
+                    && let Ok(Some(gaps)) = measure(&uia, &root, hwnd, bounds)
                 {
                     next.push(gaps);
                 }
@@ -340,7 +354,15 @@ fn incomplete_taskbar_snapshot_does_not_expose_system_controls() {
         top: 1000,
         bottom: 1048,
     };
-    let measure = |controls: &[(RECT, bool)]| gaps(rect(0, 1920), rect(600, 644), 1680, controls);
+    let measure = |controls: &[(RECT, bool)]| {
+        gaps(
+            HWND::default(),
+            rect(0, 1920),
+            rect(600, 644),
+            1680,
+            controls,
+        )
+    };
     let search = (rect(644, 800), false);
     let tasks = (rect(800, 1176), true);
     let partial = measure(&[(rect(30, 601), false), search]);

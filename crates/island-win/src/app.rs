@@ -365,6 +365,7 @@ impl App {
             self.stage.expire(now);
             self.stage
                 .set_taskbars(self.gaps.iter().filter_map(|bar| d.taskbar(bar)).collect());
+            self.raise_above_taskbars();
         }
     }
 
@@ -457,7 +458,7 @@ impl App {
             self.restore_topmost(hwnd);
         }
         if check_bars {
-            self.raise_above_top_bars(bars);
+            self.raise_above_bars(bars);
         }
     }
 
@@ -479,7 +480,35 @@ impl App {
         }
     }
 
-    fn raise_above_top_bars(&self, prefetched: Option<&[(HWND, RECT)]>) {
+    fn raise_above_taskbars(&self) {
+        let (Some(d), Some(watcher)) = (&self.desktop, &self.foreground) else {
+            return;
+        };
+        // NonRudeHWND 让任务栏保持置顶。只在实际占用该屏空隙时恢复双窗，兼顾独立停放的胶囊。
+        let slots = self
+            .stage
+            .frame()
+            .blobs
+            .iter()
+            .filter(|b| b.interactive)
+            .filter_map(|b| b.taskbar_slot.map(|r| r.midpoint()));
+        let bars = self.gaps.iter().filter(|gap| {
+            d.taskbar(gap)
+                .is_some_and(|bar| slots.clone().any(|p| bar.bounds.contains(p.x, p.y)))
+        });
+        // 所有屏共用一对窗口，不能在另一屏的任务栏菜单交互期间提层。
+        self.raise_if_below(
+            |w| bars.clone().any(|bar| w.below(bar.hwnd())),
+            || {
+                bars.clone()
+                    .all(|bar| watcher.taskbar_idle(bar.hwnd(), bar.bounds))
+            },
+        );
+    }
+
+    fn raise_above_bars(&self, prefetched: Option<&[(HWND, RECT)]>) {
+        // 前台切换可能只改变 Z 序，空隙相同时后台不会重发快照。
+        self.raise_above_taskbars();
         // 单元测试（App::new(true)）不挂载前台监听，隔离宿主桌面上的真实顶栏进程。
         let (Some(d), Some(_)) = (&self.desktop, &self.foreground) else {
             return;
@@ -585,7 +614,7 @@ impl App {
         if previous == target {
             self.sample_foreground_with(now, None, Some(&bars));
         }
-        self.raise_above_top_bars(Some(&bars));
+        self.raise_above_bars(Some(&bars));
         self.restore_positions(reason)
     }
 
@@ -860,7 +889,7 @@ impl App {
         self.check_cursor_deadline(now)?;
         self.stage.expire(now);
         if was_concealed && !self.stage.concealed() && self.windows_visible {
-            self.raise_above_top_bars(None);
+            self.raise_above_bars(None);
         }
         if let Some(t) = self.transient.as_mut() {
             t.window.stage.expire(now);
@@ -1507,6 +1536,7 @@ impl App {
         }
         if was_captured && self.captured.is_none() {
             self.update_region()?;
+            self.raise_above_taskbars();
             self.sync_cursor(now)?;
         }
         self.follow_monitor(now)?;
@@ -1593,7 +1623,7 @@ impl App {
         }
         self.windows_visible = visible;
         if visible {
-            self.raise_above_top_bars(None);
+            self.raise_above_bars(None);
         }
         Ok(())
     }
