@@ -5,7 +5,7 @@ use std::{
     mem::ManuallyDrop,
     ops::Range,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, LazyLock, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, SyncSender},
     },
@@ -14,10 +14,14 @@ use std::{
 use windows::{
     Win32::{
         Foundation::*,
-        System::{Com::*, Variant::VARIANT},
+        System::{
+            Com::*,
+            LibraryLoader::{GetModuleHandleW, GetProcAddress},
+            Variant::VARIANT,
+        },
         UI::{Accessibility::*, WindowsAndMessaging::*},
     },
-    core::{Interface, Ref, Result, implement, interface, w},
+    core::{BOOL, Interface, Ref, Result, implement, interface, s, w},
 };
 
 pub(super) const CHANGED: u32 = WM_APP + 21;
@@ -63,6 +67,49 @@ impl Gaps {
     pub fn hwnd(&self) -> HWND {
         HWND(self.window as *mut _)
     }
+
+    pub fn can_reseat(&self, island: HWND) -> bool {
+        let hwnd = self.hwnd();
+        let mut rect = RECT::default();
+        // SAFETY: 只查 USER32 当前状态，丢弃已隐藏或移位的过期快照。
+        unsafe {
+            IsWindowVisible(hwnd).as_bool()
+                && GetWindowRect(hwnd, &mut rect).is_ok()
+                && rect == self.bounds
+                && shares_topmost_band(island, hwnd)
+        }
+    }
+}
+
+pub(super) fn shares_topmost_band(island: HWND, tray: HWND) -> bool {
+    // NetSpeedTray：全屏时任务栏会降到普通窗口层，开始菜单打开时则可能升入系统专用层。
+    // 两种情况都不能跟随，等待 Shell 自己的下一次重排。
+    // SAFETY: 只读样式，失效的窗口返回 0。
+    (unsafe { GetWindowLongPtrW(tray, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0)
+        && window_band(tray)
+            .zip(window_band(island))
+            .is_none_or(|(a, b)| a == b)
+}
+
+fn window_band(hwnd: HWND) -> Option<u32> {
+    type GetWindowBand = unsafe extern "system" fn(HWND, *mut u32) -> BOOL;
+    // 非公开的只读查询，系统未导出时仍按公开的窗口样式与 Z 序判断。
+    static QUERY: LazyLock<Option<GetWindowBand>> = LazyLock::new(|| {
+        // SAFETY: user32 随进程常驻；仅按 GetWindowBand 的 x64 ABI 调用该具名导出。
+        unsafe {
+            let dll = GetModuleHandleW(w!("user32.dll")).ok()?;
+            let query = GetProcAddress(dll, s!("GetWindowBand"))?;
+            Some(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                GetWindowBand,
+            >(query))
+        }
+    });
+    let mut band = 0;
+    // SAFETY: HWND 只作查询，输出指向本线程可写的 DWORD。
+    unsafe { (*QUERY)?(hwnd, &mut band) }
+        .as_bool()
+        .then_some(band)
 }
 
 fn measure(

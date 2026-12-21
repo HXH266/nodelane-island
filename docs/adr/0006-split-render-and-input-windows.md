@@ -2,6 +2,10 @@
 
 Phase 0 采用方案 A。渲染窗口使用 `WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT`，与输入窗口分离。两个窗口均为置顶、不激活的工具窗口，响应 `MA_NOACTIVATE`。窗口范围与各屏裁切见 [ADR-0010](0010-seamless-multi-segment-fusion.md)。
 
+**任务栏上的 Z 序**。渲染窗首次显示前设置 `NonRudeHWND`，避免 Shell 将跨屏透明窗口判作全屏应用并抑制通知。所有显示器共用一对顶层窗口，不能将其裁进单条任务栏，也不能同时指定多个所有者。
+
+采用 [taskbar-monitor 的桌面重排监听](https://github.com/kieusonlam/taskbar-monitor/blob/e540ca1503c6f8cf6d845a14ad8360880537eb18/src/main.rs#L58-L67)和[相邻插层](https://github.com/kieusonlam/taskbar-monitor/blob/e540ca1503c6f8cf6d845a14ad8360880537eb18/src/overlay.rs#L336-L380)，参照 [NetSpeedTray 的事件过滤](https://github.com/erez-c137/NetSpeedTray/blob/332ae3b57b44320564407e835d3ba524fc418a30/src/netspeedtray/core/system_events.py#L261-L278)和[系统层礼让](https://github.com/erez-c137/NetSpeedTray/blob/332ae3b57b44320564407e835d3ba524fc418a30/src/netspeedtray/core/position_manager.py#L2261-L2288)：忽略自身改序，只在占用空隙的任务栏遮挡岛窗时，插回该任务栏正上方。任务栏失去置顶或与岛窗分属不同 Z-band 时让出，等下次重排。`GetWindowBand` 仅动态查询，不可用时按窗口样式和实际顺序判断。不推断触发手势，也不定时重置置顶。
+
 矩形输入窗会截获端帽外角的点击。方案 A 用 `ExtCreateRegion` 和 `SetWindowRgn` 安装 SDF 内部的像素行，按物理像素中心取样。core 用同一 `L_n` 场的 `d ≤ 0` 判定悬停、按下和松开。输入窗的窗口矩形本身只包住当帧所有可交互像素行的外接矩形，并随展开、拖动、收起和任务栏空隙变化收紧；逻辑坐标仍以工作区为基准。部分截图工具按窗口矩形而非 `HRGN` 识别窗口，若输入窗保留整个工作区大小，即使像素全部点击穿透也会被当成整屏窗口。
 
 [正文编辑框](../plugin-api/views/content.md#正文编辑框)只在用户激活后借用输入窗焦点。设置 `autofocus` 时，点击或键盘展开授权一次，正文可交互后兑现，悬停和插件刷新不授权。`WS_EX_NOREDIRECTIONBITMAP` 下普通 GDI 子窗口没有可见表面，故使用 `WS_CHILD | WS_EX_LAYERED` 的单行或多行 `EDIT`，按正文实时位置和 DPI 布局，受输入窗区域裁剪。宿主与桌面测试进程均声明 Windows 10 兼容性，以启用分层子窗口。输入法上下文仅从两个顶层窗解除，子窗口保留系统输入法、选区和撤销栈。

@@ -17,6 +17,7 @@ const READY: u32 = WM_APP + 40;
 const SENT: u32 = WM_APP + 41;
 const CLOAK: u32 = WM_APP + 42;
 const RECORD: u32 = WM_APP + 43;
+const RAISE: u32 = WM_APP + 44;
 const EMIT: u32 = WM_APP + 50;
 const THREAD_MESSAGES: HWND = HWND(-1isize as *mut _);
 const EVENTS: [u32; 5] = [
@@ -34,11 +35,15 @@ fn post(hwnd: HWND, message: u32, w: usize, l: isize) -> Result<(), Error> {
 }
 
 fn receive(hwnd: HWND, first: u32, last: u32) -> MSG {
+    wait_message(Some(hwnd), first, last, PM_REMOVE)
+}
+
+fn wait_message(hwnd: Option<HWND>, first: u32, last: u32, mode: PEEK_MESSAGE_REMOVE_TYPE) -> MSG {
     let end = Instant::now() + Duration::from_secs(5);
     let mut msg = MSG::default();
     loop {
-        // SAFETY: Only messages for this thread's owned HWND are removed.
-        if unsafe { PeekMessageW(&mut msg, Some(hwnd), first, last, PM_REMOVE) }.as_bool() {
+        // SAFETY: 只查询本线程的消息，调用方决定是否留给宿主分发。
+        if unsafe { PeekMessageW(&mut msg, hwnd, first, last, mode) }.as_bool() {
             return msg;
         }
         let left = end.saturating_duration_since(Instant::now());
@@ -106,7 +111,10 @@ fn serve(parent: HWND) -> Result<(), Error> {
             0 => return Ok(()),
             _ => {}
         }
-        if msg.hwnd == window.0 && msg.message == RECORD {
+        if msg.hwnd == window.0 && msg.message == RAISE {
+            window.show()?;
+            post(parent, SENT, 0, RAISE as isize)?;
+        } else if msg.hwnd == window.0 && msg.message == RECORD {
             // 与偏好进程一样，跨进程标记宿主输入窗，回执只携带录制序号。
             drop(recording.take());
             if msg.wParam.0 != 0 {
@@ -219,6 +227,15 @@ impl Source {
 
     fn window_event(&self, event: u32) -> Result<(), Error> {
         self.emit(self.window, event, OBJID_WINDOW, CHILDID_SELF)
+    }
+
+    pub(super) fn cover_and_wait_for_reorder(&self) -> Result<(), Error> {
+        post(self.window, RAISE, 0, 0)?;
+        assert_eq!(receive(self.parent, SENT, SENT).lParam.0, RAISE as isize);
+        // 子进程的回执不代表异步 WinEvent 已送达，等到宿主消息入队再改变现场。
+        let order = foreground::TASKBAR_ORDER;
+        assert_eq!(wait_message(None, order, order, PM_NOREMOVE).message, order);
+        Ok(())
     }
 
     pub(super) fn cloak(&self, enabled: bool) -> Result<(), Error> {
