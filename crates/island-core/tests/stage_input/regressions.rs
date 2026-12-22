@@ -242,7 +242,11 @@ fn element(h: &Host, owner: &ActivityId) -> (BlobId, Rect) {
     elements.pop().unwrap()
 }
 
-fn enable_prominent(h: &mut Host) {
+pub(super) fn enable_prominent(h: &mut Host) {
+    h.input(Input::Configure("test".into(), prominent_policy()));
+}
+
+pub(super) fn prominent_policy() -> PluginPolicy {
     let mut p = manual_policy();
     p.channels.insert(
         "urgent".into(),
@@ -258,7 +262,7 @@ fn enable_prominent(h: &mut Host) {
             ..ChannelOverride::default()
         },
     );
-    h.input(Input::Configure("test".into(), p));
+    p
 }
 
 #[test]
@@ -278,7 +282,8 @@ fn returning_hidden_on_demand_members_only_removes_the_placement() {
         a.active = active;
         h.upsert(a);
         h.ticks(180);
-        assert!(matches!(h.anchor("parked"), Anchor::Detached(_)));
+        let parked = h.anchor("parked");
+        assert!(matches!(parked, Anchor::Detached(_)));
         if alert_first.is_some() {
             h.input(Input::Foreground(Foreground::Fullscreen));
             advance_by(&mut h, Duration::from_millis(150));
@@ -287,6 +292,10 @@ fn returning_hidden_on_demand_members_only_removes_the_placement() {
         }
         if alert_first == Some(true) {
             h.input(alert("active", "urgent"));
+            assert_eq!(
+                h.stage.arbiter().decision().expanded(parked),
+                Some(&Owner::Alert(id("active")))
+            );
         }
         h.input(Input::ReturnMembers(vec![id("parked")]));
         if alert_first == Some(false) {
@@ -297,8 +306,8 @@ fn returning_hidden_on_demand_members_only_removes_the_placement() {
         if alert_first.is_some() {
             h.ticks(180);
             assert_eq!(
-                h.stage.arbiter().decision().expanded,
-                Some(Owner::Alert(id("active")))
+                h.stage.arbiter().decision().expanded(Anchor::Dock),
+                Some(&Owner::Alert(id("active")))
             );
             h.stage
                 .draw_commands(|cmd| assert_ne!(*cmd.owner, Owner::Activity(id("parked"))));
@@ -333,8 +342,8 @@ fn manual_pause_suppresses_even_an_active_and_queued_fullscreen_exception() {
         "the fullscreen Alert needs its Dock anchor"
     );
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Alert(id("active")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("active")))
     );
 
     h.input(Input::Hidden(true));
@@ -355,7 +364,7 @@ fn manual_pause_suppresses_even_an_active_and_queued_fullscreen_exception() {
     );
     h.input(Input::Hidden(false));
     assert!(!h.stage.arbiter().hidden());
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
 }
 
 #[test]
@@ -394,8 +403,8 @@ fn a_prominent_alerts_inactive_anchor_has_no_press_feedback() {
                 h.tick();
                 assert_eq!(h.blob(&dock).contour, rest, "inactive Dock pulsed");
                 assert_eq!(
-                    h.stage.arbiter().decision().expanded,
-                    Some(Owner::Alert(id("active")))
+                    h.stage.arbiter().decision().expanded(Anchor::Dock),
+                    Some(&Owner::Alert(id("active")))
                 );
             }
         }
@@ -448,8 +457,8 @@ fn prominent_blocks_compact_buttons_but_its_own_button_accepts_pointer_and_keybo
                 }
             });
             assert_eq!(
-                h.stage.arbiter().decision().expanded,
-                Some(Owner::Alert(id("active")))
+                h.stage.arbiter().decision().expanded(Anchor::Dock),
+                Some(&Owner::Alert(id("active")))
             );
             if keyboard {
                 h.input(Input::BeginNavigation);
@@ -492,6 +501,76 @@ fn a_replacement_expansion_cannot_inherit_the_previous_context_click() {
 }
 
 #[test]
+fn banners_received_mid_drag_follow_the_pointer_and_merge_with_the_activity() {
+    use island_core::activity::BANNER_DURATION;
+
+    let mut h = Host::new(false);
+    let destination = Point::new(1040., 400.);
+    let other = other_snapshot("moving", 100);
+    let peer = other.id.clone();
+    h.input(restore(peer.clone(), viewport().placement(destination)));
+    h.upsert(other);
+    h.upsert(snapshot("moving", 1));
+    h.ticks(180);
+    let target = h.stage.anchor_for(&peer).unwrap();
+    h.begin_drag(Anchor::Dock, Point::new(200., 400.));
+    h.ticks(180);
+    let moving = h.anchor("moving");
+    assert!(matches!(moving, Anchor::Detached(_)) && moving != target);
+
+    let due = h.now + BANNER_DURATION;
+    let mut notice = AlertSnapshot::new(id("mail"), snapshot("mail", 1).views);
+    notice.revision = 42;
+    h.input(Input::Command(HostCommand::Alert(Box::new(notice))));
+    h.input(alert("queued", "alert"));
+    let mail = Owner::Alert(id("mail"));
+    let check = |h: &Host, anchor| {
+        let arbiter = h.stage.arbiter();
+        assert!(arbiter.decision().expansions().eq([(anchor, &mail)]));
+        assert_eq!(arbiter.next_deadline(), Some(due));
+    };
+    // 同屏连续拖动不切换吸附边，展开体也必须跟着锚点移动，不能留在提醒到达的位置。
+    for point in [Point::new(620., 400.), destination] {
+        h.input(Input::Move(point));
+        h.ticks(144);
+        assert!(h.stage.capturing());
+        check(&h, moving);
+        let card = h.blob(&BlobId::Expanded(moving));
+        assert_eq!(card.owner.as_ref(), Some(&mail));
+        near(h.center(moving).distance(point), 0.);
+        near(card.contour.center.x, point.x);
+    }
+    h.input(Input::Up(destination));
+    // 新展开体从松手点入场，立即移出以排除悬停暂停。
+    h.input(Input::Leave);
+    assert_eq!(h.anchor("moving"), target);
+    assert_eq!(h.take_placement().members, [peer, id("moving")]);
+    check(&h, target);
+    h.now = due;
+    h.stage.expire(due);
+    assert!(h.stage.drain_events().eq([StageEvent::AlertEnded(
+        id("mail"),
+        42,
+        AlertEndReason::Timeout
+    )]));
+    assert_eq!(
+        h.stage.arbiter().decision().expanded(target),
+        Some(&Owner::Alert(id("queued")))
+    );
+    assert_eq!(
+        h.stage.arbiter().next_deadline(),
+        Some(due + BANNER_DURATION)
+    );
+    h.stage.expire(due + BANNER_DURATION);
+    assert!(h.stage.drain_events().eq([StageEvent::AlertEnded(
+        id("queued"),
+        0,
+        AlertEndReason::Timeout
+    )]));
+    assert!(!h.stage.arbiter().decision().any_expanded());
+}
+
+#[test]
 fn prominent_restores_the_dock_before_attaching_and_cancels_the_drop() {
     let mut h = Host::new(true);
     enable_prominent(&mut h);
@@ -515,32 +594,52 @@ fn prominent_restores_the_dock_before_attaching_and_cancels_the_drop() {
 }
 
 #[test]
-fn prominent_cancels_a_pending_press_or_menu_on_a_detached_blob() {
-    let mut h = Host::new(true);
-    enable_prominent(&mut h);
-    h.input(restore(id("parked"), Placement::clamped(0.25, 0.7)));
-    h.upsert(snapshot("parked", 1));
-    h.ticks(180);
-    let p = h.segment_center("parked");
-    h.input(left_down(p));
-    h.input(alert("active", "urgent"));
-    h.input(Input::Move(Point::new(p.x + 5., p.y)));
-    assert!(!h.stage.capturing());
-    h.input(Input::Up(p));
-    h.input(Input::Command(HostCommand::Dismiss(id("active"))));
-    assert!(h.stage.arbiter().decision().expanded.is_none());
-    h.input(Input::Down(p, Gesture::Right));
-    h.input(Input::Up(p));
-    assert!(h.stage.menu_open());
-    h.input(alert("next", "urgent"));
-    assert!(!h.stage.menu_open());
-    h.input(left_down(p));
-    h.input(Input::Move(Point::new(p.x + 5., p.y)));
-    assert!(!h.stage.capturing());
-    assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Alert(id("next")))
-    );
+fn prominent_cancels_pending_press_or_menu_only_on_its_own_anchor() {
+    for local in [true, false] {
+        let mut h = Host::new(true);
+        let plugin = if local { "test" } else { "other" };
+        h.input(Input::Configure(plugin.into(), prominent_policy()));
+        let [active, next] = ["active", "next"].map(|name| ActivityId::new(plugin, name));
+        h.input(restore(id("parked"), Placement::clamped(0.25, 0.7)));
+        h.upsert(snapshot("parked", 1));
+        h.ticks(180);
+        let target = if local {
+            h.anchor("parked")
+        } else {
+            Anchor::Dock
+        };
+        let p = h.segment_center("parked");
+        let drag = Point::new(p.x + 5., p.y);
+        h.input(left_down(p));
+        h.input(alert_for(active.clone(), "urgent"));
+        assert_eq!(
+            h.stage.arbiter().decision().expanded(target),
+            Some(&Owner::Alert(active.clone()))
+        );
+        assert_eq!(h.stage.pointer_captured(), !local);
+        h.input(Input::Move(drag));
+        assert_eq!(h.stage.capturing(), !local);
+        h.input(Input::Up(p));
+        h.input(Input::Command(HostCommand::Dismiss(active)));
+        assert!(!h.stage.arbiter().decision().any_expanded());
+        h.ticks(180);
+        let p = h.segment_center("parked");
+        h.input(Input::Down(p, Gesture::Right));
+        h.input(Input::Up(p));
+        assert!(h.stage.menu_open());
+        h.input(alert_for(next.clone(), "urgent"));
+        assert_eq!(h.stage.menu_open(), !local);
+        if !local {
+            h.input(Input::Key(island_core::stage::NavigationKey::Escape));
+        }
+        h.input(left_down(p));
+        h.input(Input::Move(Point::new(p.x + 5., p.y)));
+        assert_eq!(h.stage.capturing(), !local);
+        assert_eq!(
+            h.stage.arbiter().decision().expanded(target),
+            Some(&Owner::Alert(next))
+        );
+    }
 }
 
 #[test]
@@ -734,15 +833,15 @@ fn enabling_hide_and_allowing_the_current_app_together_preserves_active_alerts()
     };
     h.input(Input::HidePolicy(policy.clone(), Some(Foreground::Normal)));
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Alert(id("first")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("first")))
     );
     h.input(Input::Foreground(Foreground::Fullscreen));
     h.now += Duration::from_millis(150);
     h.input(Input::HidePolicy(policy, Some(Foreground::Normal)));
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Alert(id("first")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("first")))
     );
 }
 
@@ -769,16 +868,16 @@ fn switching_window_modes_debounces_the_latest_target_and_keeps_alerts_visible_w
     advance_by(&mut h, Duration::from_millis(150));
     assert!(!h.stage.arbiter().hidden());
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Alert(id("active")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("active")))
     );
     h.input(Input::Command(HostCommand::Dismiss(id("active"))));
     h.ticks(600);
     near(dock_rect(&h).height, 8.);
     h.input(alert("second", "alert"));
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Alert(id("second")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("second")))
     );
 }
 
@@ -880,7 +979,7 @@ fn expansion_collapses_only_the_selected_slot_and_keeps_its_sibling_live() {
         let closed = h.segment_center(selected);
         h.click(closed);
         h.ticks(180);
-        assert!(h.stage.arbiter().decision().expanded.is_none());
+        assert!(!h.stage.arbiter().decision().any_expanded());
         near(h.segment(selected).rect.width, selected_slot.width);
     }
 }
@@ -901,26 +1000,37 @@ fn switching_segments_preserves_ink_across_shared_and_distinct_anchors() {
         assert_eq!(element(&h, &id("main")).0, old);
         let before = h.blob(&old).contour.rect();
         let second_slot = h.segment("second").rect;
-        let panel = BlobId::Expanded(h.anchor("second"));
+        let second = h.anchor("second");
+        let panel = BlobId::Expanded(second);
         let main_pos = element(&h, &id("main")).1.midpoint();
         let second_pos = element(&h, &id("second")).1.midpoint();
         h.click(second_slot.midpoint());
         assert_eq!(
-            h.stage.arbiter().decision().expanded,
-            Some(Owner::Activity(id("second")))
+            h.stage.arbiter().decision().expanded(second),
+            Some(&Owner::Activity(id("second")))
         );
         if detached {
             assert_eq!(h.blob(&panel).contour.rect(), second_slot);
-            assert!(!h.blob(&old).interactive);
+            // 跨岛单击只触发原阅读区的移出计时，不能立刻抢占它。
+            assert!(h.blob(&old).interactive);
+            assert_eq!(
+                h.stage.collapse_deadline(),
+                Some(h.now + Duration::from_millis(450))
+            );
         } else {
             assert_eq!(old, panel);
             assert_eq!(h.blob(&panel).contour.rect(), before);
         }
         assert!(element(&h, &id("main")).1.midpoint().distance(main_pos) < 0.01);
         assert!(element(&h, &id("second")).1.midpoint().distance(second_pos) < 0.01);
+        let leave = h.now + Duration::from_millis(450);
         for _ in 0..200 {
             h.tick();
-            element(&h, &id("main"));
+            let (blob, _) = element(&h, &id("main"));
+            if detached && h.now < leave {
+                assert_eq!(blob, old);
+                assert!(h.blob(&old).interactive);
+            }
             element(&h, &id("second"));
         }
         if detached {
@@ -988,14 +1098,14 @@ fn dock_alerts_keep_a_short_resident_in_full_compact_and_prominent_does_not_rest
         assert!(!h.stage.navigating());
         assert_eq!(h.stage.arbiter().next_deadline(), Some(deadline));
         assert_eq!(
-            h.stage.arbiter().decision().expanded,
-            Some(Owner::Alert(id("incoming")))
+            h.stage.arbiter().decision().expanded(Anchor::Dock),
+            Some(&Owner::Alert(id("incoming")))
         );
         assert!(h.stage.drain_events().next().is_none());
         let left = deadline - h.now;
         advance_by(&mut h, left);
         h.ticks(180);
-        assert!(h.stage.arbiter().decision().expanded.is_none());
+        assert!(!h.stage.arbiter().decision().any_expanded());
         assert_eq!(
             h.stage.drain_events().collect::<Vec<_>>(),
             [StageEvent::AlertEnded(
@@ -1008,7 +1118,7 @@ fn dock_alerts_keep_a_short_resident_in_full_compact_and_prominent_does_not_rest
 }
 
 #[test]
-fn clicking_another_blob_queues_the_banner_with_remaining_stay_then_its_anchor_dismisses_it() {
+fn clicking_a_sibling_queues_the_banner_with_remaining_stay_then_its_anchor_dismisses_it() {
     let mut h = Host::new(true);
     h.upsert(snapshot("main", 2));
     h.upsert(snapshot("second", 1));
@@ -1020,29 +1130,29 @@ fn clicking_another_blob_queues_the_banner_with_remaining_stay_then_its_anchor_d
     h.input(Input::Move(h.segment_center("second")));
     advance_by(&mut h, Duration::from_millis(300));
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Alert(id("first")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("first")))
     );
     let remaining = h.stage.arbiter().next_deadline().unwrap() - h.now;
     h.click(h.segment_center("second"));
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Activity(id("second")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Activity(id("second")))
     );
     assert!(h.stage.drain_events().next().is_none());
     h.ticks(180);
     h.input(Input::OutsideDown);
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Alert(id("first")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("first")))
     );
     assert_eq!(h.stage.arbiter().next_deadline(), Some(h.now + remaining));
     h.ticks(100);
     let blank = h.blob(&BlobId::Anchor(Anchor::Dock)).contour.rect();
     h.click(Point::new(blank.midpoint().x, blank.y + 1.));
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Alert(id("other")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("other")))
     );
     assert_eq!(
         h.stage.drain_events().collect::<Vec<_>>(),
@@ -1052,8 +1162,8 @@ fn clicking_another_blob_queues_the_banner_with_remaining_stay_then_its_anchor_d
 
 fn assert_fullscreen_frame(h: &Host, active: &ActivityId) {
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Alert(active.clone()))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(active.clone()))
     );
     for b in &h.stage.frame().blobs {
         assert!(
@@ -1086,17 +1196,23 @@ fn assert_fullscreen_frame(h: &Host, active: &ActivityId) {
 
 #[test]
 fn hidden_prominents_expose_only_the_current_content_even_across_an_interrupted_hide() {
-    for originally_open in [None, Some("main"), Some("parked")] {
+    let parked = other_snapshot("parked", 1);
+    for originally_open in [None, Some(id("main")), Some(parked.id.clone())] {
         let mut h = Host::new(false);
         enable_prominent(&mut h);
-        h.input(restore(id("parked"), Placement::clamped(0.75, 0.6)));
-        h.upsert(snapshot("parked", 1));
+        h.input(restore(parked.id.clone(), Placement::clamped(0.75, 0.6)));
+        h.upsert(parked.clone());
         h.upsert(snapshot("main", 2));
         h.ticks(240);
         let expires = originally_open.is_none();
-        let queued = originally_open != Some("main");
-        if let Some(anchor) = originally_open {
-            h.click(h.segment_center(anchor));
+        let queued = originally_open != Some(id("main"));
+        if let Some(activity) = originally_open {
+            let anchor = h.stage.anchor_for(&activity).unwrap();
+            h.click(h.center(anchor));
+            assert_eq!(
+                h.stage.arbiter().decision().expanded(anchor),
+                Some(&Owner::Activity(activity))
+            );
             h.ticks(180);
             h.input(Input::Foreground(Foreground::Fullscreen));
             advance_by(&mut h, Duration::from_millis(150));
@@ -1121,13 +1237,13 @@ fn hidden_prominents_expose_only_the_current_content_even_across_an_interrupted_
             h.input(Input::Command(HostCommand::Dismiss(id("first"))));
         }
         if !queued {
-            assert!(h.stage.arbiter().decision().expanded.is_none());
+            assert!(!h.stage.arbiter().decision().any_expanded());
             h.tick();
             h.input(alert("second", "urgent"));
         }
         assert_eq!(
-            h.stage.arbiter().decision().expanded,
-            Some(Owner::Alert(id("second")))
+            h.stage.arbiter().decision().expanded(Anchor::Dock),
+            Some(&Owner::Alert(id("second")))
         );
         for _ in 0..180 {
             h.tick();
@@ -1148,12 +1264,12 @@ fn updating_a_hidden_detached_blob_during_a_settled_prominent_preserves_its_dead
         let mut h = Host::new(reduced);
         enable_prominent(&mut h);
         let placement = Placement::clamped(0.25, 0.7);
-        let mut parked = snapshot("parked", 1);
+        let mut parked = other_snapshot("parked", 1);
         h.input(restore(parked.id.clone(), placement));
         h.upsert(parked.clone());
         h.upsert(snapshot("main", 2));
         h.ticks(240);
-        let detached = BlobId::Anchor(h.anchor("parked"));
+        let detached = BlobId::Anchor(h.stage.anchor_for(&parked.id).unwrap());
         let original = h.blob(&detached).contour.center;
         let original_width = h.blob(&detached).contour.blob.width;
         assert_eq!(original, viewport().restore(placement));
@@ -1239,12 +1355,12 @@ fn on_demand_wheel_over_a_shrunken_anchor_releases_its_expansion_but_not_over_ex
             delta: 120,
         });
         assert_eq!(
-            h.stage.arbiter().decision().expanded,
-            Some(Owner::Activity(id("a")))
+            h.stage.arbiter().decision().expanded(Anchor::Dock),
+            Some(&Owner::Activity(id("a")))
         );
         wheel(&mut h);
         assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id("b"))]);
-        assert!(h.stage.arbiter().decision().expanded.is_none());
+        assert!(!h.stage.arbiter().decision().any_expanded());
         h.ticks(180);
         let p = h.segment_center("b");
         assert_eq!(
@@ -1254,15 +1370,15 @@ fn on_demand_wheel_over_a_shrunken_anchor_releases_its_expansion_but_not_over_ex
         h.click(p);
         h.ticks(180);
         assert_eq!(
-            h.stage.arbiter().decision().expanded,
-            Some(Owner::Activity(id("b")))
+            h.stage.arbiter().decision().expanded(Anchor::Dock),
+            Some(&Owner::Activity(id("b")))
         );
         h.input(Input::Wheel {
             point: h.center(Anchor::Dock),
             delta: -120,
         });
         assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id("a"))]);
-        assert!(h.stage.arbiter().decision().expanded.is_none());
+        assert!(!h.stage.arbiter().decision().any_expanded());
     }
 }
 
@@ -1281,8 +1397,8 @@ fn on_demand_wheel_preserves_an_unrelated_expansion_and_the_selected_segment_can
         h.ticks(21);
         wheel(&mut h);
         assert_eq!(
-            h.stage.arbiter().decision().expanded,
-            Some(Owner::Activity(id("reader")))
+            h.stage.arbiter().decision().expanded(h.anchor("reader")),
+            Some(&Owner::Activity(id("reader")))
         );
         assert_eq!(h.anchor("b"), Anchor::Dock);
         h.input(Input::OutsideDown);
@@ -1373,7 +1489,7 @@ fn navigation_from_the_bar_focuses_the_first_available_on_demand_member() {
         assert!(!h.stage.can_navigate());
         h.input(Input::BeginNavigation);
         assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id(expected))]);
-        assert!(h.stage.arbiter().decision().expanded.is_none());
+        assert!(!h.stage.arbiter().decision().any_expanded());
         h.input(Input::Leave);
         h.ticks(480);
         assert_eq!(h.stage.next_deadline(), None);
@@ -1389,15 +1505,15 @@ fn navigation_from_the_bar_focuses_the_first_available_on_demand_member() {
         }
         h.input(Input::Key(NavigationKey::Enter));
         assert_eq!(
-            h.stage.arbiter().decision().expanded,
-            Some(Owner::Activity(id(expected)))
+            h.stage.arbiter().decision().expanded(Anchor::Dock),
+            Some(&Owner::Activity(id(expected)))
         );
         if parked {
             h.input(Input::Move(h.center(Anchor::Dock)));
         }
         h.input(Input::Key(NavigationKey::Escape));
         assert!(!h.stage.navigating() && h.stage.focus_ring().is_none());
-        assert!(h.stage.arbiter().decision().expanded.is_none());
+        assert!(!h.stage.arbiter().decision().any_expanded());
         if parked {
             h.ticks(480);
             assert_eq!(h.stage.arbiter().next_deadline(), None);
@@ -1459,8 +1575,8 @@ fn on_demand_navigation_respects_hidden_off_and_existing_targets() {
     h.input(Input::BeginNavigation);
     assert!(h.stage.navigating());
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Alert(id("banner")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("banner")))
     );
     assert!(h.stage.arbiter().decision().dock.is_empty());
     h.input(Input::EndNavigation);
@@ -1492,8 +1608,8 @@ fn on_demand_keyboard_follows_the_visible_segment_and_an_absorbed_anchor_does_no
         delta: 120,
     });
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Activity(id("b")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Activity(id("b")))
     );
     h.input(Input::Key(NavigationKey::Escape));
     h.ticks(180);
@@ -1539,8 +1655,8 @@ fn on_demand_remains_expanded_while_pointer_is_in_expanded_with_or_without_an_ab
             Some(Owner::Activity(id("manual")))
         );
         assert_eq!(
-            h.stage.arbiter().decision().expanded,
-            Some(Owner::Activity(id("manual")))
+            h.stage.arbiter().decision().expanded(Anchor::Dock),
+            Some(&Owner::Activity(id("manual")))
         );
         assert_eq!(h.stage.next_deadline(), None);
     }
@@ -1649,8 +1765,8 @@ fn reaching_the_drag_threshold_on_an_ineligible_target_cancels_the_click() {
     let anchor = h.center(Anchor::Dock);
     drift_without_click(&mut h, anchor);
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Activity(id("manual")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Activity(id("manual")))
     );
     h.input(Input::OutsideDown);
     h.input(alert("peek", "brief"));
@@ -1736,7 +1852,7 @@ fn auto_hide_waits_for_continuous_leave_and_hover_and_keeps_detached_content() {
             ["new", "live"].map(|n| Owner::Activity(id(n)))
         );
         h.ticks(180);
-        assert!(h.stage.arbiter().decision().expanded.is_none());
+        assert!(!h.stage.arbiter().decision().any_expanded());
         // 恢复边距后系统补发同坐标移动，仍能移入胶囊；真正移出才立即隐藏。
         near(dock_rect(&h).y, dock.y);
         assert!(h.stage.hit_test(p).is_none());
@@ -1833,29 +1949,32 @@ fn hover_expansion_waits_for_one_segment_and_never_toggles_it_closed() {
         let second = h.segment_center("second");
         h.input(Input::Move(first));
         h.ticks(180);
-        assert!(h.stage.arbiter().decision().expanded.is_none());
+        assert!(!h.stage.arbiter().decision().any_expanded());
 
         h.input(Input::ExpandOnHover(true));
         h.input(Input::Move(second));
         advance_by(&mut h, Duration::from_millis(60));
         h.input(Input::Move(first));
         advance_by(&mut h, Duration::from_millis(299));
-        assert!(h.stage.arbiter().decision().expanded.is_none());
+        assert!(!h.stage.arbiter().decision().any_expanded());
         advance_by(&mut h, Duration::from_millis(1));
         assert_eq!(
-            h.stage.arbiter().decision().expanded,
-            Some(Owner::Activity(id("first")))
+            h.stage.arbiter().decision().expanded(Anchor::Dock),
+            Some(&Owner::Activity(id("first")))
         );
         h.ticks(180);
         h.input(Input::Move(h.segment_center("second")));
         advance_by(&mut h, Duration::from_millis(149));
         assert_eq!(
-            h.stage.arbiter().decision().expanded,
-            Some(Owner::Activity(id("first")))
+            h.stage.arbiter().decision().expanded(Anchor::Dock),
+            Some(&Owner::Activity(id("first")))
         );
         advance_by(&mut h, Duration::from_millis(1));
-        let expanded = Some(Owner::Activity(id("second")));
-        assert_eq!(h.stage.arbiter().decision().expanded, expanded);
+        let expanded = Owner::Activity(id("second"));
+        assert_eq!(
+            h.stage.arbiter().decision().expanded(Anchor::Dock),
+            Some(&expanded)
+        );
         h.ticks(180);
         h.input(Input::Move(
             h.blob(&BlobId::Expanded(Anchor::Dock)).contour.center,
@@ -1863,10 +1982,13 @@ fn hover_expansion_waits_for_one_segment_and_never_toggles_it_closed() {
         let point = h.segment_center("second");
         h.input(Input::Move(point));
         h.ticks(180);
-        assert_eq!(h.stage.arbiter().decision().expanded, expanded);
+        assert_eq!(
+            h.stage.arbiter().decision().expanded(Anchor::Dock),
+            Some(&expanded)
+        );
         h.click(point);
         h.ticks(180);
-        assert!(h.stage.arbiter().decision().expanded.is_none());
+        assert!(!h.stage.arbiter().decision().any_expanded());
         assert_eq!(h.stage.next_deadline(), None);
     }
 }
@@ -1883,7 +2005,7 @@ fn snapping_the_dock_away_before_the_next_frame_cancels_dwell() {
     h.input(Input::DockPosition(island_core::DockPosition::BottomCenter));
     assert!(h.stage.hit_test(p).is_none());
     h.stage.expire(h.now + Duration::from_millis(1));
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
 }
 
 #[test]
@@ -1897,17 +2019,17 @@ fn slow_motion_across_one_segment_resets_dwell_but_small_jitter_does_not() {
     for dx in [-12., -10., -8., -6., -4., -2.] {
         h.input(Input::Move(Point::new(p.x + dx, p.y)));
         advance_by(&mut h, Duration::from_millis(90));
-        assert!(h.stage.arbiter().decision().expanded.is_none());
+        assert!(!h.stage.arbiter().decision().any_expanded());
     }
     h.input(Input::Move(p));
     advance_by(&mut h, Duration::from_millis(200));
     h.input(Input::Move(Point::new(p.x, p.y + 4.)));
     advance_by(&mut h, Duration::from_millis(99));
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
     advance_by(&mut h, Duration::from_millis(1));
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Activity(id("live")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Activity(id("live")))
     );
 }
 
@@ -1928,7 +2050,7 @@ fn five_pixels_of_jitter_at_125_percent_still_count_as_four_dip() {
     advance_by(&mut h, Duration::from_millis(299));
     h.input(Input::Move(Point::new(1283.5 / 1.25, y)));
     advance_by(&mut h, Duration::from_millis(1));
-    assert_eq!(h.stage.reading_owner(), Some(&Owner::Activity(id("live"))));
+    assert!(h.stage.reading_owners().eq([&Owner::Activity(id("live"))]));
 }
 
 #[test]
@@ -1942,14 +2064,20 @@ fn wheel_cancels_dwell_and_click_opens_immediately_without_a_second_activation()
     advance_by(&mut h, Duration::from_millis(299));
     h.input(Input::Wheel { point: p, delta: 1 });
     h.ticks(90);
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
     h.input(Input::Leave);
     h.input(Input::Move(p));
     h.click(p);
-    let live = Some(Owner::Activity(id("live")));
-    assert_eq!(h.stage.arbiter().decision().expanded, live);
+    let live = Owner::Activity(id("live"));
+    assert_eq!(
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&live)
+    );
     h.ticks(180);
-    assert_eq!(h.stage.arbiter().decision().expanded, live);
+    assert_eq!(
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&live)
+    );
     assert_eq!(h.stage.next_deadline(), None);
 }
 
@@ -1966,7 +2094,7 @@ fn a_queued_leave_cancels_hover_expansion_even_if_the_frame_clock_is_ahead() {
     h.stage.handle(Input::Leave, left_at);
     h.stage.set_input_through(h.now);
     h.stage.expire(h.now);
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
 }
 
 #[test]
@@ -1982,7 +2110,7 @@ fn hover_expansion_cancels_on_leave_disable_and_drag_then_works_when_parked() {
     h.input(Input::Move(p));
     h.input(Input::ExpandOnHover(false));
     h.ticks(180);
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
 
     h.input(Input::Leave);
     h.input(Input::ExpandOnHover(true));
@@ -1995,17 +2123,17 @@ fn hover_expansion_cancels_on_leave_disable_and_drag_then_works_when_parked() {
     h.ticks(180);
     h.input(Input::Up(drop));
     h.ticks(180);
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
     h.input(Input::Leave);
     h.input(Input::Move(h.center(h.anchor("live"))));
     h.ticks(180);
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Activity(id("live")))
+        h.stage.arbiter().decision().expanded(h.anchor("live")),
+        Some(&Owner::Activity(id("live")))
     );
     h.input(Input::Leave);
     advance_by(&mut h, Duration::from_millis(450));
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
 }
 
 #[test]
@@ -2080,11 +2208,11 @@ fn leave_resumes_banner_stay_and_starts_exact_user_collapse_only_once() {
     h.input(Input::Leave);
     advance_by(&mut h, Duration::from_millis(449));
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Activity(id("live")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Activity(id("live")))
     );
     advance_by(&mut h, Duration::from_millis(1));
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
 }
 
 #[test]
@@ -2130,17 +2258,23 @@ fn a_shrinking_anchor_preserves_the_click_until_two_dip_of_pointer_motion() {
         // A stationary reader also keeps the Dock's on-demand Segment past its 3 s return.
         assert_eq!(h.ticks(450), 0);
         assert_eq!(
-            h.stage.arbiter().decision().expanded,
-            Some(Owner::Activity(id("first")))
+            h.stage.arbiter().decision().expanded(Anchor::Dock),
+            Some(&Owner::Activity(id("first")))
         );
         h.input(Input::Move(moved));
         assert!(!h.stage.keeps_user_expansion(click));
         let due = h.now + Duration::from_millis(450);
         assert_eq!(h.stage.collapse_deadline(), Some(due));
         h.stage.expire(due - Duration::from_millis(1));
-        assert!(h.stage.arbiter().decision().expanded.is_some());
+        assert!(
+            h.stage
+                .arbiter()
+                .decision()
+                .expanded(Anchor::Dock)
+                .is_some()
+        );
         h.stage.expire(due);
-        assert!(h.stage.arbiter().decision().expanded.is_none());
+        assert!(!h.stage.arbiter().decision().any_expanded());
     }
 }
 
@@ -2155,7 +2289,7 @@ fn reentering_a_closed_dock_at_the_click_position_restores_segment_hover() {
     let click = h.segment_center("first");
     h.click(click);
     h.ticks(180);
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
     near(h.segment("first").surface_alpha, 0.);
     h.input(Input::Leave);
     h.input(Input::Move(click));
@@ -2177,10 +2311,16 @@ fn returning_to_the_leave_margin_in_the_last_cursor_sample_cancels_collapse() {
     h.stage
         .sample_pointer(Some(Point::new(x, rect.bottom() + 12.)), due);
     h.stage.expire(due);
-    assert!(h.stage.arbiter().decision().expanded.is_some());
+    assert!(
+        h.stage
+            .arbiter()
+            .decision()
+            .expanded(Anchor::Dock)
+            .is_some()
+    );
     assert_eq!(h.stage.collapse_deadline(), None);
     h.stage.handle(Input::OutsideDown, due);
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
 }
 
 #[test]
@@ -2347,7 +2487,7 @@ fn deep_overlap_joins_only_the_attached_or_dragged_pair_until_reduced_motion() {
     assert_eq!(link(&h, &lifted), None);
 }
 
-fn group(names: &[&str], point: Point) -> DetachedGroup {
+pub(super) fn group(names: &[&str], point: Point) -> DetachedGroup {
     DetachedGroup {
         members: names.iter().map(|name| id(name)).collect(),
         placement: viewport().placement(point),
@@ -2379,7 +2519,10 @@ fn preferences_return_complete_placements_once_and_keep_each_live_merge_flight()
     assert_eq!(h.anchor("offline"), Anchor::Dock);
     h.click(h.segment_center("a"));
     h.ticks(180);
-    assert!(h.stage.arbiter().decision().expanded.is_some());
+    assert_eq!(
+        h.stage.arbiter().decision().expanded(h.anchor("a")),
+        Some(&Owner::Activity(id("a")))
+    );
     let from = ["a", "b"].map(|name| (h.anchor(name), h.center(h.anchor(name))));
     let all = Input::ReturnMembers(["b", "a", "asleep", "a"].map(id).into());
     h.input(all.clone());
@@ -2388,7 +2531,7 @@ fn preferences_return_complete_placements_once_and_keep_each_live_merge_flight()
         h.stage.drain_events().collect::<Vec<_>>(),
         [StageEvent::Placements(vec![])]
     );
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
     h.tick();
     for (anchor, start) in from {
         let flying = h.blob(&BlobId::Anchor(anchor));
@@ -2493,18 +2636,7 @@ fn desktop_groups_accept_an_ordered_sequence_between_segments_and_tear_it_apart_
                 element(&h, &id(name));
             }
         }
-        let saved_group = h
-            .stage
-            .drain_events()
-            .find_map(|e| {
-                if let StageEvent::Placements(mut g) = e {
-                    assert_eq!(g.len(), 1);
-                    g.pop()
-                } else {
-                    None
-                }
-            })
-            .unwrap();
+        let saved_group = h.take_placement();
         let expected = ["a", "x", "y", "b"].map(id);
         assert_eq!(saved_group.members, expected);
         assert_eq!(saved_group.placement, viewport().placement(destination));
@@ -2538,7 +2670,7 @@ fn desktop_groups_accept_an_ordered_sequence_between_segments_and_tear_it_apart_
         restarted.input(Input::Down(restarted.segment_center("x"), Gesture::Right));
         restarted.input(Input::Up(restarted.segment_center("x")));
         assert!(restarted.stage.menu_open());
-        assert!(restarted.stage.arbiter().decision().expanded.is_none());
+        assert!(!restarted.stage.arbiter().decision().any_expanded());
         assert!(restarted.stage.drain_events().next().is_none());
         restarted.input(Input::Key(island_core::stage::NavigationKey::Escape));
 
@@ -2561,19 +2693,25 @@ fn desktop_groups_accept_an_ordered_sequence_between_segments_and_tear_it_apart_
         restarted.input(Input::CaptureLost);
         restarted.ticks(240);
         assert_eq!(restarted.detached().count(), 2);
-        let placements = restarted
-            .stage
-            .drain_events()
-            .find_map(|e| {
-                if let StageEvent::Placements(p) = e {
-                    Some(p)
-                } else {
-                    None
-                }
-            })
-            .unwrap();
-        assert!(placements.contains(&group(&["a"], new_place)));
-        assert!(placements.contains(&group(&["x", "y", "b"], destination)));
+        assert!(
+            restarted
+                .stage
+                .drain_events()
+                .eq([StageEvent::Placements(vec![
+                    group(&["x", "y", "b"], destination),
+                    group(&["a"], new_place),
+                ])])
+        );
+        // 同分时最后发布的 x 在原组；提高撕出项的 Priority，未结束的提醒立即跟过去。
+        enable_prominent(&mut restarted);
+        restarted.input(alert("call", "urgent"));
+        let call = Owner::Alert(id("call"));
+        let decision = restarted.stage.arbiter().decision();
+        assert!(decision.expansions().eq([(restored, &call)]));
+        restarted.ticks(180);
+        restarted.upsert(keyed_snapshot("a", 2));
+        let decision = restarted.stage.arbiter().decision();
+        assert!(decision.expansions().eq([(torn, &call)]));
     }
 }
 
@@ -2690,7 +2828,7 @@ fn compact_button_click_and_group_drag_share_the_displacement_threshold() {
         h.input(Input::ExpandOnHover(true));
         h.input(Input::Move(p));
         h.ticks(180);
-        assert!(h.stage.arbiter().decision().expanded.is_none());
+        assert!(!h.stage.arbiter().decision().any_expanded());
         assert!(h.stage.drain_events().next().is_none());
         h.click(p);
         assert!(

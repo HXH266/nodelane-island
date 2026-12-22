@@ -109,13 +109,13 @@ fn production_stage_draws_demo_views_restores_detached_activity_and_reaches_zero
             | "Pager-Lyrics" | "Pager-Queue" => {
                 assert_eq!((clusters, blobs), (1, 2), "{line}")
             }
-            "Detached" | "Restored" | "Desktop-Fused" | "Group-Move" => {
+            "Detached" | "Peek" | "Restored" | "Desktop-Fused" | "Group-Move" => {
                 assert_eq!((clusters, blobs), (2, 2), "{line}")
             }
-            "Detached-Expanded" | "Desktop-Bridge" => {
+            "Detached-Expanded" | "Expanded-S" | "Desktop-Bridge" => {
                 assert_eq!((clusters, blobs), (2, 3), "{line}")
             }
-            "Drag-Bridge" => assert_eq!((clusters, blobs), (1, 2), "{line}"),
+            "Drag-Bridge" | "Prominent-XL" => assert_eq!((clusters, blobs), (1, 2), "{line}"),
             "Three-Detached" => assert_eq!((clusters, blobs), (4, 4), "{line}"),
             _ => {}
         }

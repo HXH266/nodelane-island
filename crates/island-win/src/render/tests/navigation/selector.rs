@@ -1,12 +1,12 @@
 use super::*;
 use island_core::{
-    activity::{ChannelPolicy, ExpandedSize, Residency},
+    activity::{ChannelPolicy, ExpandedSize, ON_DEMAND_LEAVE_DELAY, Residency},
     arbiter::Owner,
     scene::SegmentKind,
 };
 
 const DOCK: BlobId = BlobId::Anchor(Anchor::Dock);
-const FIRST: BlobId = BlobId::Anchor(Anchor::More(0));
+const FIRST: BlobId = BlobId::Anchor(Anchor::More(None, 0));
 
 fn entry(d: &Desktop) -> Rect {
     let more = d.stage.segments(&DOCK).last().unwrap();
@@ -67,7 +67,7 @@ fn selector_readback() -> TestResult {
                     d.settle();
                     assert_eq!(d.stage.frame().blobs.len(), count);
                     let last = d
-                        .blob(BlobId::Anchor(Anchor::More(count as u8 - 2)))
+                        .blob(BlobId::Anchor(Anchor::More(None, count as u8 - 2)))
                         .contour
                         .rect();
                     let image = d.capture(None)?;
@@ -122,11 +122,14 @@ fn selector_readback() -> TestResult {
                             );
                         }
                         d.input(Input::Move(
-                            d.blob(BlobId::Anchor(Anchor::More(1))).contour.center,
+                            d.blob(BlobId::Anchor(Anchor::More(None, 1))).contour.center,
                         ));
                         d.settle();
                         assert!(
-                            d.blob(BlobId::Anchor(Anchor::More(1))).contour.rect().width
+                            d.blob(BlobId::Anchor(Anchor::More(None, 1)))
+                                .contour
+                                .rect()
+                                .width
                                 > d.blob(FIRST).contour.rect().width
                         );
                         frames.push(("mixed", d.capture(None)?));
@@ -136,7 +139,7 @@ fn selector_readback() -> TestResult {
                         d.input(Input::Move(p));
                         d.settle();
                         let dock = d.blob(DOCK).contour.center;
-                        let target = d.blob(BlobId::Anchor(Anchor::More(1))).contour.center;
+                        let target = d.blob(BlobId::Anchor(Anchor::More(None, 1))).contour.center;
                         click(&mut d, target);
                         d.settle();
                         assert_eq!(
@@ -198,7 +201,7 @@ fn selector_readback() -> TestResult {
         let bridge = Point::new(p.x, first.y - 3.);
         assert_eq!(d.stage.frame().blobs.len(), 7);
         for i in 0..6 {
-            let row = d.blob(BlobId::Anchor(Anchor::More(i))).contour.rect();
+            let row = d.blob(BlobId::Anchor(Anchor::More(None, i))).contour.rect();
             let gap = Point::new(p.x, row.y - 3.);
             assert!(d.stage.frame().hit(gap).is_some());
             assert_eq!(d.pixel(&image, gap), [0, 0, 0, 255]);
@@ -233,7 +236,7 @@ fn selector_readback() -> TestResult {
             d.advance(Duration::from_millis(150));
         }
         d.settle();
-        let last = d.blob(BlobId::Anchor(Anchor::More(5)));
+        let last = d.blob(BlobId::Anchor(Anchor::More(None, 5)));
         assert_eq!(
             last.owner,
             Some(Owner::Activity(ActivityId::new("test", names[19])))
@@ -270,7 +273,7 @@ fn selector_readback() -> TestResult {
         assert!(d.stage.frame().hit(bridge).is_none());
         assert!(d.pixel(&reduced, bridge)[3] < 255);
         for i in 0..6 {
-            let row = d.blob(BlobId::Anchor(Anchor::More(i))).contour.rect();
+            let row = d.blob(BlobId::Anchor(Anchor::More(None, i))).contour.rect();
             assert!(d.pixel(&reduced, Point::new(row.midpoint().x, row.y - 3.))[3] < 255);
         }
         frames.push(("reduced", reduced));
@@ -336,8 +339,26 @@ fn selector_readback() -> TestResult {
         let dock_entry = more(&d, DOCK);
         let remote = more(&d, detached);
         click(&mut d, remote);
+        // 独立分组展开时，Dock 的按需归还倒计时仍在，不能等它到期才截图。
+        let return_at = Some(d.now + ON_DEMAND_LEAVE_DELAY);
+        for _ in 0..400 {
+            d.advance(Duration::from_millis(7));
+            if d.stage.is_settled() && d.stage.next_deadline() == return_at {
+                break;
+            }
+        }
+        assert!(d.stage.is_settled());
+        assert_eq!(d.stage.next_deadline(), return_at);
+        assert!(d.stage.more_open_at(*detached.anchor()));
+        assert!(!d.stage.more_open_at(Anchor::Dock));
+        let row = d.blob(BlobId::Anchor(detached.anchor().row(0)));
+        assert_eq!(d.stage.hit_test(row.contour.center).unwrap().blob, row.id);
+        frames.push(("detached-open", d.capture(None)?));
+        d.input(Input::OutsideDown);
         assert!(!d.stage.more_open());
+        assert_eq!(d.stage.arbiter().next_deadline(), return_at);
         d.input(Input::Move(Point::new(dock_entry.x - 15., dock_entry.y)));
+        assert_eq!(d.stage.arbiter().next_deadline(), None);
         d.settle();
         let folded = d.capture(None)?;
         for p in [dock_entry, remote] {
@@ -358,7 +379,7 @@ fn selector_readback() -> TestResult {
         }
         assert!(d.stage.more_open());
         let bottom = d
-            .blob(BlobId::Anchor(Anchor::More(5)))
+            .blob(BlobId::Anchor(Anchor::More(None, 5)))
             .contour
             .rect()
             .bottom();

@@ -1,6 +1,13 @@
-//! Event-driven arbitration of the Dock and its single attached expansion (ADR-0008).
-use crate::{activity::*, prefs::ChannelMeta, scene::Anchor};
-use std::{collections::BTreeMap, mem::discriminant, sync::Arc, time::Duration};
+//! Dock 和各 Detached Blob 独立仲裁单元与展开位（ADR-0008）。
+use crate::{
+    activity::*,
+    prefs::ChannelMeta,
+    scene::{Anchor, GroupId},
+};
+use std::{cmp::Reverse, collections::BTreeMap, mem::discriminant, sync::Arc, time::Duration};
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Owner {
@@ -36,7 +43,42 @@ impl Visibility {
 pub struct Decision {
     /// Visible Dock members in horizontal order, before density is applied.
     pub dock: Vec<Owner>,
-    pub expanded: Option<Owner>,
+    detached: BTreeMap<GroupId, Vec<Owner>>,
+    expansions: BTreeMap<Anchor, Owner>,
+}
+
+impl Decision {
+    pub fn expanded(&self, anchor: Anchor) -> Option<&Owner> {
+        self.expansions.get(&anchor.parent())
+    }
+
+    pub fn expansions(&self) -> impl Iterator<Item = (Anchor, &Owner)> {
+        self.expansions
+            .iter()
+            .map(|(&anchor, owner)| (anchor, owner))
+    }
+
+    pub fn any_expanded(&self) -> bool {
+        !self.expansions.is_empty()
+    }
+
+    pub fn is_expanded(&self, owner: &Owner) -> bool {
+        self.expansions.values().any(|o| o == owner)
+    }
+
+    /// 横排 peek 占首单元，竖排由 Stage 取出作侧向附着。
+    pub fn members(&self, anchor: Anchor) -> &[Owner] {
+        match anchor.parent() {
+            Anchor::Detached(id) => self.detached.get(&id).map_or(&[], Vec::as_slice),
+            _ => &self.dock,
+        }
+    }
+
+    pub fn peek(&self, anchor: Anchor) -> Option<&Owner> {
+        self.members(anchor)
+            .first()
+            .filter(|o| matches!(o, Owner::Alert(_)))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,8 +151,20 @@ struct Activity {
     arrival: u64,
     resident: Residency,
     priority: u8,
-    detached: bool,
+    // 分组、组内顺序、能否承接提醒。候场单元已有归属，但锚点尚不可用。
+    parked: Option<(GroupId, usize, bool)>,
     grace: Option<Duration>,
+}
+
+impl Activity {
+    fn anchor(&self) -> Anchor {
+        self.parked
+            .map_or(Anchor::Dock, |(id, ..)| Anchor::Detached(id))
+    }
+
+    fn rank(&self) -> Reverse<(u8, u64)> {
+        Reverse((self.priority, self.arrival))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -132,6 +186,7 @@ impl Stay {
 struct Alert {
     snapshot: Box<AlertSnapshot>,
     channel: Arc<str>,
+    anchor: Anchor,
     level: InterruptionLevel,
     break_fullscreen: bool,
     expires: Duration,
@@ -151,6 +206,28 @@ impl Alert {
             _ => None,
         }
     }
+
+    fn hover(&mut self, inside: bool, now: Duration) {
+        match (self.stay, inside) {
+            (Stay::Until(at), true) => self.stay = Stay::Paused(at.saturating_sub(now)),
+            (Stay::Paused(left), false) => {
+                self.stay = Stay::Until(now.saturating_add(left.max(HOVER_RESUME_FLOOR)))
+            }
+            _ => {}
+        }
+    }
+
+    // 换等级才按新呈现重排；同级换渠道仅 peek 需重新检查替换。
+    fn reclassify(&mut self, channel: Arc<str>, level: InterruptionLevel) -> bool {
+        let changed = self.channel != channel;
+        self.channel = channel;
+        if self.level == level {
+            return changed && level == InterruptionLevel::Peek;
+        }
+        self.level = level;
+        self.stay = Stay::Queued(duration(&self.snapshot, level));
+        true
+    }
 }
 
 pub(crate) struct Transient {
@@ -167,7 +244,7 @@ pub struct Arbiter {
     policies: BTreeMap<Arc<str>, PluginPolicy>,
     activities: BTreeMap<ActivityId, Activity>,
     pub(crate) transient: Option<Transient>,
-    // Within a level, storage order is FIFO. A paused banner keeps its position at the head.
+    // 每条提醒只存一次。同锚点同等级按存储顺序排队，抢占不改变原顺位。
     alerts: Vec<Alert>,
     arrival: u64,
     // 候选按 Priority 排序；临时显示项另存，整组归位时可能同时显示多项。
@@ -176,7 +253,6 @@ pub struct Arbiter {
     return_at: Option<Duration>,
     dock_inside: bool,
     dock_order: Vec<ActivityId>,
-    user_expanded: Option<Owner>,
     visibility: Visibility,
     notices: Vec<Notice>,
     decision: Decision,
@@ -315,11 +391,11 @@ impl Arbiter {
     }
 
     pub(crate) fn can_open_activity(&self, id: &ActivityId) -> bool {
-        self.allows_anchor_click()
-            && self
-                .activities
-                .get(id)
-                .is_some_and(|a| a.grace.is_none() && a.resident != Residency::Off)
+        self.activities.get(id).is_some_and(|a| {
+            a.grace.is_none()
+                && a.resident != Residency::Off
+                && self.allows_anchor_click(a.anchor())
+        })
     }
 
     pub(crate) fn plugin_name<'a>(&'a self, id: &'a Arc<str>) -> &'a Arc<str> {
@@ -369,7 +445,7 @@ impl Arbiter {
     pub fn detached(&self) -> impl Iterator<Item = &ActivitySnapshot> {
         self.activities
             .values()
-            .filter(|a| a.detached && a.resident != Residency::Off)
+            .filter(|a| a.parked.is_some() && a.resident != Residency::Off)
             .map(|a| a.snapshot.as_ref())
     }
     pub fn drain_notices(&mut self) -> impl Iterator<Item = Notice> + '_ {
@@ -380,13 +456,25 @@ impl Arbiter {
         self.transient_channel(snapshot).is_some()
     }
 
+    // 只有 Activity 来源跟随所属胶囊；指针、工作区等外部锚点共用 Dock 展开位。
+    fn transient_scope(&self, source: &TransientAnchor) -> Option<Anchor> {
+        match source {
+            TransientAnchor::Activity(id) => self
+                .can_open_activity(id)
+                .then(|| self.activities[id].anchor()),
+            _ => self
+                .allows_anchor_click(Anchor::Dock)
+                .then_some(Anchor::Dock),
+        }
+    }
+
     fn transient_channel<'a>(&self, snapshot: &'a TransientSnapshot) -> Option<Resolved<'a>> {
         let policy = self.policies.get(&snapshot.id.plugin);
         let channel = resolve(policy, Publication::Activity(&snapshot.channel));
         (snapshot.lifetime.active()
-            && self.allows_anchor_click()
+            && self.transient_scope(&snapshot.anchor).is_some()
             && !matches!(&snapshot.anchor, TransientAnchor::Activity(id)
-                if snapshot.id.plugin != id.plugin || !self.can_open_activity(id))
+                if snapshot.id.plugin != id.plugin)
             && !matches!(
                 channel.policy,
                 ChannelPolicy::Activity {
@@ -398,6 +486,13 @@ impl Arbiter {
 
     pub fn command(&mut self, command: HostCommand, now: Duration) {
         self.expire(now);
+        if self.apply_command(command, now) {
+            self.reconcile(now);
+        }
+    }
+
+    /// 只更新发布数据，返回是否需要仲裁。Stage 要先确认停放和恢复资格，避免在旧锚点误抢占。
+    pub(crate) fn apply_command(&mut self, command: HostCommand, now: Duration) -> bool {
         match command {
             HostCommand::Upsert(snapshot) => self.upsert(snapshot),
             HostCommand::Transient(snapshot) => {
@@ -431,7 +526,7 @@ impl Arbiter {
                 {
                     t.pending = Some(snapshot);
                 }
-                return;
+                return false;
             }
             HostCommand::End(id) => {
                 self.transient.take_if(|t| t.id == id);
@@ -440,7 +535,7 @@ impl Arbiter {
             HostCommand::Alert(snapshot) => self.receive_alert(snapshot, now),
             HostCommand::Dismiss(id) => self.alerts.retain(|a| a.snapshot.id != id),
         }
-        self.reconcile(now);
+        true
     }
 
     pub(crate) fn end_transient(&mut self) {
@@ -449,8 +544,6 @@ impl Arbiter {
         }
     }
 
-    /// Store the snapshot before resolving its saved Placement. The Stage publishes
-    /// a single ranking after it knows whether the Activity actually enters the Dock.
     pub(crate) fn upsert(&mut self, snapshot: Box<ActivitySnapshot>) {
         // 同 ID 的 End 和 Upsert 可能在发件箱内合并，不能让旧锚点附到新句柄。
         if self.transient.as_ref().is_some_and(|t| {
@@ -473,7 +566,7 @@ impl Arbiter {
             // 停止活跃时，展开体和临时岛的来源都延迟到交互结束再归还。
             if a.snapshot.active
                 && !snapshot.active
-                && (matches!(&self.user_expanded, Some(Owner::Activity(id)) if id == &snapshot.id)
+                && (matches!(self.decision.expanded(a.anchor()), Some(Owner::Activity(id)) if id == &snapshot.id)
                     || matches!(self.transient.as_ref().map(|t| &t.anchor),
                         Some(TransientAnchor::Activity(id)) if id == &snapshot.id))
             {
@@ -492,7 +585,7 @@ impl Arbiter {
                     resident,
                     priority,
                     arrival: self.arrival,
-                    detached: false,
+                    parked: None,
                     grace: None,
                 },
             );
@@ -533,7 +626,6 @@ impl Arbiter {
 
     pub(crate) fn reveal_returned(&mut self, members: &[ActivityId]) {
         for id in members {
-            self.park(id, false);
             if !self.on_demand.contains(id) {
                 self.on_demand.push(id.clone());
             }
@@ -549,6 +641,23 @@ impl Arbiter {
         }
     }
 
+    fn alert_anchor(&self, plugin: &str) -> Anchor {
+        if plugin == HOST_ALERT_CHANNEL {
+            return Anchor::Dock;
+        }
+        // Alert 和 Activity 的局部 ID 彼此独立，只在发布插件可用的脱离单元间排名。
+        self.activities
+            .values()
+            .filter(|a| {
+                a.snapshot.id.plugin.as_ref() == plugin
+                    && a.grace.is_none()
+                    && a.resident != Residency::Off
+                    && matches!(a.parked, Some((_, _, true)))
+            })
+            .min_by_key(|a| a.rank())
+            .map_or(Anchor::Dock, Activity::anchor)
+    }
+
     fn receive_alert(&mut self, snapshot: Box<AlertSnapshot>, now: Duration) {
         let plugin = self.policies.get(&snapshot.id.plugin);
         let resolved = resolve(plugin, Publication::Alert(&snapshot.id, &snapshot.channel));
@@ -556,14 +665,16 @@ impl Arbiter {
         let ChannelPolicy::Alert { level, enabled } = resolved.policy else {
             unreachable!()
         };
+        let channel = resolved.channel();
         let break_fullscreen = resolved.break_fullscreen;
         let existing = self
             .alerts
             .iter()
             .position(|a| a.snapshot.id == snapshot.id);
+        let anchor = self.alert_anchor(&snapshot.id.plugin);
         if !enabled
             || !self.visibility.allows_alert(break_fullscreen)
-            || (level == InterruptionLevel::Peek && self.decision.expanded.is_some())
+            || (level == InterruptionLevel::Peek && self.decision.expanded(anchor).is_some())
         {
             if let Some(i) = existing {
                 self.alerts.remove(i);
@@ -572,28 +683,26 @@ impl Arbiter {
                 .push(Notice::ended(&snapshot, AlertEndReason::Suppressed));
             return;
         }
-        let stay = Stay::Queued(duration(&snapshot, level));
-        let expires = if let Some(i) = existing {
+        if let Some(i) = existing {
             let a = &mut self.alerts[i];
-            if a.level == level && a.channel.as_ref() == resolved.name {
-                if level == InterruptionLevel::Peek && a.active() {
-                    a.stay = Stay::Until(now.saturating_add(PEEK_DURATION));
-                }
-                a.snapshot = snapshot;
-                a.break_fullscreen = break_fullscreen;
-                return;
+            a.snapshot = snapshot;
+            a.break_fullscreen = break_fullscreen;
+            if a.reclassify(channel, level) {
+                let a = self.alerts.remove(i);
+                self.enqueue(a);
+            } else if level == InterruptionLevel::Peek && a.active() {
+                a.stay = Stay::Until(now.saturating_add(PEEK_DURATION));
             }
-            self.alerts.remove(i).expires
-        } else {
-            now.saturating_add(snapshot.ttl)
-        };
+            return;
+        }
         self.enqueue(Alert {
-            channel: resolved.channel(),
+            channel,
+            anchor,
+            expires: now.saturating_add(snapshot.ttl),
+            stay: Stay::Queued(duration(&snapshot, level)),
             snapshot,
             level,
             break_fullscreen,
-            expires,
-            stay,
             shown: false,
         });
     }
@@ -603,8 +712,8 @@ impl Arbiter {
         if level == InterruptionLevel::Peek
             && let Some(i) = self.alerts.iter().position(|a| {
                 a.level == level
-                    && a.channel == alert.channel
                     && a.snapshot.id.plugin == alert.snapshot.id.plugin
+                    && a.channel == alert.channel
             })
         {
             let old = std::mem::replace(&mut self.alerts[i], alert);
@@ -661,11 +770,7 @@ impl Arbiter {
                     .push(Notice::ended(&a.snapshot, AlertEndReason::Suppressed));
                 continue;
             }
-            if level != a.level || a.channel.as_ref() != resolved.name {
-                a.channel = resolved.channel();
-                a.stay = Stay::Queued(duration(&a.snapshot, level));
-                a.shown = false;
-                a.level = level;
+            if a.reclassify(resolved.channel(), level) {
                 changed.push(a);
             } else {
                 self.alerts.push(a);
@@ -679,6 +784,11 @@ impl Arbiter {
 
     pub fn reload(&mut self, plugin: &str, now: Duration) {
         self.expire(now);
+        self.apply_reload(plugin, now);
+        self.reconcile(now);
+    }
+
+    pub(crate) fn apply_reload(&mut self, plugin: &str, now: Duration) {
         self.transient.take_if(|t| t.id.plugin.as_ref() == plugin);
         for a in self
             .activities
@@ -691,16 +801,19 @@ impl Arbiter {
         }
         self.alerts
             .retain(|a| a.snapshot.id.plugin.as_ref() != plugin);
-        self.reconcile(now);
     }
 
     pub fn unload(&mut self, plugin: &str, now: Duration) {
         self.expire(now);
+        self.apply_unload(plugin);
+        self.reconcile(now);
+    }
+
+    pub(crate) fn apply_unload(&mut self, plugin: &str) {
         self.transient.take_if(|t| t.id.plugin.as_ref() == plugin);
         self.activities.retain(|id, _| id.plugin.as_ref() != plugin);
         self.alerts
             .retain(|a| a.snapshot.id.plugin.as_ref() != plugin);
-        self.reconcile(now);
     }
 
     /// Apply a confirmed fullscreen context when driving the Arbiter directly.
@@ -718,7 +831,6 @@ impl Arbiter {
         self.visibility = visibility;
         if self.hidden() {
             self.end_transient();
-            self.user_expanded = None;
             self.on_demand.clear();
             self.return_at = None;
             self.alerts.retain(|a| {
@@ -733,29 +845,20 @@ impl Arbiter {
         self.reconcile(now);
     }
 
-    pub(crate) fn set_parked<'a>(&mut self, members: impl Iterator<Item = &'a ActivityId>) {
+    pub(crate) fn set_parked<'a>(
+        &mut self,
+        groups: impl Iterator<Item = (GroupId, &'a [ActivityId], bool)>,
+    ) {
         for activity in self.activities.values_mut() {
-            activity.detached = false;
+            activity.parked = None;
         }
-        for id in members {
-            self.park(id, true);
+        for (group, members, receives_alerts) in groups {
+            for (index, id) in members.iter().enumerate() {
+                if let Some(activity) = self.activities.get_mut(id) {
+                    activity.parked = Some((group, index, receives_alerts));
+                }
+            }
         }
-    }
-
-    pub(crate) fn park(&mut self, id: &ActivityId, detached: bool) {
-        if let Some(a) = self.activities.get_mut(id) {
-            a.detached = detached;
-        }
-    }
-
-    fn ranked(&self) -> Vec<&Activity> {
-        let mut ranked: Vec<_> = self
-            .activities
-            .values()
-            .filter(|a| !a.detached && a.resident != Residency::Off)
-            .collect();
-        ranked.sort_unstable_by_key(|a| std::cmp::Reverse((a.priority, a.arrival)));
-        ranked
     }
 
     pub(crate) fn select_seat(
@@ -805,10 +908,13 @@ impl Arbiter {
 
     pub(crate) fn show_dock_seat(&mut self, seat: &WheelSeat, now: Duration) {
         // 新胶囊只借用一个锚点，不能让当前展开的按需单元提前归还。
-        self.on_demand.retain(|id| {
-            self.transient.is_some()
-                && matches!(&self.user_expanded, Some(Owner::Activity(a)) if a == id)
-        });
+        let expanded = self.decision.expanded(Anchor::Dock);
+        let borrowed = self
+            .transient
+            .as_ref()
+            .is_some_and(|t| self.transient_scope(&t.anchor) == Some(Anchor::Dock));
+        self.on_demand
+            .retain(|id| borrowed && matches!(expanded, Some(Owner::Activity(a)) if a == id));
         if let WheelSeat::Activity(id) = seat
             && self.demand_candidates.contains(id)
             && !self.on_demand.contains(id)
@@ -839,34 +945,33 @@ impl Arbiter {
         }
     }
 
-    pub fn banner_hover(&mut self, inside: bool, now: Duration) {
+    pub fn hover_banner(&mut self, anchor: Option<Anchor>, now: Duration) {
         self.expire(now);
-        if let Some(a) = self
+        let anchor = anchor.map(Anchor::parent);
+        for a in self
             .alerts
             .iter_mut()
-            .find(|a| a.level == InterruptionLevel::Banner && a.active())
+            .filter(|a| a.level == InterruptionLevel::Banner && a.active())
         {
-            match (a.stay, inside) {
-                (Stay::Until(at), true) => a.stay = Stay::Paused(at.saturating_sub(now)),
-                (Stay::Paused(left), false) => {
-                    a.stay = Stay::Until(now.saturating_add(left.max(HOVER_RESUME_FLOOR)))
-                }
-                _ => {}
-            }
+            a.hover(Some(a.anchor) == anchor, now);
         }
+    }
+
+    pub fn banner_hover(&mut self, inside: bool, now: Duration) {
+        self.hover_banner(inside.then_some(Anchor::Dock), now);
     }
 
     pub(crate) fn can_summon_on_demand(&self) -> bool {
         self.decision.dock.is_empty()
-            && self.decision.expanded.is_none()
-            && self.allows_anchor_click()
+            && self.decision.expanded(Anchor::Dock).is_none()
+            && self.allows_anchor_click(Anchor::Dock)
             && !self.demand_candidates.is_empty()
     }
 
     pub fn click_idle(&mut self, now: Duration) {
         self.expire(now);
-        if self.allows_anchor_click() && self.decision.dock.is_empty() {
-            if self.decision.expanded.is_some() {
+        if self.allows_anchor_click(Anchor::Dock) && self.decision.dock.is_empty() {
+            if self.decision.expanded(Anchor::Dock).is_some() {
                 self.close(now);
             } else {
                 self.select_seat(Anchor::Dock, Vec::new(), None, false, now);
@@ -874,46 +979,70 @@ impl Arbiter {
         }
     }
 
-    pub(crate) fn allows_anchor_click(&self) -> bool {
+    pub(crate) fn allows_anchor_click(&self, anchor: Anchor) -> bool {
+        let anchor = anchor.parent();
         !self.hidden()
             && !self
                 .alerts
                 .iter()
-                .any(|a| a.level == InterruptionLevel::Prominent && a.active())
+                .any(|a| a.anchor == anchor && a.level == InterruptionLevel::Prominent)
     }
 
     pub fn click_activity(&mut self, id: &ActivityId, now: Duration) {
         self.expire(now);
-        if !self.allows_anchor_click() {
+        let Some(activity) = self.activities.get(id) else {
+            return;
+        };
+        let anchor = activity.anchor();
+        let owner = Owner::Activity(id.clone());
+        if !self.allows_anchor_click(anchor) || !self.decision.members(anchor).contains(&owner) {
             return;
         }
-        if matches!(&self.user_expanded, Some(Owner::Activity(active)) if active == id) {
-            self.close(now);
-            return;
+        if self.decision.expanded(anchor) == Some(&owner) {
+            self.decision.expansions.remove(&anchor);
+        } else {
+            self.decision.expansions.insert(anchor, owner);
         }
-        let visible = self.decision.dock.contains(&Owner::Activity(id.clone()))
-            || self
-                .activities
-                .get(id)
-                .is_some_and(|a| a.detached && a.resident != Residency::Off);
-        if visible {
-            self.user_expanded = Some(Owner::Activity(id.clone()));
+        self.reconcile(now);
+    }
+
+    pub(crate) fn open_more(&mut self, anchor: Anchor, now: Duration) {
+        self.expire(now);
+        let anchor = anchor.parent();
+        // 更多与用户展开同级，banner 带剩余时长回队，prominent 抢占后不恢复。
+        if self.allows_anchor_click(anchor) {
+            self.decision
+                .expansions
+                .insert(anchor, Owner::Overflow(anchor));
             self.reconcile(now);
         }
     }
 
-    pub(crate) fn open_more(&mut self, now: Duration) {
-        // 更多与用户展开同级，banner 带剩余时长回队，prominent 抢占后不恢复。
-        self.user_expanded = Some(Owner::Overflow(Anchor::Dock));
-        self.reconcile(now);
+    pub fn close(&mut self, now: Duration) {
+        self.close_at(Anchor::Dock, now);
     }
 
-    pub fn close(&mut self, now: Duration) {
+    pub(crate) fn close_user_expansions(&mut self, more_only: bool, now: Duration) -> bool {
+        // 先一次让出所有目标展开位，再让排队的提醒接手，避免误关刚恢复的提醒。
+        let slots = &mut self.decision.expansions;
+        let before = slots.len();
+        slots.retain(|_, owner| match owner {
+            Owner::Alert(_) => true,
+            Owner::Activity(_) => more_only,
+            Owner::Overflow(_) => false,
+        });
+        if slots.len() == before {
+            return false;
+        }
+        self.reconcile(now);
+        true
+    }
+
+    pub fn close_at(&mut self, anchor: Anchor, now: Duration) {
         self.expire(now);
-        if let Some(Owner::Alert(id)) = self.decision.expanded.clone() {
+        if let Some(Owner::Alert(id)) = self.decision.expansions.remove(&anchor.parent()) {
             self.finish(&id, AlertEndReason::User, now);
         } else {
-            self.user_expanded = None;
             self.reconcile(now);
         }
     }
@@ -937,9 +1066,10 @@ impl Arbiter {
 
     // 宿主只需要首次呈现回执，重排、抢占后恢复都不重复报告。
     pub(crate) fn record_host_alert(&mut self, visible: impl FnOnce() -> bool) -> Option<Arc<str>> {
-        if let Some(Owner::Alert(id)) = &self.decision.expanded
+        if let Some(Owner::Alert(id)) = self.decision.expanded(Anchor::Dock)
             && id.plugin.as_ref() == HOST_ALERT_CHANNEL
             && let Some(a) = self.alerts.iter_mut().find(|a| a.snapshot.id == *id)
+            && a.channel.as_ref() == HOST_ALERT_CHANNEL
             && !a.shown
             && !id.id.starts_with(PREVIEW_ALERT_PREFIX)
             && visible()
@@ -980,141 +1110,193 @@ impl Arbiter {
         self.expire(now);
     }
 
-    fn decide(&mut self, now: Duration) {
-        self.dock_order
-            .retain(|id| self.activities.contains_key(id));
-        // 滚轮与更多共用同一次仲裁的顺序，手动排序仅作用于可见单元。
-        let mut candidates = std::mem::take(&mut self.demand_candidates);
-        candidates.clear();
-        let mut members = Vec::new();
-        for a in self.ranked() {
-            // 全屏例外只允许提醒使用锚点，不能带出活跃或刚归位的按需项。
-            if a.resident == Residency::OnDemand && self.hidden() {
+    fn rank_members(&mut self) {
+        let hidden = self.hidden();
+        let Decision { dock, detached, .. } = &mut self.decision;
+        dock.clear();
+        for members in detached.values_mut() {
+            members.clear();
+        }
+        self.demand_candidates.clear();
+        for (id, a) in &self.activities {
+            if a.resident == Residency::Off {
                 continue;
             }
-            if a.resident == Residency::OnDemand && !a.snapshot.active {
-                candidates.push(a.snapshot.id.clone());
-                if !self.on_demand.contains(&a.snapshot.id) {
+            if let Some((group, ..)) = a.parked {
+                detached
+                    .entry(group)
+                    .or_default()
+                    .push(Owner::Activity(id.clone()));
+                continue;
+            }
+            if a.resident == Residency::OnDemand {
+                if hidden {
                     continue;
                 }
-            }
-            members.push(a.snapshot.id.clone());
-        }
-        // 归位和停止活跃都能申请临时显示，只有本次仲裁的候选才需要归还。
-        self.on_demand.retain(|id| candidates.contains(id));
-        self.demand_candidates = candidates;
-        if !self.dock_order.is_empty() {
-            // Keep explicit drops in their relative order. New or reprioritized
-            // Activities still occupy the seats assigned by their effective Priority.
-            let ordered: Vec<_> = self
-                .dock_order
-                .iter()
-                .filter(|id| members.contains(id))
-                .collect();
-            for (slot, id) in members
-                .iter_mut()
-                .filter(|slot| self.dock_order.contains(slot))
-                .zip(ordered)
-            {
-                slot.clone_from(id);
-            }
-        }
-        self.user_expanded = self.user_expanded.take().filter(|owner| match owner {
-            Owner::Activity(id) => {
-                members.contains(id)
-                    || self
-                        .activities
-                        .get(id)
-                        .is_some_and(|a| a.detached && a.resident != Residency::Off)
-            }
-            // 只有 Stage 知道当前宽度下实际折叠了哪些单元，由它校验入口和候选。
-            Owner::Overflow(Anchor::Dock) => true,
-            _ => false,
-        });
-        let prominent = self
-            .alerts
-            .iter()
-            .any(|a| a.level == InterruptionLevel::Prominent);
-        if prominent {
-            self.end_transient();
-            self.user_expanded = None;
-        }
-        if self.transient.as_ref().is_some_and(
-            |t| matches!(&t.anchor, TransientAnchor::Activity(id) if !self.can_open_activity(id)),
-        ) {
-            self.end_transient();
-        }
-        // 直达首帧已就绪时立即腾出展开位，定位使用迁移墨迹归还后的完整胶囊。
-        let transient = self.transient.as_ref().is_some_and(|t| {
-            t.expanded
-                || t.pending
-                    .as_ref()
-                    .is_some_and(|s| s.initial != TransientStart::Compact)
-        });
-        if transient {
-            self.user_expanded = None;
-        }
-        let blocked = prominent || transient || self.user_expanded.is_some();
-        if blocked {
-            for a in self
-                .alerts
-                .iter_mut()
-                .filter(|a| a.level == InterruptionLevel::Banner && a.active())
-            {
-                a.stay = Stay::Queued(a.stay.remaining(now));
-            }
-        }
-        self.alerts.retain(|a| {
-            if a.level == InterruptionLevel::Banner && !a.active() && a.expires <= now && blocked {
-                self.notices
-                    .push(Notice::ended(&a.snapshot, AlertEndReason::Expired));
-                false
-            } else {
-                true
-            }
-        });
-        let expanded = if transient {
-            None
-        } else if let Some(owner) = &self.user_expanded {
-            Some(owner.clone())
-        } else {
-            let level = if prominent {
-                InterruptionLevel::Prominent
-            } else {
-                InterruptionLevel::Banner
-            };
-            self.activate_first(level, now).map(Owner::Alert)
-        };
-        let peek = if transient || expanded.is_some() {
-            self.alerts.retain(|a| {
-                if a.level != InterruptionLevel::Peek {
-                    return true;
+                if !a.snapshot.active {
+                    self.demand_candidates.push(id.clone());
+                    if !self.on_demand.contains(id) {
+                        continue;
+                    }
                 }
-                self.notices
-                    .push(Notice::ended(&a.snapshot, AlertEndReason::Suppressed));
-                false
-            });
-            None
-        } else {
-            self.activate_first(InterruptionLevel::Peek, now)
+            }
+            dock.push(Owner::Activity(id.clone()));
+        }
+        // 此时尚未插入 peek。停放顺序取自 Placement，只有 Dock 和按需候选按 Priority 排序。
+        let activity = |owner: &Owner| {
+            let Owner::Activity(id) = owner else {
+                unreachable!()
+            };
+            &self.activities[id]
         };
-        let dock = if self.hidden() && expanded.is_none() {
-            Vec::new()
-        } else {
-            peek.into_iter()
-                .map(Owner::Alert)
-                .chain(members.into_iter().map(Owner::Activity))
-                .collect()
-        };
-        self.decision = Decision { dock, expanded };
-        self.update_return(now);
+        detached.retain(|_, members| {
+            members.sort_unstable_by_key(|o| activity(o).parked);
+            !members.is_empty()
+        });
+        dock.sort_unstable_by_key(|o| activity(o).rank());
+        self.demand_candidates
+            .sort_unstable_by_key(|id| self.activities[id].rank());
+        self.on_demand
+            .retain(|id| self.demand_candidates.contains(id));
+
+        // 只在手动排序的槽位间交换；新增或改变 Priority 的单元仍占据本次分配的位置。
+        self.dock_order
+            .retain(|id| self.activities.contains_key(id));
+        let mut start = 0;
+        for id in &self.dock_order {
+            if let Some(offset) = dock[start..]
+                .iter()
+                .position(|o| &activity(o).snapshot.id == id)
+            {
+                let from = start + offset;
+                while !self
+                    .dock_order
+                    .contains(&activity(&dock[start]).snapshot.id)
+                {
+                    start += 1;
+                }
+                dock.swap(start, from);
+                start += 1;
+            }
+        }
     }
 
-    fn activate_first(&mut self, level: InterruptionLevel, now: Duration) -> Option<AlertId> {
-        let a = self.alerts.iter_mut().find(|a| a.level == level)?;
-        if let Stay::Queued(left) = a.stay {
-            a.stay = Stay::Until(now.saturating_add(left));
+    fn migrate_alerts(&mut self, now: Duration) {
+        // 仅扫描原队列，迁入项按原顺序排在目标已有的同级提醒之后。
+        let mut i = 0;
+        for _ in 0..self.alerts.len() {
+            let target = self.alert_anchor(&self.alerts[i].snapshot.id.plugin);
+            let a = &mut self.alerts[i];
+            if target == a.anchor {
+                i += 1;
+            } else {
+                a.anchor = target;
+                // 悬停属于原命中位置，只继承剩余时长，不触发移出保底。
+                a.stay = Stay::Queued(a.stay.remaining(now));
+                self.alerts[i..].rotate_left(1);
+            }
         }
-        Some(a.snapshot.id.clone())
+    }
+
+    fn decide(&mut self, now: Duration) {
+        self.rank_members();
+        self.migrate_alerts(now);
+        let scope = self
+            .transient
+            .as_ref()
+            .and_then(|t| self.transient_scope(&t.anchor));
+        if scope.is_none() {
+            self.end_transient();
+        }
+        // 直达首帧就绪即让出来源的展开位；紧凑临时岛不占位。
+        let transient = self
+            .transient
+            .as_ref()
+            .filter(|t| {
+                t.expanded
+                    || t.pending
+                        .as_ref()
+                        .is_some_and(|s| s.initial != TransientStart::Compact)
+            })
+            .and(scope);
+
+        let hidden = self.hidden();
+        let Decision {
+            dock,
+            detached,
+            expansions,
+        } = &mut self.decision;
+        expansions.retain(
+            |anchor, _| !matches!(anchor, Anchor::Detached(id) if !detached.contains_key(id)),
+        );
+        let groups = detached
+            .iter_mut()
+            .map(|(&id, members)| (Anchor::Detached(id), members));
+        for (anchor, members) in std::iter::once((Anchor::Dock, dock)).chain(groups) {
+            // 展开位本身保存用户选择；离组、抢占或直达交接都不会在事后自动重开。
+            let user = !hidden
+                && transient != Some(anchor)
+                && match expansions.get(&anchor) {
+                    Some(o @ Owner::Activity(_)) => members.contains(o),
+                    // 只有 Stage 知道当前宽度下实际折叠了哪些单元。
+                    Some(Owner::Overflow(_)) => true,
+                    _ => false,
+                };
+            let blocked = user || transient == Some(anchor);
+            // 同等级取队首；只有 prominent 可以抢占本锚点的用户展开。
+            let winner = self
+                .alerts
+                .iter()
+                .filter(|a| {
+                    a.anchor == anchor && (!blocked || a.level == InterruptionLevel::Prominent)
+                })
+                .min_by_key(|a| Reverse(a.level));
+            match winner {
+                Some(a) if a.level == InterruptionLevel::Peek => {
+                    expansions.remove(&anchor);
+                    members.insert(0, Owner::Alert(a.snapshot.id.clone()));
+                }
+                Some(a) => {
+                    expansions.insert(anchor, Owner::Alert(a.snapshot.id.clone()));
+                }
+                None if !user => {
+                    expansions.remove(&anchor);
+                }
+                None => {}
+            }
+            // 全屏例外只显示获准的锚点，不能顺带唤出按需单元。
+            if hidden {
+                if expansions.contains_key(&anchor) {
+                    members.retain(|o| matches!(o, Owner::Activity(id) if self.activities[id].resident == Residency::Always));
+                } else {
+                    members.clear();
+                }
+            }
+        }
+        self.alerts.retain_mut(|a| {
+            let expanded = self.decision.expanded(a.anchor);
+            if a.level == InterruptionLevel::Peek
+                && (expanded.is_some() || transient == Some(a.anchor))
+            {
+                self.notices
+                    .push(Notice::ended(&a.snapshot, AlertEndReason::Suppressed));
+                return false;
+            }
+            let shown = expanded.or_else(|| self.decision.peek(a.anchor));
+            if matches!(shown, Some(Owner::Alert(id)) if id == &a.snapshot.id) {
+                if let Stay::Queued(left) = a.stay {
+                    a.stay = Stay::Until(now.saturating_add(left));
+                }
+            } else {
+                a.stay = Stay::Queued(a.stay.remaining(now));
+                if a.level == InterruptionLevel::Banner && a.expires <= now {
+                    self.notices
+                        .push(Notice::ended(&a.snapshot, AlertEndReason::Expired));
+                    return false;
+                }
+            }
+            true
+        });
+        self.update_return(now);
     }
 }

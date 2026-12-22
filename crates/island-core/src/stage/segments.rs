@@ -81,10 +81,10 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub fn anchor_for(&self, id: &ActivityId) -> Option<Anchor> {
-        if let Some(s) = &self.selector
-            && let Some(row) = s.rows().iter().position(|v| v == id)
-        {
-            return Some(Anchor::More(row as u8));
+        for (&anchor, selector) in &self.selectors {
+            if let Some(row) = selector.rows().iter().position(|v| v == id) {
+                return Some(anchor.row(row as u8));
+            }
         }
         self.parks
             .iter()
@@ -100,19 +100,14 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn owners(&self, a: Anchor) -> Vec<Owner> {
-        match a {
-            Anchor::Dock => self.arbiter.decision().dock.clone(),
-            Anchor::More(row) => {
-                let s = self.selector.as_ref().expect("更多行只在展开时布局");
-                vec![Owner::Activity(s.rows()[usize::from(row)].clone())]
-            }
-            Anchor::Detached(id) => self
-                .parks
-                .get(&id)
-                .into_iter()
-                .flat_map(|p| p.members.iter().cloned().map(Owner::Activity))
-                .collect(),
+        if let Anchor::More(_, row) = a {
+            let s = &self.selectors[&a.parent()];
+            return vec![Owner::Activity(s.rows()[usize::from(row)].clone())];
         }
+        // 竖排的 peek 在内侧单独附着，不参与胶囊的密度和轮换焦点计算。
+        let members = self.arbiter.decision().members(a);
+        let skip = self.vertical(a) && matches!(members.first(), Some(Owner::Alert(_)));
+        members[usize::from(skip)..].to_vec()
     }
 
     fn segment_plan(&mut self, owner: Owner, form: Form) -> SegmentPlan {
@@ -187,8 +182,7 @@ impl<M: TextMeasurer> Stage<M> {
         let edge = self.edge(anchor);
         let side = edge.is_some_and(DockEdge::vertical);
         let (span, limit) = if side {
-            // 侧边 peek 单独附着，不挤走常驻单元；右上角给标题栏按钮留位。
-            owners.retain(|o| !matches!(o, Owner::Alert(_)));
+            // 右上角给标题栏按钮留位。
             let top = if edge == Some(DockEdge::Right) {
                 crate::geometry::TITLE_HEIGHT
             } else {
@@ -212,7 +206,7 @@ impl<M: TextMeasurer> Stage<M> {
         let budget = CapsuleBudget { threshold, limit };
         // 三点紧跟按需项；展开正文时移除入口，避免妨碍锚点吸收。
         let selector = if anchor == Anchor::Dock
-            && self.arbiter.allows_anchor_click()
+            && self.arbiter.allows_anchor_click(anchor)
             && self.arbiter.demand_candidates().len() > self.arbiter.on_demand().len()
             && let Some(id) = self.arbiter.on_demand().last()
             && !matches!(expanded, Some((Owner::Activity(owner), _)) if owner == id)
@@ -493,10 +487,9 @@ impl<M: TextMeasurer> Stage<M> {
         expanded: Option<&Owner>,
     ) {
         let protected = plans[focus].owner.clone();
-        let temporary = self
-            .arbiter
-            .on_demand()
-            .last()
+        let temporary = (anchor == Anchor::Dock)
+            .then(|| self.arbiter.on_demand().last())
+            .flatten()
             .cloned()
             .map(Owner::Activity);
         let removable = |p: &SegmentPlan| {
@@ -576,27 +569,34 @@ impl<M: TextMeasurer> Stage<M> {
         }
     }
 
-    /// 侧边读数和用户展开体都需要在离开输入窗后继续跟踪指针。peek 仍按自身期限结束。
-    pub fn reading_owner(&self) -> Option<&Owner> {
-        self.arbiter.decision().expanded.as_ref().or_else(|| {
-            let (blob, owner) = self.density_hover.as_ref()?;
-            self.last_targets
-                .iter()
-                .find(|t| t.id == BlobId::Expanded(*blob.anchor()) && &t.segments[0].owner == owner)
-                .map(|_| owner)
-        })
+    /// 侧边读数不占仲裁展开位；与其他锚点的展开体一起交给宿主判断阅读保护。
+    pub fn reading_owners(&self) -> impl Iterator<Item = &Owner> {
+        let expanded = self.arbiter.decision().expansions().map(|(_, owner)| owner);
+        expanded.chain(self.last_targets.iter().filter_map(|t| {
+            let BlobId::Expanded(_) = t.id else {
+                return None;
+            };
+            let slot = t.segments.first()?;
+            matches!(slot.form, Form::Compact(..)).then_some(&slot.owner)
+        }))
     }
 
     fn crossing_readout(&self) -> bool {
         let (Some(p), Some((blob, owner))) = (self.cursor, &self.density_hover) else {
             return false;
         };
+        if self.arbiter.decision().expanded(*blob.anchor()).is_some() {
+            return false;
+        }
         let Some(card) = self
             .body(&BlobId::Expanded(*blob.anchor()))
             .filter(|b| b.presence == Presence::Live && b.owner.as_ref() == Some(owner))
         else {
             return false;
         };
+        if self.hover.as_ref().is_some_and(|hit| hit.blob == card.id) {
+            return true;
+        }
         // 只保护原单元至读数之间的通道，包含 4 DIP 内沿及降低动态时没有液桥的空隙。
         self.segments(blob).any(|s| {
             let x = s.rect.midpoint().x;
@@ -608,18 +608,8 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn update_density(&mut self, allow_preview: bool) {
-        if self.menu_open() || self.more_open() {
-            return;
-        }
         // 指针经过液桥进入横向读数时维持原单元，不来回收展。
-        if self.arbiter.decision().expanded.is_none()
-            && !self.capturing()
-            && (self
-                .hover
-                .as_ref()
-                .is_some_and(|h| matches!(h.blob, BlobId::Expanded(_)))
-                || self.crossing_readout())
-        {
+        if self.menu_open() || !self.capturing() && self.crossing_readout() {
             return;
         }
         let new = self
@@ -630,7 +620,8 @@ impl<M: TextMeasurer> Stage<M> {
                     // 防抖到期或窗口区域变化产生的同坐标移动，不能把轮换焦点抢回去。
                     && !self.stationary_wheel
                     && !self.dragging_blob()
-                    && self.arbiter.allows_anchor_click()
+                    && !self.more_open_at(*h.blob.anchor())
+                    && self.arbiter.allows_anchor_click(*h.blob.anchor())
                     && self.stationary_click.is_none_or(|(id, _)| id != h.blob)
                     && !matches!(h.owner, Some(Owner::Overflow(_)))
                     && matches!(h.blob, BlobId::Anchor(_))
@@ -669,6 +660,9 @@ impl<M: TextMeasurer> Stage<M> {
         let mut current = None;
         if overflow {
             let owners = self.owners(anchor);
+            if owners.is_empty() {
+                return;
+            }
             let focus = self.focus_index(anchor, &owners, None);
             if let Owner::Activity(id) = &owners[focus] {
                 current = Some(id.clone());
@@ -688,7 +682,7 @@ impl<M: TextMeasurer> Stage<M> {
         else {
             return;
         };
-        self.wheel_at = self.now.saturating_add(WHEEL_INTERVAL);
+        self.hold_wheel(anchor);
         if !self.reduced
             && let Some(b) = self.body_mut(&BlobId::Anchor(anchor))
         {

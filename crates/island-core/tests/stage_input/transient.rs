@@ -473,8 +473,8 @@ fn a_folded_source_keeps_its_own_seat_next_to_an_expanded_on_demand_activity() {
     h.input(Input::Command(HostCommand::Transient(chip)));
     h.ticks(180);
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Activity(id("other")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Activity(id("other")))
     );
     assert_eq!(h.segment("source").kind, SegmentKind::Compact);
     let r = h.stage.transient_source(&source).unwrap();
@@ -495,13 +495,16 @@ fn activity_anchor_hands_off_only_when_ready_and_expires_with_its_source() {
         h.upsert(manual("other", 1));
         h.ticks(240);
         h.input(Input::OpenActivity(id("other"), true));
-        let active = Some(Owner::Activity(id("other")));
+        let active = Owner::Activity(id("other"));
         for source in [id("gone"), ActivityId::new("foreign", "source")] {
             h.input(Input::Command(HostCommand::Transient(panel(
                 TransientAnchor::Activity(source),
             ))));
             assert!(h.stage.transient().is_none());
-            assert_eq!(h.stage.arbiter().decision().expanded, active);
+            assert_eq!(
+                h.stage.arbiter().decision().expanded(Anchor::Dock),
+                Some(&active)
+            );
         }
         let source = TransientAnchor::Activity(id("source"));
         let t = panel(source.clone());
@@ -517,12 +520,18 @@ fn activity_anchor_hands_off_only_when_ready_and_expires_with_its_source() {
                 });
         assert!(result.is_err());
         assert_eq!(h.stage.arbiter().decision().dock, before);
-        assert_eq!(h.stage.arbiter().decision().expanded, active);
+        assert_eq!(
+            h.stage.arbiter().decision().expanded(Anchor::Dock),
+            Some(&active)
+        );
         let mut chip = transient("compact");
         chip.anchor = source.clone();
         h.input(Input::Command(HostCommand::Transient(chip)));
         assert_eq!(h.stage.transient(), Some(&id("compact")));
-        assert_eq!(h.stage.arbiter().decision().expanded, active);
+        assert_eq!(
+            h.stage.arbiter().decision().expanded(Anchor::Dock),
+            Some(&active)
+        );
         assert!(
             h.stage
                 .try_publish_transient(&mut child.stage, t, origin, h.now, |_| Ok::<_, ()>(true))
@@ -531,7 +540,10 @@ fn activity_anchor_hands_off_only_when_ready_and_expires_with_its_source() {
         let r = h.stage.transient_source(&source).unwrap();
         assert_eq!(matches!(h.anchor("source"), Anchor::Detached(_)), detached);
         assert!(h.stage.sync_transient(&mut child.stage, r, h.now));
-        assert_eq!(h.stage.arbiter().decision().expanded, None);
+        // 直达临时岛只接管来源所在的展开位。
+        let decision = h.stage.arbiter().decision();
+        assert_eq!(decision.expanded(h.anchor("source")), None);
+        assert_eq!(decision.expanded(Anchor::Dock), detached.then_some(&active));
         let card = settled_card(&mut child);
         assert!(card.bottom() <= r.y - 5.99 || card.y >= r.bottom() + 5.99);
         for active in [true, false] {
@@ -875,8 +887,8 @@ fn replacement_revokes_the_pressed_capsule_and_immediate_dismiss_never_reveals_i
     publish(&mut h, "a");
     assert!(sync(&mut h, &mut old, p));
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Activity(id("main")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Activity(id("main")))
     );
     old.ticks(90);
     let press = old.center(Anchor::Dock);
@@ -901,7 +913,7 @@ fn replacement_revokes_the_pressed_capsule_and_immediate_dismiss_never_reveals_i
 }
 
 #[test]
-fn the_single_expansion_queues_banners_and_respects_channel_and_generation_changes() {
+fn transient_queues_dock_banners_and_respects_channel_and_generation_changes() {
     let (mut h, mut child) = (Host::new(false), Host::new(false));
     let point = Point::new(800., 500.);
     publish(&mut h, "a");
@@ -912,11 +924,11 @@ fn the_single_expansion_queues_banners_and_respects_channel_and_generation_chang
     h.input(alert("banner", "alert"));
     h.input(Input::OpenActivity(id("missing"), true));
     assert_eq!(h.stage.transient(), Some(&id("a")));
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
     h.input(Input::OutsideDown);
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Alert(id("banner")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("banner")))
     );
     publish(&mut h, "b");
     let mut policy = PluginPolicy::default();

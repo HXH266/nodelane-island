@@ -8,6 +8,7 @@ use island_core::{
     arbiter::{Arbiter, ChannelOverride, Notice, Owner, PluginPolicy},
     geometry::Viewport,
     layout::Monospace,
+    scene::Anchor,
     stage::{Gesture, Input},
     view::Rect,
 };
@@ -134,7 +135,10 @@ fn implicit_channels_wrong_kind_and_independent_defaults_resolve_before_display(
     arbiter.command(activity(id("a"), "headsup", 88), ms(1));
     arbiter.command(alert(id("b"), "unknown"), ms(2));
     assert!(arbiter.decision().dock.is_empty());
-    assert_eq!(arbiter.decision().expanded, Some(Owner::Alert(id("b"))));
+    assert_eq!(
+        arbiter.decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("b")))
+    );
     assert_eq!(arbiter.next_deadline(), Some(ms(3002)));
     assert_eq!(
         arbiter.drain_notices().collect::<Vec<_>>(),
@@ -293,19 +297,22 @@ fn banner_pause_preemption_fifo_and_resume_floor_use_only_remaining_stay() {
     assert_eq!(arbiter.next_deadline(), Some(ms(10000))); // The paused banner is back at the head.
     arbiter.close(ms(5000));
     assert_eq!(
-        arbiter.decision().expanded,
-        Some(Owner::Alert(id("urgent-two")))
+        arbiter.decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("urgent-two")))
     );
     arbiter.close(ms(5100));
-    assert_eq!(arbiter.decision().expanded, Some(Owner::Alert(id("first"))));
+    assert_eq!(
+        arbiter.decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("first")))
+    );
     assert_eq!(arbiter.next_deadline(), Some(ms(5300)));
     arbiter.banner_hover(true, ms(5200));
     arbiter.banner_hover(false, ms(5300));
     assert_eq!(arbiter.next_deadline(), Some(ms(5750)));
     arbiter.expire(ms(5750));
     assert_eq!(
-        arbiter.decision().expanded,
-        Some(Owner::Alert(id("second")))
+        arbiter.decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("second")))
     );
     assert_eq!(arbiter.next_deadline(), Some(ms(8750)));
     assert_eq!(
@@ -332,20 +339,20 @@ fn user_expansion_requeues_active_banner_and_original_ttl_survives_update_and_pr
     arbiter.command(alert(id("second"), "alert"), ms(300));
     arbiter.click_activity(&id("other"), ms(1200));
     assert_eq!(
-        arbiter.decision().expanded,
-        Some(Owner::Activity(id("other")))
+        arbiter.decision().expanded(Anchor::Dock),
+        Some(&Owner::Activity(id("other")))
     );
     arbiter.command(alert(id("first"), "alert"), ms(4000));
     assert_eq!(arbiter.next_deadline(), Some(ms(10100)));
     arbiter.command(alert(id("urgent"), "urgent"), ms(4200));
     assert_eq!(
-        arbiter.decision().expanded,
-        Some(Owner::Alert(id("urgent")))
+        arbiter.decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("urgent")))
     );
     arbiter.click_activity(&id("other"), ms(4201));
     assert_eq!(
-        arbiter.decision().expanded,
-        Some(Owner::Alert(id("urgent")))
+        arbiter.decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("urgent")))
     );
     arbiter.expire(ms(10300));
     assert_eq!(
@@ -357,7 +364,7 @@ fn user_expansion_requeues_active_banner_and_original_ttl_survives_update_and_pr
     );
     assert_eq!(arbiter.next_deadline(), Some(ms(34200)));
     arbiter.expire(ms(34200));
-    assert!(arbiter.decision().expanded.is_none());
+    assert!(!arbiter.decision().any_expanded());
     assert_eq!(
         arbiter.drain_notices().collect::<Vec<_>>(),
         [notice("urgent", AlertEndReason::Timeout)]
@@ -393,7 +400,10 @@ fn fullscreen_allows_only_opted_in_prominent_and_silent_removal_has_no_callback(
     ] {
         arbiter.command(alert(id(name), channel), ms(1));
     }
-    assert_eq!(arbiter.decision().expanded, Some(Owner::Alert(id("d"))));
+    assert_eq!(
+        arbiter.decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("d")))
+    );
     assert_eq!(
         arbiter.drain_notices().collect::<Vec<_>>(),
         [
@@ -403,10 +413,13 @@ fn fullscreen_allows_only_opted_in_prominent_and_silent_removal_has_no_callback(
         ]
     );
     arbiter.command(HostCommand::Dismiss(id("d")), ms(2));
-    assert_eq!(arbiter.decision().expanded, Some(Owner::Alert(id("e"))));
+    assert_eq!(
+        arbiter.decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("e")))
+    );
     arbiter.unload("test", ms(3));
     assert!(arbiter.drain_notices().next().is_none());
-    assert!(arbiter.decision().expanded.is_none());
+    assert!(!arbiter.decision().any_expanded());
     assert!(arbiter.hidden());
     assert!(arbiter.next_deadline().is_none());
 }
@@ -427,7 +440,7 @@ fn policy_changes_suppress_live_and_queued_alerts_and_plugin_switch_applies_to_b
         },
     );
     arbiter.configure("test".into(), p.clone(), ms(100));
-    assert!(arbiter.decision().expanded.is_none());
+    assert!(!arbiter.decision().any_expanded());
     assert_eq!(arbiter.decision().dock, [Owner::Activity(id("resident"))]);
     assert_eq!(
         arbiter.drain_notices().collect::<Vec<_>>(),
@@ -464,12 +477,15 @@ fn promotion_of_a_queued_channel_preserves_the_prominent_already_on_screen() {
     );
     arbiter.configure("test".into(), policy, ms(1100));
     assert_eq!(
-        arbiter.decision().expanded,
-        Some(Owner::Alert(id("showing")))
+        arbiter.decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("showing")))
     );
     assert_eq!(arbiter.next_deadline(), Some(ms(30100)));
     arbiter.expire(ms(30100));
-    assert_eq!(arbiter.decision().expanded, Some(Owner::Alert(id("first"))));
+    assert_eq!(
+        arbiter.decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("first")))
+    );
     assert_eq!(arbiter.next_deadline(), Some(ms(60100)));
     assert_eq!(
         arbiter.drain_notices().collect::<Vec<_>>(),
@@ -537,7 +553,7 @@ fn a_prominent_header_cannot_opt_the_user_into_breaking_fullscreen() {
     arbiter.configure("test".into(), p.clone(), ms(0));
     arbiter.set_hidden(true, ms(0));
     arbiter.command(alert(id("header"), "critical"), ms(1));
-    assert!(arbiter.decision().expanded.is_none());
+    assert!(!arbiter.decision().any_expanded());
     assert_eq!(
         arbiter.drain_notices().collect::<Vec<_>>(),
         [notice("header", AlertEndReason::Suppressed)]
@@ -551,5 +567,8 @@ fn a_prominent_header_cannot_opt_the_user_into_breaking_fullscreen() {
     );
     arbiter.configure("test".into(), p, ms(2));
     arbiter.command(alert(id("user"), "critical"), ms(3));
-    assert_eq!(arbiter.decision().expanded, Some(Owner::Alert(id("user"))));
+    assert_eq!(
+        arbiter.decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("user")))
+    );
 }

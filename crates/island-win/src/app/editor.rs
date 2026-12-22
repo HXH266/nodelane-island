@@ -532,18 +532,13 @@ impl App {
     }
 
     pub(super) fn dispatch_editor(&mut self, msg: &MSG, now: Duration) -> Result<bool, Error> {
-        if msg.hwnd == self.input_window.0 {
-            if msg.message == FOCUS_LOST {
-                return self.keyboard_message(msg, now);
+        if msg.message == EDITOR_CHANGED && msg.hwnd == self.input_window.0 {
+            if let Some(editor) = &mut self.editor
+                && editor.hwnd().0 as usize == msg.wParam.0
+            {
+                editor.changed(&mut self.stage);
             }
-            if msg.message == EDITOR_CHANGED {
-                if let Some(editor) = &mut self.editor
-                    && editor.hwnd().0 as usize == msg.wParam.0
-                {
-                    editor.changed(&mut self.stage);
-                }
-                return Ok(true);
-            }
+            return Ok(true);
         }
         if self.editor.as_ref().is_some_and(|e| e.hwnd() == msg.hwnd) {
             self.editor_message(msg, now)?;

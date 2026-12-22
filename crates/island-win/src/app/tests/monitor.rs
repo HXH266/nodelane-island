@@ -416,7 +416,7 @@ fn cursor_resamples_on_the_last_collapse_frame_without_another_motion() -> Resul
     app.follow_monitor(now)?;
     assert_eq!(app.target, former);
     app.stage.handle(Input::OutsideDown, now);
-    assert!(app.stage.arbiter().decision().expanded.is_none());
+    assert!(!app.stage.arbiter().decision().any_expanded());
     let expanded = |app: &App| {
         app.stage
             .frame()

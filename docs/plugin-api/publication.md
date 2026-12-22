@@ -4,7 +4,7 @@
 
 ## Activity
 
-在 Header 中声明 `@min_host 0.4.2`。将「剩余配额」渠道设为按需，下面的示例会在配额降至预警阈值时自动出现在 Dock。
+在 Header 中声明 `@min_host 0.4.2`。将「剩余配额」渠道设为按需，下面的示例会在配额降至预警阈值时自动显示，默认出现在 Dock。
 
 ```lua
 local ui = island.ui
@@ -33,7 +33,7 @@ act:set { pct = 19 }
 - 在内容或活跃状态变化时更新。`view` 在插件线程根据状态构建[不可变快照](views/index.md)，不做阻塞操作。
 - `active` 是 Activity 的 `view(state)` 返回表中的可选布尔值，每次省略均为 `false`。宿主不读取 `state` 中的同名字段。类型错误时更新失败，保留原状态、快照和动作。
 - `on_demand` 下，`active = true` 自动参与 Dock 排序，不会自动展开，也不随临时单元归还。转为 `false` 后恢复按需唤出；若用户正展开该项，先保留为临时单元，按[原规则归还](../design/visual-and-motion.md#31-dock-按需唤出与更多)。`always`、`off`、Hidden 和已脱离的位置仍优先。
-- `island.on("presentation", function(id, p) ... end)` 在呈现改变时收到 `compact`、`minimal`、`expanded` 或 `nil`（不可见）。[更多](../design/visual-and-motion.md#31-dock-按需唤出与更多)中正在显示的行也会收到 `compact`。热重载接管时新代会收到当前呈现。
+- `island.on("presentation", function(id, p) ... end)` 在呈现改变时收到 `compact`、`minimal`、`expanded` 或 `nil`（不可见）。不同胶囊内的 Activity 可同时为 `expanded`，请按 `id` 记录。各胶囊的[更多](../design/visual-and-motion.md#31-dock-按需唤出与更多)中可见的行也会收到 `compact`。热重载接管时新代会收到当前呈现。
 
 ## Alert
 
@@ -52,15 +52,17 @@ a:update { view = warning(10) }
 
 `@min_host 0.4.2` 起，可在 `island.alert` 顶层传 `on_click = function() ... end`。点击整条提醒，或聚焦提醒本体后按 Enter / 空格，会执行一次主操作，随后回传 `on_end("user")`。点击子控件、点外部、按 Esc 或超时不会执行主操作。无需另放按钮。见[原通知点击](notifications.md#点击原通知min_host-042)。
 
+同一插件的所有提醒（含试发）跟随该插件的活动，与提醒 `id` 和渠道名无关。多个脱离活动按[有效优先级和首次发布时间](../adr/0008-display-model-channels-attached-expansion.md#channel)选取，无可用脱离活动时归 Dock。
+
 ### 打扰等级
 
-`channel` 默认 `alert`，单次调用不能改等级。`duration` 指定 banner 或 prominent 的停留秒数，`ttl` 指定 banner 的排队期限（秒）。
+`channel` 默认 `alert`，单次调用不能改等级。每条常驻胶囊独立排队、抢占和计时。`duration` 指定 banner 或 prominent 的停留秒数，`ttl` 指定 banner 的排队期限（秒）。
 
 | 等级 | 显示与计时 |
 | --- | --- |
-| `peek` | Compact，固定 1.5 秒。已有展开体时抑制。同渠道的新提示替换旧提示，其他渠道排队 |
-| `banner` | Expanded，默认停留 3 秒，悬停暂停，移出后至少保留 450 ms。`ttl` 默认 10 秒，从首次入队起算 |
-| `prominent` | 强制 Expanded-XL，最长 30 秒。抢占用户展开和 banner，后者带剩余时长回队。用户可开启 `break_fullscreen` |
+| `peek` | Compact，固定 1.5 秒。本组展开位已占用时抑制。同渠道的新提示替换旧提示，其他渠道排队 |
+| `banner` | Expanded，默认停留 3 秒，仅悬停的横幅暂停，移出后至少保留 450 ms。`ttl` 默认 10 秒，从首次入队起算 |
+| `prominent` | 强制 Expanded-XL，最长 30 秒。只抢占本组用户展开和 banner，后者带剩余时长回队。用户开启 `break_fullscreen` 后，只有获准的强提醒及其锚点能穿透全屏隐藏，不能穿透暂停 |
 
 同渠道、同等级更新仅重置正在显示的 `peek` 的停留时间。点击岛外或操作其他窗口不关闭提醒，也不触发 `on_end("user")`。
 
@@ -112,7 +114,9 @@ anchor = { align_y = 0.8, pivot_y = 1 }  -- 固定下沿，向上伸缩
 anchor = { pivot_x = 0 }                 -- 左沿固定在工作区中线，向右伸缩
 ```
 
-宿主固定首发锚点，移动指针或更新内容不会换屏。`channel` 采用 Activity 渠道，默认 `default`；`always` 和 `on_demand` 允许显示，`off` 抑制。遵循[打扰限制](../design/visual-and-motion.md#32-临时岛)，默认不激活窗口，不进入键盘导航。临时岛不占 Dock 单元，不写 Placement，不触发自身的 `presentation`。预览仍按 Activity 返回视图。
+宿主固定首发锚点，移动指针或更新内容不会换屏。同时最多显示一个临时岛。胶囊不占展开位；点按或直接展开时，`anchor = act` 使用该 Activity 所在胶囊的展开位，其他锚点使用 Dock 的展开位。其他组的强提醒不会抢占它。
+
+`channel` 采用 Activity 渠道，默认 `default`；`always` 和 `on_demand` 允许显示，`off` 抑制。遵循[打扰限制](../design/visual-and-motion.md#32-临时岛)，默认不激活窗口，不进入键盘导航。临时岛不占常驻单元，不写 Placement，不触发自身的 `presentation`。预览仍按 Activity 返回视图。
 
 ### 展开布局
 

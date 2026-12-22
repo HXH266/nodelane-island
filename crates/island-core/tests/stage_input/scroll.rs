@@ -105,7 +105,7 @@ fn editor_requires_activation_and_only_holds_its_own_document() {
     assert!(h.stage.editing());
     h.input(Input::OutsideDown);
     assert!(!h.stage.navigating());
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
 }
 
 #[test]
@@ -163,7 +163,7 @@ fn editor_autofocus_requires_a_fresh_explicit_expansion_of_the_same_document() {
     h.ticks(180);
     h.input(Input::Move(h.center(Anchor::Dock)));
     h.ticks(180);
-    assert!(h.stage.reading_owner().is_some() && !h.stage.editing());
+    assert!(h.stage.reading_owners().next().is_some() && !h.stage.editing());
     h.upsert(note("one"));
     h.ticks(90);
     assert!(!h.stage.editing());
@@ -180,7 +180,7 @@ fn editor_autofocus_requires_a_fresh_explicit_expansion_of_the_same_document() {
     assert!(h.stage.editing() && h.stage.focus_ring().is_none());
     h.input(Input::OpenActivity(id("reader"), true));
     h.ticks(180);
-    assert!(!h.stage.editing() && h.stage.reading_owner().is_none());
+    assert!(!h.stage.editing() && h.stage.reading_owners().next().is_none());
     h.input(Input::BeginNavigation);
     h.input(Input::Key(NavigationKey::Enter));
     h.ticks(180);
@@ -228,6 +228,28 @@ fn precision_wheel_reaches_both_ends_and_only_scrolls_over_text() {
     near(body(&h).1, 0.);
     assert!(h.stage.drain_events().next().is_none());
     assert_eq!(h.stage.next_deadline(), None);
+}
+
+#[test]
+fn simultaneous_documents_scroll_independently_and_keep_the_surviving_offset() {
+    let (mut h, other) = islands::open_pair(article("one", &"正文\n".repeat(80)));
+    let reading = |h: &Host, blob| {
+        let mut result = None;
+        h.stage.draw_commands(|c| {
+            if *c.blob == blob && c.interactive && matches!(c.paint, Paint::ScrollText(_)) {
+                assert!(result.replace((c.rect.midpoint(), c.scroll_y)).is_none());
+            }
+        });
+        result.expect("每个展开体都有自己的正文")
+    };
+    for (blob, delta, offsets) in [(CARD, -120, [48., 0.]), (other, -240, [48., 96.])] {
+        let point = reading(&h, blob).0;
+        h.input(Input::Wheel { point, delta });
+        assert_eq!([CARD, other].map(|b| reading(&h, b).1), offsets);
+    }
+    h.ticks(180);
+    assert_eq!(h.stage.arbiter().decision().expanded(Anchor::Dock), None);
+    near(reading(&h, other).1, 96.);
 }
 
 #[test]

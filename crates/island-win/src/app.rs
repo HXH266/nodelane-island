@@ -20,7 +20,7 @@ use island_core::{
     arbiter::Owner,
     geometry::Point,
     hotkey::Bindings,
-    scene::{BlobId, Frame},
+    scene::{Anchor, BlobId, Frame},
     stage::{Gesture, HidePolicy, Input, NavigationKey, StageEvent},
 };
 use std::{
@@ -107,7 +107,7 @@ struct App {
     close_buttons: Option<close_buttons::Watcher>,
     hook: Option<hook::OutsideHook>,
     menu_keys: hook::MenuKeys,
-    unobserved_expansion: Option<Owner>,
+    failed_hook: Option<(Option<hook::KeyScope>, Vec<Owner>)>,
     hotkeys: Option<Hotkeys<Registration>>,
     command_pointer: Option<POINT>,
     editor: Option<editor::Editor>,
@@ -190,7 +190,7 @@ impl App {
             close_buttons: None,
             hook: None,
             menu_keys: hook::MenuKeys::default(),
-            unobserved_expansion: None,
+            failed_hook: None,
             hotkeys: None,
             command_pointer: None,
             editor: None,
@@ -561,7 +561,7 @@ impl App {
             || self.stage.capturing()
             || self.stage.menu_open()
             || self.stage.navigating()
-            || self.stage.arbiter().decision().expanded.is_some();
+            || self.stage.arbiter().decision().any_expanded();
         self.tracker.target(
             current,
             blocked,
@@ -570,7 +570,7 @@ impl App {
                     .frame()
                     .blobs
                     .iter()
-                    .any(|b| matches!(b.id, BlobId::Expanded(_)))
+                    .any(|b| matches!(b.id, BlobId::Expanded(_) | BlobId::Anchor(Anchor::More(..))))
             },
             cursor_position,
         )
@@ -857,6 +857,30 @@ impl App {
             {
                 self.stage.next_interaction();
             }
+            if msg.message == FOCUS_LOST {
+                let owner = self.surfaces().find(|w| w.input_window.0 == msg.hwnd);
+                if let Some(owner) = owner {
+                    // 异步通知可能已过期，父窗与 EDIT 之间移焦也不算离岛。
+                    if owner.keyboard_focus.is_none() {
+                        continue;
+                    }
+                    // SAFETY: 主窗和临时岛共用 UI 线程，只读取该线程当前的焦点。
+                    let focus = unsafe { GetFocus() };
+                    if self.surfaces().any(|w| w.owns_input(focus)) {
+                        continue;
+                    }
+                    // 两个输入窗在编辑时都停用岛外监听，实际失焦统一交给主 Stage。
+                    if owner.editor.is_some() {
+                        self.stage.handle(Input::OutsideDown, now);
+                    } else {
+                        self.stage.handle(Input::EndNavigation, now);
+                        self.stage.dismiss_more();
+                    }
+                    self.return_focus_after_press = false;
+                    self.sync_hook(now)?;
+                    continue;
+                }
+            }
             if let Some(t) = &mut self.transient
                 && t.window.dispatch_editor(&msg, now)?
             {
@@ -1016,7 +1040,12 @@ impl App {
     }
 
     fn begin_navigation(&mut self, now: Duration) -> Result<(), Error> {
-        if self.captured.is_some() || !self.stage.can_navigate() {
+        // 临时岛的 EDIT 和主窗共用同一份前台授权，不能在编辑或指针捕获期间再借一次。
+        if self
+            .surfaces()
+            .any(|w| w.captured.is_some() || w.stage.pointer_captured() || w.stage.editing())
+            || !self.stage.can_navigate()
+        {
             return Ok(());
         }
         if !self.testing() && self.keyboard_focus.is_none() {
@@ -1027,6 +1056,7 @@ impl App {
             self.keyboard_focus = Some(focus);
         }
         self.stage.handle(Input::BeginNavigation, now);
+        self.failed_hook = None;
         self.sync_hook(now)
     }
 
@@ -1035,20 +1065,6 @@ impl App {
     }
 
     fn keyboard_message(&mut self, msg: &MSG, now: Duration) -> Result<bool, Error> {
-        if msg.message == FOCUS_LOST {
-            // 父窗移焦给 EDIT 也会收到失焦通知，按当前交互实际要求的焦点去重。
-            let expected = self
-                .editor
-                .as_ref()
-                .map_or(self.input_window.0, editor::Editor::hwnd);
-            // SAFETY: 只读取本线程焦点，失效的异步通知不能结束后续交互。
-            if self.keyboard_focus.is_some() && unsafe { GetFocus() } != expected {
-                self.return_focus_after_press = false;
-                self.stage.handle(Input::EndNavigation, now);
-                self.sync_hook(now)?;
-            }
-            return Ok(true);
-        }
         let escape_only = self.escape_only();
         let navigating = self.stage.navigating();
         if !navigating && !self.return_focus_after_press && !self.stage.menu_open() && !escape_only
@@ -1134,16 +1150,42 @@ impl App {
             }
             Input::Key(key)
         };
-        self.stage.handle(input, now);
+        self.handle_gesture(input, now);
         self.sync_hook(now)?;
         Ok(true)
     }
 
+    fn handle_gesture(&mut self, input: Input, now: Duration) {
+        // 钩子也用 Esc 转发前台切换。只在收到事件时复核归属，不能逐帧采样前台。
+        let switched = matches!(input, Input::Key(NavigationKey::Escape))
+            && self.stage.more_open()
+            && self
+                .hook
+                .as_ref()
+                .and_then(hook::OutsideHook::foreground)
+                .is_some_and(|owner| keyboard::foreground_window() != owner);
+        self.stage.handle(input, now);
+        if switched {
+            self.stage.dismiss_more();
+        }
+    }
+
+    fn hook_scope(&self) -> Option<hook::KeyScope> {
+        if self.stage.navigating() || self.testing() {
+            None
+        } else if self.escape_only() {
+            Some(hook::KeyScope::Escape)
+        } else if self.stage.menu_open() {
+            Some(hook::KeyScope::Menu)
+        } else {
+            None
+        }
+    }
+
     fn hook_failed(&mut self, error: Error, now: Duration) -> Result<(), Error> {
         tracing::warn!(%error, "outside interaction hook unavailable");
+        let scope = self.hook_scope();
         self.hook = None;
-        let pointer_popup =
-            self.escape_only() || self.stage.menu_open() && !self.stage.navigating();
         if self.captured.is_some() {
             self.release_capture()?;
             self.stage.handle(Input::CaptureLost, now);
@@ -1153,10 +1195,8 @@ impl App {
         self.sync_editor(now);
         self.keyboard_focus = None;
         self.return_focus_after_press = false;
-        // 菜单或更多关闭后可退回普通钩子，普通钩子失败后不再为同一展开体逐帧重试。
-        if !pointer_popup {
-            self.unobserved_expansion = self.stage.reading_owner().cloned();
-        }
+        // 只在失败时留存取消后的阅读对象。可退回普通钩子；若仍有其他更多，不能逐帧重试。
+        self.failed_hook = Some((scope, self.user_readings().cloned().collect()));
         Ok(())
     }
 
@@ -1204,18 +1244,8 @@ impl App {
         if self.stage.is_transient() {
             return Ok(());
         }
-        let escape_only = self.escape_only();
-        let scope = if navigating || self.testing() {
-            None
-        } else if escape_only {
-            Some(hook::KeyScope::Escape)
-        } else if menu {
-            Some(hook::KeyScope::Menu)
-        } else {
-            None
-        };
-        let interacting = menu || navigating || escape_only;
-        let expanded = self.stage.reading_owner();
+        let scope = self.hook_scope();
+        let interacting = menu || navigating || self.escape_only();
         // 编辑时以系统失焦为准，岛外的输入法候选窗和系统编辑菜单都不应被当成外点；
         // 结束编辑的按压期间仍占前台，等松手归还焦点后再启动岛外监听。
         // 单独显示 Alert 时，输入窗的移动和离开消息足以维护悬停。
@@ -1225,14 +1255,17 @@ impl App {
                 .as_ref()
                 .is_some_and(|t| t.window.keyboard_focus.is_some())
             || self.return_focus_after_press
-            || !interacting && matches!(expanded, None | Some(Owner::Alert(_)))
+            || !interacting && !self.user_expanded()
         {
             self.hook = None;
-            self.unobserved_expansion = None;
-        } else if (interacting || expanded != self.unobserved_expansion.as_ref())
-            && self.hook.as_ref().is_none_or(|h| h.key_scope() != scope)
+            self.failed_hook = None;
+        } else if self.hook.as_ref().is_none_or(|h| h.key_scope() != scope)
+            && self
+                .failed_hook
+                .as_ref()
+                .is_none_or(|(failed, owners)| *failed != scope || self.user_readings().ne(owners))
         {
-            self.unobserved_expansion = None;
+            self.failed_hook = None;
             match hook::OutsideHook::start(scope, &mut self.menu_keys) {
                 Ok(hook) => self.hook = Some(hook),
                 Err(error) => self.hook_failed(error, now)?,
@@ -1248,19 +1281,28 @@ impl App {
         self.sync_reading_cursor(now)
     }
 
+    fn user_readings(&self) -> impl Iterator<Item = &Owner> {
+        // 任一胶囊的更多、Activity 展开体或侧边读数都需要同一个岛外监听。
+        self.stage
+            .reading_owners()
+            .filter(|owner| !matches!(owner, Owner::Alert(_)))
+    }
+
     fn user_expanded(&self) -> bool {
-        // 更多与 Activity 展开体共用阅读保护区和移出到期复核。
-        self.stage.more_open() || matches!(self.stage.reading_owner(), Some(Owner::Activity(_)))
+        self.user_readings().next().is_some()
     }
 
     fn needs_reading_cursor(&self) -> bool {
+        // 键盘或菜单只保护本岛；其他岛仍要在透明阅读边距内接收全局指针位置。
+        let held = self
+            .stage
+            .focus_anchor()
+            .and_then(|a| self.stage.arbiter().decision().expanded(a));
         !self.testing()
-            && !self.stage.menu_open()
-            && !self.stage.navigating()
             && !self.tracking_leave
             && self.captured.is_none()
             && !self.stage.capturing()
-            && self.user_expanded()
+            && self.user_readings().any(|owner| Some(owner) != held)
     }
 
     fn sync_reading_cursor(&mut self, now: Duration) -> Result<(), Error> {
@@ -1353,7 +1395,10 @@ impl App {
 
     fn input_at(&self, screen: POINT) -> bool {
         // SAFETY: WindowFromPoint only queries the topmost input window at this screen pixel.
-        let hwnd = unsafe { WindowFromPoint(screen) };
+        self.owns_input(unsafe { WindowFromPoint(screen) })
+    }
+
+    fn owns_input(&self, hwnd: HWND) -> bool {
         hwnd == self.input_window.0 || self.editor.as_ref().is_some_and(|e| e.hwnd() == hwnd)
     }
 
@@ -1403,10 +1448,8 @@ impl App {
         if inside {
             return None;
         }
-        let expanded = &self.stage.arbiter().decision().expanded;
         let dismiss = msg.message == hook::DOWN
-            || matches!(expanded, Some(Owner::Activity(_)))
-                && !self.stage.keeps_user_expansion(self.point(screen));
+            || self.user_expanded() && !self.stage.keeps_user_expansion(self.point(screen));
         dismiss.then_some(Input::OutsideDown)
     }
 
@@ -1553,7 +1596,7 @@ impl App {
             _ => return Ok(()),
         };
         let outside_down = matches!(input, Input::OutsideDown);
-        self.stage.handle(input, now);
+        self.handle_gesture(input, now);
         if outside_down {
             // 一次操作可能同时投递按下和窗口事件，退役本代监听，避免影响下一次交互。
             self.hook = None;

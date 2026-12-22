@@ -8,7 +8,7 @@
 
 - 没有声明 Channel 的插件，隐含两个 Channel：名为 `default` 的 Activity Channel（`resident = "always"`），以及名为 `alert` 的 Alert Channel（`level = "banner"`）。
 - 引用未声明的 Channel 时，按同种类的隐含 Channel 处理，并记 `warn` 日志，不拒绝。
-- 宿主自身发出的提示（插件出错、Safe Mode 停用、看门狗）走保留的 `host` Channel，等级为 `banner`。
+- 宿主自身发出的提示（插件出错、Safe Mode 停用、看门狗）走保留的 `host` Channel，等级为 `banner`，固定附着在 Dock。
 
 **Activity Channel 的常驻程度 `resident`：**
 
@@ -22,18 +22,24 @@
 
 - 打扰等级 `level`：由 Channel 决定，单次调用不能改；用户可以升级或降级。
 - `enabled = false` 关闭整个 Channel。
-- `break_fullscreen`：只对 `prominent` 有效。用户开启后，该 Channel 的 Alert 可以穿透全屏隐藏，不能穿透手动暂停。全屏白名单应用不触发 Hidden；最大化时收起 Dock 不影响 Alert 仲裁。
+- `break_fullscreen`：只对 `prominent` 有效。全屏隐藏时仅显示获准的提醒及各自锚点；手动暂停一律隐藏。全屏白名单应用不触发 Hidden；最大化收起不影响 Alert 仲裁。
+
+同一插件的所有 Alert（含试发）跟随该插件所在的常驻胶囊。宿主按插件身份查找仍在发布、渠道未关闭的脱离活动，不按提醒 `id` 或渠道匹配。分组仅在排队等待恢复时不承接提醒，开始恢复即参与。有效优先级高者优先，同分取首次发布较晚者，刷新不改变顺序；无可用项时用 Dock。
+
+拖动中提醒跟随活动所在的胶囊，撕出时立即跟随，撤销时随活动返回。拖动、融合、归位、活动下线或恢复使锚点改变时，正在显示和排队的提醒按原顺序移到新锚点的同等级队尾，保留剩余停留时长和原排队期限。已结束的提醒不补发。
+
+以下排队、抢占和计时规则按锚点独立执行：
 
 | 等级 | 形态 | 停留 | 抢占与排队 |
 |---|---|---|---|
-| `peek` | 作为临时首单元无缝滑入 Dock 胶囊（Idle 时撑开为单单元 Compact）；该临时单元不可拖动 | 固定 `1.5 s` | 同 Channel 的新 peek 原地替换旧的。不同 Channel 的 peek 排在当前 peek 之后。存在展开体时直接丢弃，不排队 |
-| `banner` | 附着在 Dock 上，展开为插件选择的 S/M/L 档 | 默认 `3 s`，悬停时暂停，移出后至少保留 `450 ms` | 遇到用户展开或另一个 banner 时，按先进先出排队。`ttl`（默认 `10 s`）从首次入队起算，不会重置，超时作废 |
-| `prominent` | 附着在 Dock 上的 `Expanded-XL` 档，`1px` 内描边改用强调色 | 等待用户操作，最长 `30 s` | 立即抢占用户展开和 banner：被抢占的 banner 带剩余停留时长回到队列，用户展开收起后不自动恢复。多个 prominent 之间先进先出 |
+| `peek` | 横排滑入临时首单元，竖排向内附着横向 Compact；不可拖动 | 固定 `1.5 s` | 同 Channel 的新 peek 原地替换旧的，其他 Channel 依次排队。本组展开位已占用时直接丢弃 |
+| `banner` | 附着展开为插件选择的 S/M/L 档 | 默认 `3 s`，仅悬停的 banner 暂停，移出后至少保留 `450 ms` | 展开位被占用时先进先出排队。`ttl`（默认 `10 s`）从首次入队起算，不会重置，超时作废 |
+| `prominent` | 附着展开为 `Expanded-XL`，`1px` 内描边改用强调色 | 等待用户操作，最长 `30 s` | 立即抢占本组用户展开和 banner：被抢占的 banner 带剩余停留时长回到队列，用户展开收起后不自动恢复。多个 prominent 之间先进先出 |
 
 **正在显示 Alert 时用户单击：**
 
 - 岛外按下和外部窗口交互不代表用户处理了提醒，不结束 Alert，也不重置停留时间。
-- 显示 banner 时单击其他单元或其他 Blob：banner 带剩余停留时长回到队列，被单击的单元展开。
+- 单击同一锚点上的 Activity 展开时，banner 带剩余停留时长回队。操作其他胶囊不抢占本组提醒。
 - 单击 banner 的锚点（无单元命中或再次单击触发收起区）：banner 结束，原因 `user`。
 
 Alert 可声明整条提醒的主操作 `on_click`，无需额外按钮。点击本体或键盘激活时，主操作和 `on_end("user")` 共用同一份带发布版本的回执；点子控件或关闭不触发主操作。同 `id` 的 Alert 原地更新。同 Channel、同等级更新只重置正在显示的 `peek` 的停留时间。Alert 结束后不转为 Activity。
@@ -45,7 +51,7 @@ Alert 可声明整条提醒的主操作 `on_click`，无需额外按钮。点击
 | `timeout` | 停留到期（含 prominent 的 `30 s` 上限） |
 | `user` | 用户关闭、激活提醒本体或单击其中按钮 |
 | `preempted` | peek 被同 Channel、不同 `id` 的新 peek 替换 |
-| `suppressed` | 到达或排队期间所属 Channel 被关闭；处于 Hidden 且不符合全屏穿透条件；peek 到达时已有展开体 |
+| `suppressed` | 到达或排队期间所属 Channel 被关闭；处于 Hidden 且不符合全屏穿透条件；peek 到达时本组展开位已占用 |
 | `expired` | 排队超过 `ttl` |
 
 插件自己调用 `dismiss()`、或插件卸载时，不回传。
@@ -54,24 +60,26 @@ Alert 可声明整条提醒的主操作 `on_click`，无需额外按钮。点击
 
 [临时岛](../plugin-api/publication.md#transient)承载短时交互。统一使用 `island.transient`，首发指定锚点和初始形态，内容快照指定展开布局与尺寸。默认在指针旁显示胶囊；也可定位到本插件 Activity、Dock、工作区或外部矩形。使用工作区锚点时，插件分别声明工作区定位点和窗口伸缩支点，宿主按两轴比例计算可用空间与动效，不按内容推断方向。宿主管理最终位置与 DPI，保持 Dock 所在显示器和 Placement 不变。复用 Activity 渠道与交互，`off` 抑制。
 
-宿主同时最多显示一个临时岛。胶囊不占展开位，点按后原地展开。显式操作也可直达 Expanded，首个有效快照和目标窗口就绪后交接，失败时保留原界面。单根 View 与固定分栏互斥，沿用同一布局、命中和内容迁移机制。按发布身份核对事件，已关闭或已替换的句柄无法更新下一次发布。外部关闭时用 `on_end()` 通知插件。临时岛不排入 Alert 队列，不占 Dock 单元，也不进入 Placement。
+宿主同时最多显示一个临时岛。首发位置与展开位分开判定：胶囊不占展开位，点按原地展开或显式直达 Expanded 时，Activity 来源使用该单元所在胶囊的展开位，其他来源使用 Dock 的展开位。首个有效快照和目标窗口就绪后交接，失败时保留原界面。
+
+单根 View 与固定分栏互斥，沿用同一布局、命中和内容迁移机制。按发布身份核对事件，已关闭或已替换的句柄无法更新下一次发布。外部关闭时用 `on_end()` 通知插件。临时岛不排入 Alert 队列，不占常驻单元，也不进入 Placement。
 
 快捷键绑定到持续存在的 Activity 或插件自定义操作。宿主从 Activity 发布自动生成展开入口；Transient 的一次性发布身份不作为绑定目标。快捷键展开与单击共用显示仲裁和焦点策略，不额外激活键盘导航。这样同一操作可改用不同呈现，见[从活动进入临时岛](../design/plugin-presentation.md#从活动进入临时岛)。
 
 ## 两层仲裁
 
-两层各自决定一件事，互不挤占。banner 附着在正在播放的 Compact 上，音乐不必让位。所有 Alert 都附着在 Dock 上。
+Dock 和每个 Detached Blob 各自进行两层仲裁。不同胶囊可同时展开或显示提醒；同组的 banner 附着在正在播放的 Compact 上，音乐不必让位。
 
 | 层 | 决定什么 | 抢占顺序（由高到低） |
 |---|---|---|
-| 锚点层 | Dock 本身显示哪些单元 | `peek` 临时首单元、`always` 单元和活跃或临时显示的 `on_demand` 单元。按需保留更多入口，全空时为 Idle |
-| 展开层 | 全局唯一的展开位给谁 | `prominent` → 用户展开（含更多和 Transient）→ `banner` |
+| 锚点层 | 本组显示哪些单元 | `peek` 临时首单元、本组可见 Activity 和更多入口。Dock 另接收未分组的按需项，全空时为 Idle |
+| 展开层 | 本组的一个展开位给谁 | `prominent` → 用户展开（含更多和 Transient）→ `banner` |
 
-[自动隐藏停靠区](../design/visual-and-motion.md#3-pc-交互规范)只改变 Dock 的呈现。Stage 将锚点缩成紧贴所选工作区边缘的无单元小黑条，保留仲裁结果和 Placement。任何获准显示的 Alert 都在同一次布局中恢复 Dock，不改变提醒的优先级或计时规则。竖排时 `peek` 与悬停读数复用侧向附着体显示横向 Compact，仍属锚点层，展开位优先。
+[自动隐藏](../design/visual-and-motion.md#3-pc-交互规范)只改变贴边或停靠在任务栏内的胶囊呈现，保留仲裁结果和 Placement。获准显示的 Alert 在同一次布局中恢复自己的锚点。竖排时 `peek` 与悬停读数复用侧向附着体显示横向 Compact，仍属锚点层，展开位优先。
 
 ## 附着展开与液态迁移
 
-Activity 默认单击展开。开启「鼠标停留时展开」后，指针在 Dock 或 Detached Blob 的单元正文[停稳](../design/visual-and-motion.md#3-pc-交互规范)也算用户展开，沿用同一展开位和阅读保护。悬停不取代已展开的 Alert、更多或临时岛。两种触发方式共用以下规则：
+Activity 默认单击展开。开启「鼠标停留时展开」后，指针在 Dock 或 Detached Blob 的单元正文[停稳](../design/visual-and-motion.md#3-pc-交互规范)也算用户展开，沿用本组展开位和阅读保护。悬停不取代本组已展开的 Alert、更多或临时岛。两种触发方式共用以下规则：
 
 - 目标单元所在的 Blob 作为**锚点**。通常留在原位；若 Detached 锚点上下均放不下展开体，则在工作区内临时下移锚点，收起后恢复 Placement。
 - **展开体**是另一个 Blob，从目标**单元**内部生成，对准该单元主轴中心。四边向内展开，自由停放时优先向下，放不下时向上。两者之间以常驻液桥相连（净距 `6 DIP`，耦合 `k = 20 DIP`）。
@@ -99,6 +107,6 @@ Activity 默认单击展开。开启「鼠标停留时展开」后，指针在 D
 ## Consequences
 
 - `ActivitySnapshot` 用 `channel` 替代 `kind`。Alert 单独建模，带 `channel`、`duration`、`ttl`；等级由宿主按 Channel 策略解析。
-- Arbiter 的输入增加 Channel 用户策略、Detached 集合和 Alert 队列。core 测试必须覆盖两层仲裁、抢占与排队。
+- Arbiter 按锚点维护展开位与 Alert 队列。core 测试覆盖同组抢占、跨组并行和提醒随活动换组。
 - 锚点未被吸收时，Dock 展开纵向最多多占 `40 DIP`。常规 Expanded-XL 从停靠边缘向内最大占用 `8 + 34 + 6 + 260 = 308 DIP`。
 - 宿主需要按元素身份，在锚点与展开体之间做跨 Blob 的过渡。正文沿用簇内 SDF 并集遮罩。全幅背景仅覆盖所属展开体的内轮廓，主体背景仅覆盖所属胶囊的内轮廓，均独立于正文 Key，不跨呈现迁移。

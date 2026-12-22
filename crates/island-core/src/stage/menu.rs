@@ -127,7 +127,7 @@ enum RowPress {
 }
 
 pub(super) struct Menu {
-    target: Hit,
+    pub(super) target: Hit,
     context: Context,
     pub(super) origin: Point,
     width: f32,
@@ -237,14 +237,17 @@ impl<M: TextMeasurer> Stage<M> {
         if !self.allows_input(hit.blob) || self.body(&hit.blob)?.hidden.target == 0. {
             return None;
         }
-        let anchor = *hit.blob.anchor();
+        let anchor = hit.blob.anchor().parent();
         if let Some(owner) = &hit.owner {
             if !target.segments.iter().any(|s| &s.owner == owner) {
                 return None;
             }
             if let Some((channel, policy)) = self.arbiter.channel(owner) {
                 let secondary = match (anchor, policy) {
-                    (Anchor::Detached(id), _) => Some(Secondary::Return(id)),
+                    // 更多行沿用所属胶囊的归位操作；附着的提醒不属于停放成员。
+                    (Anchor::Detached(id), ChannelPolicy::Activity { .. }) => {
+                        Some(Secondary::Return(id))
+                    }
                     (_, ChannelPolicy::Activity { resident }) => Some(match resident {
                         Residency::Always => Secondary::OnDemand,
                         Residency::OnDemand => Secondary::Always,
@@ -341,23 +344,23 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     fn activate_row(&mut self, row: usize) {
-        let command = self
+        let menu = self
             .menu
             .as_ref()
-            .expect("activated row belongs to open menu")
-            .commands[row]
-            .clone();
+            .expect("activated row belongs to open menu");
+        let anchor = menu.target.blob.anchor().parent();
+        let command = menu.commands[row].clone();
         self.dismiss_menu();
         match command {
             Command::Return(group) => self.return_to_dock(group),
-            Command::Host(action) => self.host_action(action),
+            Command::Host(action) => self.host_action(action, anchor),
         }
     }
 
-    pub(super) fn host_action(&mut self, action: MenuAction) {
+    pub(super) fn host_action(&mut self, action: MenuAction, anchor: Anchor) {
         if self.navigating() && matches!(action, MenuAction::Preferences(_)) {
             self.exit_interaction();
-            self.close();
+            self.close_at(anchor);
         }
         self.events.push(StageEvent::Menu(action));
     }

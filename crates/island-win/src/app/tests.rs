@@ -446,8 +446,12 @@ fn display_intervals_track_both_sides_of_a_balanced_burst() {
 }
 
 fn activity(name: &str, priority: u8) -> Input {
+    plugin_activity("region", name, priority)
+}
+
+fn plugin_activity(plugin: &str, name: &str, priority: u8) -> Input {
     Input::Command(HostCommand::Upsert(Box::new(ActivitySnapshot {
-        id: ActivityId::new("region", name),
+        id: ActivityId::new(plugin, name),
         channel: "default".into(),
         priority,
         active: false,
@@ -702,7 +706,7 @@ fn dragging_in_from_another_window_cancels_dwell_until_a_free_move() -> Result<(
         app.pointer_message(&mouse(&app, kind, p), now)?;
         now += Duration::from_millis(1);
         app.stage.expire(now);
-        assert!(app.stage.reading_owner().is_none());
+        assert!(app.stage.reading_owners().next().is_none());
         app.pointer_message(&mouse(&app, WM_MOUSELEAVE, p), now)?;
     }
     app.pointer_message(&moved, now)?;
@@ -710,11 +714,11 @@ fn dragging_in_from_another_window_cancels_dwell_until_a_free_move() -> Result<(
     moved.wParam = WPARAM(MK_LBUTTON.0 as usize);
     app.pointer_message(&moved, now)?;
     settle(&mut app.stage, &mut now);
-    assert!(app.stage.reading_owner().is_none());
+    assert!(app.stage.reading_owners().next().is_none());
     moved.wParam = WPARAM(0);
     app.pointer_message(&moved, now)?;
     settle(&mut app.stage, &mut now);
-    assert!(app.stage.reading_owner().is_some());
+    assert!(app.stage.reading_owners().next().is_some());
     Ok(())
 }
 
@@ -834,8 +838,8 @@ fn pointer_messages_hit_the_right_activity_with_a_top_or_left_taskbar() -> Resul
             assert_eq!(app.captured.is_some(), message == WM_LBUTTONDOWN);
         }
         assert_eq!(
-            app.stage.arbiter().decision().expanded,
-            Some(owner("third"))
+            app.stage.arbiter().decision().expanded(Anchor::Dock),
+            Some(&owner("third"))
         );
     }
     Ok(())
@@ -1028,7 +1032,7 @@ fn right_drag_and_alt_left_drag_move_the_whole_detached_blob() -> Result<(), Err
         if !alt {
             app.pointer_message(&mouse(&app, WM_RBUTTONDOWN, p), now)?;
             app.pointer_message(&mouse(&app, WM_RBUTTONUP, Point::new(p.x + 2., p.y)), now)?;
-            assert!(app.stage.arbiter().decision().expanded.is_none());
+            assert!(!app.stage.arbiter().decision().any_expanded());
             let menu = app
                 .stage
                 .menu()
@@ -1469,7 +1473,7 @@ fn inaccessible_cursor_after_expanded_leave_preserves_the_collapse_deadline() ->
     let deadline = now + Duration::from_millis(450);
     assert_eq!(app.input_deadline(), Some(deadline));
     app.check_cursor_deadline(deadline)?;
-    assert!(app.stage.arbiter().decision().expanded.is_none());
+    assert!(!app.stage.arbiter().decision().any_expanded());
     CURSOR.set(None);
     Ok(())
 }
@@ -1829,7 +1833,7 @@ fn advancing_a_collapse_deadline_synchronizes_the_expanded_hook() -> Result<(), 
     app.stage.handle(Input::Leave, now);
     let until = app.stage.next_deadline().unwrap();
     app.advance((until - now).as_secs_f32(), until)?;
-    assert!(app.stage.arbiter().decision().expanded.is_none());
+    assert!(!app.stage.arbiter().decision().any_expanded());
     assert!(
         app.hook.is_none(),
         "the last advance must remove the hook before idle wait"

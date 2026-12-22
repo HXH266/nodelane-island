@@ -1,24 +1,33 @@
 //! 自主滚动只累计可见时间；进度绑定始终按绝对时刻采样。两者共用可见性和唤醒判断。
-use super::{Arbiter, Content, Owner, Paint, Track};
+use super::{Arbiter, Body, Content, Owner, Paint, Track};
 use crate::{
     clock::ProgressBinding,
     layout::SpanRun,
+    scene::BlobId,
     view::{ScrollMode, TextReveal, TextScroll, TextSpan},
 };
 use std::{ops::Range, sync::Arc, time::Duration};
 
 pub(super) struct PausedScroll {
+    blob: BlobId,
     content: Arc<str>,
     scroll: TextScroll,
     elapsed: f64,
 }
 
 impl Content {
-    // 隐藏更新、收回展开体和 Dock 收成黑条都会销毁轨道。只保存滚动身份和时间，
+    // 隐藏更新、收回展开体和锚点收成黑条都会销毁轨道。只保存滚动身份和时间，
     // 不保留旧快照的画刷、图像或交互状态，也不让已经结束的单元继承进度。
-    pub fn pause_scroll(&mut self, arbiter: &Arbiter, now: Duration) {
+    pub fn pause_scroll(&mut self, arbiter: &Arbiter, now: Duration, bar: impl Fn(BlobId) -> bool) {
         for t in &mut self.tracks {
-            if !t.live || !arbiter.hidden() && !t.blob.dock() {
+            // 穿透期间别处刷新快照，不能截断仍可见的单行文字已累计的阅读时间。
+            let pause = if arbiter.hidden() {
+                !t.blob.fullscreen_visible(arbiter.decision())
+                    || !t.current_owner(arbiter.decision())
+            } else {
+                bar(t.blob)
+            };
+            if !t.live || !pause {
                 continue;
             }
             t.finish_visible_interval(now);
@@ -29,6 +38,7 @@ impl Content {
                 self.paused_scroll.insert(
                     (t.owner.clone(), t.item.id.clone()),
                     PausedScroll {
+                        blob: t.blob,
                         content: run.text.content.clone(),
                         scroll,
                         elapsed: t.scroll_phase,
@@ -43,13 +53,17 @@ impl Content {
         });
     }
 
-    pub fn resume_scroll(&mut self, dock_bar: bool) {
+    // 全屏期间各锚点可分别恢复。先按本轮可见目标交还进度，未露出的记录继续保留。
+    pub(super) fn resume_visible_scroll(&mut self, bodies: &[Body]) {
         if self.paused_scroll.is_empty() {
             return;
         }
         for t in &mut self.tracks {
             if t.live
                 && let Paint::Text(run) = &t.item.paint
+                && bodies
+                    .iter()
+                    .any(|b| b.id == t.blob && b.hidden.target > 0.)
                 && let Some(saved) = self
                     .paused_scroll
                     .remove(&(t.owner.clone(), t.item.id.clone()))
@@ -61,10 +75,11 @@ impl Content {
                 t.text_offset = None;
             }
         }
-        // 全屏结束时 Dock 可能仍是黑条，等它真正露出后再丢弃未匹配的记录。
-        if !dock_bar {
-            self.paused_scroll.clear();
-        }
+    }
+
+    pub fn resume_scroll(&mut self, bar: impl Fn(BlobId) -> bool) {
+        // 已恢复的锚点丢弃未匹配的旧记录，仍收成黑条的胶囊继续保留阅读进度。
+        self.paused_scroll.retain(|_, saved| bar(saved.blob));
     }
 }
 

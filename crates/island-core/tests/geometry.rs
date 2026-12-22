@@ -727,7 +727,7 @@ fn a_dock_expansion_and_concurrent_flights_partition_anchors_before_drag_targets
     );
     h.handle(Input::Command(HostCommand::Alert(Box::new(
         island_core::activity::AlertSnapshot::new(
-            ActivityId::new("qa", "banner"),
+            ActivityId::new("dock-only", "banner"),
             ActivityViews::default(),
         ),
     ))));

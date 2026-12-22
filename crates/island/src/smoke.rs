@@ -90,6 +90,16 @@ impl DemoFrame<'_> {
             .iter()
             .find(|b| matches!(b.id, BlobId::Anchor(Anchor::Detached(_))))
     }
+    fn download_anchor(&self) -> Result<&SceneBlob, Error> {
+        // 横排 peek 会占据首单元，按实际成员确认 download 所在的锚点。
+        self.detached()
+            .filter(|b| {
+                self.stage()
+                    .segments(&b.id)
+                    .any(|s| matches!(s.owner, Owner::Activity(id) if id.id.as_ref() == "download"))
+            })
+            .ok_or(Error::Check("missing download Detached Blob"))
+    }
     fn landing(&self) -> Point {
         let v = self.viewport();
         let dock = v.dock();
@@ -530,11 +540,17 @@ impl DesktopProbe for Probe {
                 s.button("charging")?;
                 Peek
             }
-            Peek if settled && s.owner() == Some("charging") => {
+            Peek if settled && s.segment("charging").is_ok() => {
+                let anchor = s.download_anchor()?;
+                if !matches!(&anchor.owner, Some(Owner::Alert(id)) if id.id.as_ref() == "charging")
+                    || s.owner() == Some("charging")
+                {
+                    return Err(Error::Check("charging peek did not follow download"));
+                }
                 self.capture("Peek", &s)?;
                 AfterPeek
             }
-            AfterPeek if settled && s.owner() != Some("charging") && s.expanded().is_none() => {
+            AfterPeek if settled && s.segment("charging").is_err() && s.expanded().is_none() => {
                 if let Ok(p) = s.center("level") {
                     s.click(p)?;
                     BannerConsole
@@ -548,6 +564,10 @@ impl DesktopProbe for Probe {
                 Banner
             }
             Banner if settled && active("low") => {
+                let b = s.expanded().expect("low has expansion");
+                if b.id.anchor() != s.download_anchor()?.id.anchor() {
+                    return Err(Error::Check("low banner did not follow download"));
+                }
                 self.capture("Expanded-S", &s)?;
                 s.button("dismiss")?;
                 FullscreenConsole
@@ -578,8 +598,10 @@ impl DesktopProbe for Probe {
             Prominent if settled && active("critical") => {
                 let p = self.save("Prominent-XL", &s)?;
                 let b = s.expanded().expect("critical has expansion");
+                // 全屏只允许 download 锚点及其展开体穿透，Dock 仍须隐藏。
                 if !s.stage().arbiter().hidden()
-                    || s.detached().is_some()
+                    || b.id.anchor() != s.download_anchor()?.id.anchor()
+                    || s.stage().frame().blobs.len() != 2
                     || (b.contour.blob.height - 260.).abs() > 0.05
                 {
                     return Err(Error::Check("fullscreen prominent exception"));

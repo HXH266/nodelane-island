@@ -41,10 +41,15 @@ impl<M: TextMeasurer> Stage<M> {
         &self,
         targets: &[Target],
         open_at: Option<(BlobId, Point)>,
-    ) -> Option<u8> {
-        let expanded = targets
+    ) -> HashMap<BlobId, u8> {
+        targets
             .iter()
-            .find(|t| matches!(t.id, BlobId::Expanded(_)))?;
+            .filter(|t| matches!(t.id, BlobId::Expanded(_)))
+            .filter_map(|t| Some((t.id, self.initial_page(t, open_at)?)))
+            .collect()
+    }
+
+    fn initial_page(&self, expanded: &Target, open_at: Option<(BlobId, Point)>) -> Option<u8> {
         let segment = expanded.segments.first()?;
         let pager = segment.layout.pager.as_ref()?;
         let Owner::Activity(id) = &segment.owner else {
@@ -60,6 +65,7 @@ impl<M: TextMeasurer> Stage<M> {
         };
         // 键盘展开、未命中或目标页已移除时，都从插件指定的页开始。
         if let Some((blob, point)) = open_at
+            && blob.anchor().parent() == *expanded.id.anchor()
             && let Some(key) = self.compact_page(&segment.owner, open_from, blob, point)
             && let Some(index) = pager
                 .pages
@@ -112,41 +118,47 @@ impl<M: TextMeasurer> Stage<M> {
         page
     }
 
-    pub(super) fn has_pages(&self) -> bool {
-        self.content.pager.as_ref().is_some_and(|p| p.last() > 0)
+    pub(super) fn has_pages(&self, blob: BlobId) -> bool {
+        self.content.pager(blob).is_some_and(|p| p.last() > 0)
+    }
+
+    pub(super) fn page_drag_blob(&self) -> Option<BlobId> {
+        self.scroll_drag.map(|(blob, ..)| blob).or_else(|| {
+            self.content
+                .pagers
+                .iter()
+                .find(|p| p.drag_origin.is_some())
+                .map(|p| p.blob)
+        })
     }
 
     pub(super) fn turning_page(&self) -> bool {
-        self.scroll_drag.is_some()
-            || self
-                .content
-                .pager
-                .as_ref()
-                .is_some_and(|p| p.drag_origin.is_some())
+        self.page_drag_blob().is_some()
     }
 
     pub(super) fn reset_page_input(&mut self) {
+        while let Some(blob) = self.content.changed_pages.pop() {
+            self.reset_page_input_at(blob);
+        }
+    }
+
+    fn reset_page_input_at(&mut self, blob: BlobId) {
         // 起拖前的按压和半格滚轮也属于旧页面，不能留给重排后的内容。
         if self
             .button_press
             .as_ref()
-            .is_some_and(|p| matches!(p.hit.blob, BlobId::Expanded(_)))
+            .is_some_and(|p| p.hit.blob == blob)
         {
             self.cancel_button();
         }
-        self.pressed
-            .take_if(|p| matches!(p.hit.blob, BlobId::Expanded(_)));
-        if self
-            .hover
-            .as_ref()
-            .is_some_and(|h| matches!(h.blob, BlobId::Expanded(_)))
-        {
+        self.pressed.take_if(|p| p.hit.blob == blob);
+        if self.hover.as_ref().is_some_and(|h| h.blob == blob) {
             self.wheel_delta = 0;
         }
     }
 
-    fn select_page(&mut self, index: u8, committed: bool) {
-        let page = self.content.pager.as_mut().expect("翻页时分页器存在");
+    fn select_page(&mut self, blob: BlobId, index: u8, committed: bool) {
+        let page = self.content.pager_mut(blob).expect("翻页时分页器存在");
         // 同页松手也要吸附回原位；只在用户改变目标页时通知，不跟随动画或快照刷新。
         page.position.target = f32::from(index);
         let previous = std::mem::replace(&mut page.index, index);
@@ -172,8 +184,8 @@ impl<M: TextMeasurer> Stage<M> {
         }
     }
 
-    pub(super) fn turn_page(&mut self, forward: bool) {
-        let Some(page) = &mut self.content.pager else {
+    pub(super) fn turn_page(&mut self, blob: BlobId, forward: bool) {
+        let Some(page) = self.content.pager_mut(blob) else {
             return;
         };
         if page.last() == 0 {
@@ -189,20 +201,33 @@ impl<M: TextMeasurer> Stage<M> {
             let speed = if forward { 3. } else { -3. };
             page.position = Spring::with_velocity(page.position.value, page.position.target, speed);
         }
-        self.select_page(next, true);
-        self.cancel_button();
+        self.select_page(blob, next, true);
+        if self
+            .button_press
+            .as_ref()
+            .is_some_and(|p| p.hit.blob == blob)
+        {
+            self.cancel_button();
+        }
         self.reconcile_interaction();
     }
 
     pub(super) fn begin_page_drag(&mut self, origin: Point, point: Point) {
-        if !self.has_pages() {
+        // 捕获归按下时的展开体；即使拖进另一展开体也不改变目标。
+        let Some(blob) = self.pressed.as_ref().map(|p| p.hit.blob) else {
+            return;
+        };
+        if let Some(page) = self.content.pager_mut(blob).filter(|p| p.last() > 0) {
+            // 打断未结束的滚轮或吸附动效时，从手指碰到的实时位置接续。
+            page.drag_origin = Some((origin.y, page.position.value));
+        } else {
             let Some((offset, limit)) = self.scroll_at(origin) else {
                 return;
             };
-            if limit == 0. {
+            if limit == 0. || self.frame.hit(origin).is_none_or(|b| b.id != blob) {
                 return;
             }
-            self.scroll_drag = Some((origin.y, offset));
+            self.scroll_drag = Some((blob, origin.y, offset));
         }
         // 横向滑块已在按下时独占指针。纵向起拖接管普通按压，松手不能误点按钮。
         self.pressed = None;
@@ -210,21 +235,20 @@ impl<M: TextMeasurer> Stage<M> {
         self.hover_at = None;
         self.hold_reading();
         self.dirty |= self.navigating();
-        if let Some(page) = &mut self.content.pager {
-            // 打断未结束的滚轮或吸附动效时，从手指碰到的实时位置接续。
-            page.drag_origin = Some((origin.y, page.position.value));
-        }
         self.drag_page(point);
     }
 
     fn drag_page(&mut self, point: Point) {
         self.cursor = Some(point);
-        if let Some((origin, start)) = self.scroll_drag {
-            self.scroll_to(start + origin - point.y);
+        if let Some((blob, origin, start)) = self.scroll_drag {
+            self.scroll_to(blob, start + origin - point.y);
             return;
         }
-        if let Some(page) = &mut self.content.pager
-            && let Some((y, start)) = page.drag_origin
+        if let Some(((y, start), page)) = self
+            .content
+            .pagers
+            .iter_mut()
+            .find_map(|p| Some((p.drag_origin?, p)))
         {
             let offset = ((y - point.y) / page.travel()).clamp(-1., 1.);
             let wanted = start + offset;
@@ -236,21 +260,23 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn finish_page_drag(&mut self, release: Option<Point>) {
-        if let Some((_, start)) = self.scroll_drag {
+        if let Some((blob, _, start)) = self.scroll_drag {
             if let Some(point) = release {
                 self.drag_page(point);
             } else {
-                self.scroll_to(start);
+                self.scroll_to(blob, start);
             }
             self.scroll_drag = None;
             self.resume_pointer();
             self.feedback();
             return;
         }
-        let Some(page) = &mut self.content.pager else {
-            return;
-        };
-        let Some((origin, start)) = page.drag_origin.take() else {
+        let Some(((origin, start), page)) = self
+            .content
+            .pagers
+            .iter_mut()
+            .find_map(|p| Some((p.drag_origin.take()?, p)))
+        else {
             return;
         };
         // 接管连续翻页时，以手指抓住的页为基准，不能再从原本排在远处的目标加减。
@@ -264,7 +290,8 @@ impl<M: TextMeasurer> Stage<M> {
         }
         // 取消仍吸附到起拖时最近的页，不提交新通知。
         let next = index.clamp(0., f32::from(page.last())) as u8;
-        self.select_page(next, release.is_some());
+        let blob = page.blob;
+        self.select_page(blob, next, release.is_some());
         // 拖回原位时弹簧可能已静止，仍需重绘刚恢复的焦点环。
         self.dirty |= self.navigating();
         self.reconcile_interaction();
@@ -273,18 +300,23 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn page_input(&mut self, input: &Input) -> bool {
-        if let Input::Reload(plugin) = input
-            && (self
+        if let Input::Reload(plugin) = input {
+            // 重载宽限期仍显示旧内容，立即放弃该插件的手势，别处的阅读可继续。
+            let blobs: Vec<_> = self
                 .content
-                .pager
-                .as_ref()
-                .is_some_and(|p| matches!(&p.owner, Owner::Activity(id) if &id.plugin == plugin))
-                || self.content.scroll().is_some_and(
-                    |s| matches!(&s.owner, Owner::Activity(id) if &id.plugin == plugin),
-                ))
-        {
-            self.reset_page_input();
-            self.finish_page_drag(None);
+                .pagers
+                .iter()
+                .map(|p| (p.blob, &p.owner))
+                .chain(self.content.scrolls().map(|s| (s.blob, &s.owner)))
+                .filter(|(_, owner)| matches!(owner, Owner::Activity(id) if &id.plugin == plugin))
+                .map(|(blob, _)| blob)
+                .collect();
+            for blob in blobs {
+                self.reset_page_input_at(blob);
+                if self.page_drag_blob() == Some(blob) {
+                    self.finish_page_drag(None);
+                }
+            }
             return false;
         }
         if !self.turning_page() {

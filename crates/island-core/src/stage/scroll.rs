@@ -2,7 +2,7 @@ use super::*;
 use crate::{content::Track, layout::ScrollRun, view::ScrollStyle};
 use std::ops::Range;
 
-/// 只保留另一篇正文的阅读起点，切换或关闭不需要留存原文。
+/// 每个展开体只保留另一篇正文的阅读起点，不留存原文。
 pub(super) struct Bookmark {
     owner: Owner,
     generation: u64,
@@ -46,7 +46,7 @@ impl Track {
         run
     }
 
-    pub(super) fn bookmark(&self) -> Bookmark {
+    fn bookmark(&self) -> Bookmark {
         Bookmark {
             owner: self.owner.clone(),
             generation: self.item.path.generation,
@@ -79,15 +79,15 @@ impl Track {
 
 impl<M: TextMeasurer> Stage<M> {
     // 排队恢复时正文轨道尚未生成，先从目标布局锁定文档及代次，实际获焦仍须通过实时命中。
-    pub(super) fn autofocus(&mut self) -> Option<Hit> {
-        let owner = self.arbiter.decision().expanded.clone()?;
+    pub(super) fn autofocus(&mut self, anchor: Anchor) -> Option<Hit> {
+        let anchor = anchor.parent();
+        let owner = self.arbiter.decision().expanded(anchor)?.clone();
         let Owner::Activity(id) = &owner else {
             return None;
         };
         if !self.arbiter.activity_live(id) {
             return None;
         }
-        let anchor = self.anchor_for(id)?;
         let size = self.arbiter.activity(id)?.views.expanded.size;
         let layout = self.layout(&owner, Form::Expanded(size), None);
         let item = layout
@@ -133,7 +133,11 @@ impl<M: TextMeasurer> Stage<M> {
             return None;
         }
         // 显式唤出的临时岛首帧就要接字；编辑框随轮廓淡入，指针仍按实际热区命中。
-        let reserved = self.editing() || self.is_transient() && self.pending_editor.is_some();
+        let reserved = self
+            .editor
+            .as_ref()
+            .is_some_and(|(active, _)| active == hit)
+            || self.is_transient() && self.pending_editor.as_ref() == Some(hit);
         let mut result = None;
         self.content
             .visit(self.body(&hit.blob)?, self.reduced, true, |cmd| {
@@ -157,13 +161,37 @@ impl<M: TextMeasurer> Stage<M> {
         }
     }
 
-    pub(super) fn sync_scroll(&mut self, mut old: Option<Bookmark>) {
-        let pending = self.pending_scroll.take();
-        let Some(s) = self.content.scroll() else {
-            self.scroll_drag = None;
-            self.bookmark = None;
-            return;
-        };
+    pub(super) fn clear_pending_scroll(&mut self) {
+        self.pending_scroll.clear();
+    }
+
+    pub(super) fn clear_scroll(&mut self) {
+        self.scroll_drag = None;
+        self.bookmark.clear();
+        self.clear_pending_scroll();
+    }
+
+    pub(super) fn scroll_bookmarks(&self) -> HashMap<BlobId, Bookmark> {
+        self.content
+            .scrolls()
+            .map(|s| (s.blob, s.bookmark()))
+            .collect()
+    }
+
+    pub(super) fn sync_scroll(&mut self, mut previous: HashMap<BlobId, Bookmark>) {
+        // 关闭或被抢占只清理该展开体；复用同一 Blob 的新主人还要逐项核对发布身份。
+        let blobs: Vec<_> = self.content.scrolls().map(|s| s.blob).collect();
+        self.scroll_drag.take_if(|(blob, ..)| !blobs.contains(blob));
+        self.bookmark.retain(|blob, _| blobs.contains(blob));
+        self.pending_scroll.retain(|blob, _| blobs.contains(blob));
+        for blob in blobs {
+            self.sync_document(blob, previous.remove(&blob));
+        }
+    }
+
+    fn sync_document(&mut self, blob: BlobId, mut old: Option<Bookmark>) {
+        let pending = self.pending_scroll.remove(&blob);
+        let s = self.content.scroll_in(blob).expect("正文轨道来自当前布局");
         // 连续切换或重排时保留原文位置，不能把临时显示的首屏存成书签。
         if let Some(b) = &mut old
             && let Some(anchor @ Target::Anchor { .. }) = pending.as_ref().map(|p| p.target)
@@ -173,28 +201,32 @@ impl<M: TextMeasurer> Stage<M> {
         let mark = match old {
             Some(mark) if s.same_publication(&mark) && mark.node == s.item.id => {
                 // 标题刷新和尾部追加不能打断尚未完成的跳转或书签恢复。
-                self.pending_scroll = pending.filter(|p| {
+                if let Some(pending) = pending.filter(|p| {
                     matches!(p.target, Target::Offset(_))
                         && p.width == s.item.rect.width
                         && p.style == s.run().style
                         && s.run().content.starts_with(&*p.content)
-                });
+                }) {
+                    self.pending_scroll.insert(blob, pending);
+                }
                 Some(mark)
             }
             previous => {
-                self.scroll_drag = None;
+                self.scroll_drag.take_if(|(id, ..)| *id == blob);
                 let mark = self
                     .bookmark
-                    .take()
+                    .remove(&blob)
                     .filter(|b| s.same_publication(b) && s.item.id == b.node);
-                self.bookmark = previous.filter(|b| s.same_publication(b));
+                if let Some(previous) = previous.filter(|b| s.same_publication(b)) {
+                    self.bookmark.insert(blob, previous);
+                }
                 // 视口可以复用，但精排新文档时不能拿上一篇的行号校正偏移。
                 s.scroll_y = 0.;
                 s.progress.snap(0.);
                 mark
             }
         };
-        self.position_scroll(mark.map_or(Target::Offset(0.), |b| b.target), true);
+        self.position_scroll(blob, mark.map_or(Target::Offset(0.), |b| b.target), true);
     }
 
     pub(super) fn scroll_at(&self, point: Point) -> Option<(f32, f32)> {
@@ -215,8 +247,8 @@ impl<M: TextMeasurer> Stage<M> {
         hit
     }
 
-    pub(super) fn scroll_by(&mut self, lines: f32, page: bool) {
-        let Some(s) = self.content.scroll() else {
+    pub(super) fn scroll_by(&mut self, blob: BlobId, lines: f32, page: bool) {
+        let Some(s) = self.content.scroll_in(blob) else {
             return;
         };
         let line = s.run().style.line_height();
@@ -225,23 +257,25 @@ impl<M: TextMeasurer> Stage<M> {
         } else {
             line
         };
-        let base = match self.pending_scroll.as_ref().map(|p| p.target) {
+        let base = match self.pending_scroll.get(&blob).map(|p| p.target) {
             Some(Target::Offset(y)) if (y - s.scroll_y) * lines > 0. => y,
             _ => s.scroll_y,
         };
         let y = base + lines * step;
-        self.scroll_to(y);
+        self.scroll_to(blob, y);
     }
 
-    pub(super) fn scroll_to(&mut self, y: f32) {
-        self.pending_scroll = None;
-        self.position_scroll(Target::Offset(y), false);
+    pub(super) fn scroll_to(&mut self, blob: BlobId, y: f32) {
+        self.pending_scroll.remove(&blob);
+        self.position_scroll(blob, Target::Offset(y), false);
     }
 
-    pub(super) fn position_scroll(&mut self, mut target: Target, sync: bool) {
-        let Some(s) = self.content.scroll() else {
+    pub(super) fn position_scroll(&mut self, blob: BlobId, mut target: Target, sync: bool) {
+        let Some(s) = self.content.scroll_in(blob) else {
             return;
         };
+        let drag = self.scroll_drag.as_mut().filter(|(id, ..)| *id == blob);
+        let dragging = drag.is_some();
         let rect = s.item.rect;
         let run = s.run();
         let line = run.style.line_height();
@@ -262,7 +296,7 @@ impl<M: TextMeasurer> Stage<M> {
             s.scroll_y += change;
             if let Target::Offset(v) = &mut target {
                 *v += change;
-                if let Some((_, start)) = &mut self.scroll_drag {
+                if let Some((_, _, start)) = drag {
                     *start += change;
                 }
             }
@@ -271,26 +305,28 @@ impl<M: TextMeasurer> Stage<M> {
                 .clamp(0., s.run().max_scroll(rect.height));
             // 无换行的巨段只能从上一条真实行首续排。远跳时让出消息泵，保留已读区域。
             if pending && y + rect.height > range.end as f32 * line {
-                self.pending_scroll = Some(Pending {
-                    target,
-                    width: rect.width,
-                    style: s.run().style.clone(),
-                    content: s.run().content.clone(),
-                });
+                self.pending_scroll.insert(
+                    blob,
+                    Pending {
+                        target,
+                        width: rect.width,
+                        style: s.run().style.clone(),
+                        content: s.run().content.clone(),
+                    },
+                );
                 if !sync {
                     return;
                 }
                 y = range.start as f32 * line;
             }
         }
-        if !sync && s.scroll_y == y && (self.scroll_drag.is_none() || s.progress.is_settled()) {
+        if !sync && s.scroll_y == y && (!dragging || s.progress.is_settled()) {
             return;
         }
         let offset = s.scroll_y + s.progress.value - y;
         let moved = s.scroll_y != y;
         s.scroll_y = y;
-        if self.reduced || self.scroll_drag.is_some() || offset.abs() > rect.height || sync && moved
-        {
+        if self.reduced || dragging || offset.abs() > rect.height || sync && moved {
             s.progress.snap(0.);
         } else {
             s.progress.value = offset;
@@ -300,7 +336,6 @@ impl<M: TextMeasurer> Stage<M> {
         if sync {
             return;
         }
-        let blob = s.blob;
         self.invalidate_scroll(blob);
     }
 

@@ -240,8 +240,8 @@ fn peek_and_expanded_alerts_offer_their_own_channel_and_hold_banner_reading() {
     h.input(Input::Leave);
     h.ticks(144 * 5);
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Alert(id("banner")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("banner")))
     );
     assert_eq!(h.stage.next_deadline(), None);
     h.input(Input::Key(Key::Down));
@@ -297,7 +297,7 @@ fn detached_menu_returns_all_saved_members_through_the_merge_flight_once() {
     );
     assert_eq!(h.anchor("a"), Anchor::Dock);
     assert_eq!(h.anchor("b"), Anchor::Dock);
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
     h.tick();
     let flying = h.blob(&BlobId::Anchor(anchor));
     assert!(!flying.interactive);
@@ -338,19 +338,19 @@ fn menu_preserves_expansion_and_consumes_press_cancel_and_outside_click() {
     h.ticks(144 * 4);
     assert_eq!(h.stage.collapse_deadline(), None);
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Activity(id("reader")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Activity(id("reader")))
     );
     let anchor = h.center(Anchor::Dock);
     h.click(anchor);
     assert!(!h.stage.menu_open());
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Activity(id("reader")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Activity(id("reader")))
     );
     open_at(&mut h, expanded);
     h.input(Input::OutsideDown);
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
     assert!(h.stage.menu().is_none());
     h.ticks(180);
     assert_eq!(h.stage.next_deadline(), None);
@@ -404,7 +404,7 @@ fn navigation_cannot_steal_a_right_drag_or_its_release() {
         for key in [Key::ContextMenu, Key::Preferences, Key::Enter] {
             h.input(Input::Key(key));
             assert!(h.stage.navigating() && !h.stage.menu_open());
-            assert!(h.stage.arbiter().decision().expanded.is_none());
+            assert!(!h.stage.arbiter().decision().any_expanded());
         }
         h.input(if lose_capture {
             Input::CaptureLost
@@ -463,15 +463,15 @@ fn keyboard_cycles_visible_segments_across_dock_and_detached_and_refocuses_after
         h.input(Input::Key(Key::Tab));
         h.input(Input::Key(Key::Space));
         assert_eq!(
-            h.stage.arbiter().decision().expanded,
-            Some(Owner::Activity(id("parked")))
+            h.stage.arbiter().decision().expanded(h.anchor("parked")),
+            Some(&Owner::Activity(id("parked")))
         );
         h.input(Input::Leave);
         h.ticks(240);
         assert_eq!(h.stage.collapse_deadline(), None);
         assert_eq!(h.stage.next_deadline(), None);
         h.input(Input::EndNavigation);
-        assert!(h.stage.focus_ring().is_none() && h.stage.arbiter().decision().expanded.is_none());
+        assert!(h.stage.focus_ring().is_none() && !h.stage.arbiter().decision().any_expanded());
         h.ticks(240);
         assert_eq!(h.ticks(144 * 600), 0);
         assert_eq!(h.stage.next_deadline(), None);
@@ -516,8 +516,8 @@ fn expanded_navigation_uses_layout_order_and_latest_button_path_through_updates(
     h.input(Input::BeginNavigation);
     h.input(Input::Key(Key::Enter));
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Activity(id("reader")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Activity(id("reader")))
     );
     assert!(h.stage.focus_ring().is_some());
     h.ticks(180);
@@ -564,7 +564,7 @@ fn expanded_navigation_uses_layout_order_and_latest_button_path_through_updates(
     h.input(Input::KeyUp(Key::Enter));
     assert!(!h.stage.menu_open() && !h.stage.navigating());
     assert!(h.stage.focus_ring().is_none());
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
     assert!(h.stage.drain_events().next().is_none());
     h.input(Input::BeginNavigation);
     h.input(Input::Key(Key::ContextMenu));
@@ -605,7 +605,7 @@ fn an_existing_expansion_starts_at_its_first_button_and_idle_activation_reveals_
         [Owner::Activity(id("manual"))]
     );
     h.ticks(180);
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
     h.input(Input::Key(Key::Escape));
     h.click(h.center(Anchor::Dock));
     h.ticks(180);
@@ -615,7 +615,7 @@ fn an_existing_expansion_starts_at_its_first_button_and_idle_activation_reveals_
     h.input(Input::Key(Key::ContextMenu));
     h.input(Input::OutsideDown);
     assert!(!h.stage.navigating() && !h.stage.menu_open());
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
     h.input(Input::Command(HostCommand::End(id("manual"))));
     h.input(Input::Hidden(true));
     h.input(Input::BeginNavigation);
@@ -625,25 +625,41 @@ fn an_existing_expansion_starts_at_its_first_button_and_idle_activation_reveals_
 #[test]
 fn returning_a_saved_group_during_a_tear_finishes_both_blobs_without_reparking_on_capture_loss() {
     let mut h = Host::new(false);
+    h.input(with_peek(PluginPolicy::default()));
     h.input(Input::Restore(DetachedGroup {
         members: ["one", "two"].map(id).into(),
         placement: Placement::clamped(0.25, 0.5),
     }));
-    for name in ["one", "two"] {
-        h.upsert(snapshot(name, 1));
-    }
+    h.upsert(snapshot("one", 2));
+    h.upsert(snapshot("two", 1));
     h.ticks(240);
     let Anchor::Detached(group) = h.anchor("one") else {
         panic!("saved group")
     };
+    // 与低优先级活动同名的 peek 应随高优先级单元撕出，松手前归位也不重算期限。
+    let peek = Owner::Alert(id("two"));
+    let due = h.now + island_core::activity::PEEK_DURATION;
+    h.input(alert("two", "brief"));
+    h.ticks(72);
+    assert_eq!(
+        h.stage.arbiter().decision().peek(h.anchor("one")),
+        Some(&peek)
+    );
     let s = h.segment_center("one");
     h.input(left_down(s));
     h.input(Input::Move(Point::new(s.x, s.y + 80.)));
     assert!(h.stage.capturing());
     assert_ne!(h.anchor("one"), h.anchor("two"));
+    assert_eq!(
+        h.stage.arbiter().decision().peek(h.anchor("one")),
+        Some(&peek)
+    );
+    assert_eq!(h.stage.arbiter().decision().peek(h.anchor("two")), None);
     h.input(Input::ReturnToDock(group));
     assert!(!h.stage.capturing());
     h.input(Input::CaptureLost);
+    assert_eq!(h.stage.arbiter().decision().peek(Anchor::Dock), Some(&peek));
+    assert_eq!(h.stage.arbiter().next_deadline(), Some(due));
     h.ticks(240);
     assert_eq!(h.detached().count(), 0);
     assert_eq!(
@@ -652,7 +668,10 @@ fn returning_a_saved_group_during_a_tear_finishes_both_blobs_without_reparking_o
     );
     assert_eq!(
         h.stage.drain_events().collect::<Vec<_>>(),
-        [StageEvent::Placements(vec![])]
+        [
+            StageEvent::Placements(vec![]),
+            StageEvent::AlertEnded(id("two"), 0, AlertEndReason::Timeout),
+        ]
     );
 }
 
@@ -715,8 +734,8 @@ fn host_diagnostic_banner_anchor_and_button_offer_only_host_preferences() {
         assert!(h.stage.can_navigate());
         assert!(h.stage.menu_open() && !h.stage.navigating());
         assert_eq!(
-            h.stage.arbiter().decision().expanded,
-            Some(Owner::Alert(diagnostic.clone()))
+            h.stage.arbiter().decision().expanded(Anchor::Dock),
+            Some(&Owner::Alert(diagnostic.clone()))
         );
         assert_eq!(h.stage.next_deadline(), deadline);
         assert!(h.stage.drain_events().next().is_none());

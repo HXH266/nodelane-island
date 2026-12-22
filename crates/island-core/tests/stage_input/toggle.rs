@@ -266,7 +266,7 @@ fn toggle_discards_a_cancelled_press_and_does_not_dismiss_the_alert() {
     h.click(p);
     request(&mut h, false);
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Alert(id("banner")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("banner")))
     );
 }

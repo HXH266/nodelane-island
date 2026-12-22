@@ -121,26 +121,31 @@ impl<M: TextMeasurer> Stage<M> {
                 self.hover = None;
                 self.hover_at = None;
                 self.dwell = None;
-                self.collapse_at = None;
+                self.awaiting_pointer.clear();
+                self.collapse_at.clear();
+                self.wheel_delta = 0;
+                self.wheel_deadlines.clear();
                 self.pressed = None;
             }
             self.arbiter.set_visibility(visibility, self.now);
-            // 隐藏时 Dock 没有单元，换边只能按保底吸附区避让。恢复时按实际宽度重算。
-            if visibility == Visibility::Visible && !self.placements.is_empty() {
+            // 完全隐藏时只留保底吸附区；穿透或恢复时按各锚点的实际单元重排。
+            if !self.concealed() && !self.placements.is_empty() {
                 self.update_parking();
             }
         }
         // 前台应用切入最大化时直接收成黑条，唤出后沿用移出计时。
-        let bar = self.dock_bar && self.can_hide_dock()
+        let bar = self.dock_hide.is_bar() && self.can_hide_dock()
             || self.foreground_effect(self.foreground) == Foreground::Maximized
-                && self.dock_can_switch();
-        if bar != self.dock_bar {
-            self.dock_bar = bar;
-            self.dock_hide_at = None;
-            self.dock_exit_point = None;
+                && !self.holds_capsule(Anchor::Dock);
+        if bar != self.dock_hide.is_bar() {
+            self.dock_hide = if bar {
+                AutoHide::Bar(None)
+            } else {
+                AutoHide::Visible
+            };
         } else if !changed {
             // 唤出期间还原窗口无需重排，但要撤销离开计时。
-            self.schedule_dock();
+            self.schedule_auto_hide();
             return;
         }
         self.sync(None);

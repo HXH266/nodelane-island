@@ -67,7 +67,7 @@ impl<M: TextMeasurer> Stage<M> {
     pub(super) fn anchor_taskbar(&self, anchor: Anchor) -> Option<(DockPosition, Rect)> {
         match anchor {
             Anchor::Dock => Some((self.dock_position, self.taskbar_slot()?)),
-            Anchor::More(_) => None,
+            Anchor::More(..) => None,
             Anchor::Detached(id) => self.parks.get(&id)?.slot,
         }
     }
@@ -158,7 +158,7 @@ impl<M: TextMeasurer> Stage<M> {
     pub(super) fn dock_rect(&self, size: Size) -> Rect {
         let viewport = self.anchor_viewport(Anchor::Dock);
         let Some(slot) = self.taskbar_slot().filter(|r| size.width <= r.width) else {
-            if !self.dock_bar
+            if !self.dock_hide.is_bar()
                 && self.dock_drag.is_none()
                 && let Some(p) = self.avoidance.destination
             {
@@ -183,7 +183,7 @@ impl<M: TextMeasurer> Stage<M> {
     pub(super) fn edge(&self, anchor: Anchor) -> Option<DockEdge> {
         match anchor {
             Anchor::Dock => Some(self.dock_position.edge()),
-            Anchor::More(_) => None,
+            Anchor::More(..) => None,
             Anchor::Detached(id) => match &self.drag {
                 Some(d) if d.id == id => d.edge,
                 _ => self.saved_group(id)?.placement.edge,
@@ -203,7 +203,7 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn anchor_viewport(&self, anchor: Anchor) -> Viewport {
-        let Anchor::Detached(id) = anchor else {
+        let Anchor::Detached(id) = anchor.parent() else {
             return self
                 .dock_drag
                 .as_ref()
@@ -249,11 +249,6 @@ impl<M: TextMeasurer> Stage<M> {
             self.publish_placements();
             return;
         }
-        if matches!(&self.arbiter.decision().expanded, Some(Owner::Activity(id)) if members.contains(id))
-        {
-            self.arbiter.close(self.now);
-            self.stationary_click = None;
-        }
         // 尚未松手的撕出单元仍在原 Placement 中，归位时连同其临时 Blob 一起接回。
         if let Some(drag) = self
             .drag
@@ -272,11 +267,10 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn merge_group(&mut self, id: GroupId, target: Anchor) {
-        // 归位即唤出并重新计时。异屏归位没有合体飞行，按需单元也要在归还前可见。
-        if target == Anchor::Dock {
-            self.dock_bar = false;
-            self.dock_hide_at = None;
-        }
+        self.stationary_click
+            .take_if(|(blob, _)| blob.moves_with(Anchor::Detached(id)));
+        // 合体即唤出目标并重新计时；异屏归位即使没有合体飞行也要露出按需单元。
+        self.wake_anchor(target);
         let into_taskbar = self.anchor_taskbar(target).is_some();
         let Some(body) = self.bodies.iter_mut().find(|b| {
             b.id == BlobId::Anchor(Anchor::Detached(id)) && b.presence != Presence::Retiring
@@ -318,6 +312,9 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn publish_placements(&mut self) {
+        // 每次都是完整快照，宿主排空本批事件前只需保存最后一次。
+        self.events
+            .retain(|e| !matches!(e, StageEvent::Placements(_)));
         self.events.push(StageEvent::Placements(
             self.placements.iter().map(|(_, g)| g.clone()).collect(),
         ));
@@ -378,7 +375,6 @@ impl<M: TextMeasurer> Stage<M> {
     pub(super) fn update_parking(&mut self) {
         for park in self.parks.values_mut() {
             park.members.clear();
-            park.slot = None;
         }
         if let Some(d) = &self.drag {
             let p = self.parks.get_mut(&d.id).expect("拖动中的胶囊");
@@ -392,12 +388,8 @@ impl<M: TextMeasurer> Stage<M> {
                 self.drag = None;
             }
         }
-        // 原屏原侧预览保留顺位，换侧或新拖入的胶囊排到已停放的分组之后。
-        let mut preview = self.taskbar_preview();
-        let mut groups = Vec::new();
         for &(key, ref group) in &self.placements {
-            if preview == Some((key, group.placement)) {
-                groups.extend(preview.take());
+            if self.drag.as_ref().is_some_and(|d| d.id == key) {
                 continue;
             }
             let mut active = group
@@ -419,44 +411,108 @@ impl<M: TextMeasurer> Stage<M> {
                 }
             });
             park.members.extend(active.cloned());
-            groups.push((key, group.placement));
         }
-        groups.extend(preview);
         self.parks.retain(|_, p| !p.members.is_empty());
-        self.arbiter
-            .set_parked(self.parks.values().flat_map(|p| &p.members));
-        self.arbiter.reconcile(self.now);
-        self.layout_parks(groups);
-        // 单元离席即失去轮换焦点，切回常驻或重新加入原组时按当前顺序显示。
-        self.focus.retain(|anchor, member| match anchor {
-            Anchor::More(_) => false,
-            Anchor::Dock => self
-                .arbiter
-                .decision()
-                .dock
-                .contains(&Owner::Activity(member.clone())),
-            Anchor::Detached(id) => self
-                .parks
-                .get(id)
-                .is_some_and(|p| p.members.contains(member)),
+        // 先试排再提交归属，避免无解的停放请求清掉 Dock 原有的展开与按需选择。
+        let measured = (!self.parks.is_empty()).then(|| {
+            let zone = self.parking_zone();
+            let peeks = self.parked_peeks();
+            self.layout_parks(zone, &peeks);
+            self.start_restores();
+            (zone, peeks)
         });
-        self.start_restores();
-        self.arbiter.reconcile(self.now);
+        self.reconcile_parks(measured);
     }
 
-    fn layout_parks(&mut self, mut groups: Vec<(GroupId, Placement)>) {
-        if groups.is_empty() {
-            return;
+    fn reconcile_parks(&mut self, mut measured: Option<(Rect, BTreeMap<GroupId, Owner>)>) {
+        loop {
+            // 候场单元已有归属，可接收快捷键；开始恢复后才承接提醒。
+            self.arbiter.set_parked(
+                self.parks
+                    .iter()
+                    .map(|(&id, p)| (id, p.members.as_slice(), p.flight != Flight::Queued)),
+            );
+            self.arbiter.reconcile(self.now);
+            if self.parks.is_empty() {
+                break;
+            }
+            // 归位可能撑宽 Dock，横排 peek 迁移也可能只改变两个脱离组的宽度。
+            let next = (self.parking_zone(), self.parked_peeks());
+            if measured.as_ref() == Some(&next) {
+                break;
+            }
+            let before = self.parks.len();
+            self.layout_parks(next.0, &next.1);
+            // 只有挤走了分组才重新仲裁，本轮不再尝试已无解的落点。
+            if self.parks.len() == before {
+                break;
+            }
+            self.start_restores();
+            measured = Some(next);
         }
-        let dock = self.owners(Anchor::Dock);
-        let zone = if dock.is_empty() {
+        // 单元离席即失去轮换焦点，切回常驻或重新加入原组时按当前顺序显示。
+        self.focus.retain(|&anchor, member| {
+            self.arbiter
+                .decision()
+                .members(anchor)
+                .contains(&Owner::Activity(member.clone()))
+        });
+    }
+
+    fn parking_zone(&mut self) -> Rect {
+        let mut dock = self.owners(Anchor::Dock);
+        dock.retain(|o| match o {
+            Owner::Activity(id) => {
+                self.arbiter.enabled(id) && !self.parks.values().any(|p| p.members.contains(id))
+            }
+            Owner::Alert(id) => self
+                .arbiter
+                .alert(id)
+                .is_some_and(|(_, level)| level == InterruptionLevel::Peek),
+            Owner::Overflow(_) => false,
+        });
+        if dock.is_empty() {
             self.idle_zone()
         } else {
             let (_, size) = self.capsule(Anchor::Dock, dock, None);
             self.dock_rect(size).outset(DROP_MARGIN)
-        };
+        }
+    }
+
+    fn parked_peeks(&self) -> BTreeMap<GroupId, Owner> {
+        self.parks
+            .keys()
+            .filter_map(|&id| {
+                let anchor = Anchor::Detached(id);
+                let owner @ Owner::Alert(alert) = self.arbiter.decision().peek(anchor)? else {
+                    return None;
+                };
+                (!self.vertical(anchor) && self.arbiter.alert(alert)?.1 == InterruptionLevel::Peek)
+                    .then(|| (id, owner.clone()))
+            })
+            .collect()
+    }
+
+    fn layout_parks(&mut self, zone: Rect, peeks: &BTreeMap<GroupId, Owner>) {
+        // 原屏原侧预览保留顺位，换侧或新拖入的胶囊排到已停放的分组之后。
+        let mut preview = self.taskbar_preview();
+        let mut groups = Vec::new();
+        for &(key, ref group) in &self.placements {
+            let Some(park) = self.parks.get(&key) else {
+                continue;
+            };
+            if park.flight != Flight::Drag {
+                groups.push((key, group.placement));
+            } else if preview == Some((key, group.placement)) {
+                groups.extend(preview.take());
+            }
+        }
+        groups.extend(preview);
         // 先认领任务栏，再让工作区避让；同侧依次排队，Dock 永远优先。
         groups.sort_by_key(|(_, p)| !p.taskbar);
+        for park in self.parks.values_mut() {
+            park.slot = None;
+        }
         let dock_slot = self.taskbar_slot();
         let mut resting = Vec::new();
         let mut changed = Vec::new();
@@ -468,8 +524,16 @@ impl<M: TextMeasurer> Stage<M> {
                 (Some(r) != dock_slot && !self.parks.values().any(|p| p.slot == Some((side, r))))
                     .then_some((side, r))
             });
-            self.parks.get_mut(&key).expect("活跃的停放分组").slot = slot;
-            let (_, size) = self.capsule(anchor, self.owners(anchor), None);
+            // 试排用新一批活跃成员，横排另计当前仍有效的 peek；布局失败后统一回退。
+            let park = self.parks.get_mut(&key).expect("活跃的停放分组");
+            park.slot = slot;
+            let owners = peeks
+                .get(&key)
+                .cloned()
+                .into_iter()
+                .chain(park.members.iter().cloned().map(Owner::Activity))
+                .collect();
+            let (_, size) = self.capsule(anchor, owners, None);
             let park = self.parks.get_mut(&key).expect("已登记停放分组");
             if let Some((side, r)) = slot {
                 park.center = side.in_slot(r, size).midpoint();
@@ -502,15 +566,14 @@ impl<M: TextMeasurer> Stage<M> {
                 park.center = center;
                 park.size = size;
                 resting.push(Rect::around(center, size));
-            } else if let Some(park) = self.parks.remove(&key) {
-                for id in park.members {
-                    self.arbiter.park(&id, false);
-                }
+            } else {
+                self.parks.remove(&key);
             }
         }
     }
 
-    fn start_restores(&mut self) {
+    fn start_restores(&mut self) -> bool {
+        let mut started = false;
         let mut restoring = self
             .parks
             .values()
@@ -527,8 +590,10 @@ impl<M: TextMeasurer> Stage<M> {
             {
                 p.flight = Flight::Restoring;
                 restoring += 1;
+                started = true;
             }
         }
+        started
     }
 
     pub(super) fn finish_flights(&mut self) {
@@ -575,8 +640,82 @@ impl<M: TextMeasurer> Stage<M> {
             }
         }
         if changed || handoff {
-            self.start_restores();
+            if self.start_restores() {
+                // 候场组已有落点；起飞时按迁移前后的 peek 复核宽度和邻组避让。
+                let measured = (self.parking_zone(), self.parked_peeks());
+                self.reconcile_parks(Some(measured));
+            }
             self.sync_content(None, handoff.then_some(self.now), None);
+        }
+    }
+}
+
+#[test]
+fn queued_group_takes_or_suppresses_its_peek_on_the_first_restoring_frame() {
+    let work = Rect::new(0., 0., 1920., 1080.);
+    let viewport = Viewport {
+        work,
+        monitor: work,
+    };
+    let now = Duration::ZERO;
+    for expanded in [false, true] {
+        let mut stage = Stage::new(viewport, true, layout::Monospace);
+        for (i, plugin) in ["a", "b", "c", "d", "e"].into_iter().enumerate() {
+            let id = ActivityId::new(plugin, "live");
+            stage.restore_group(DetachedGroup {
+                members: vec![id.clone()],
+                placement: Placement::clamped((i + 1) as f32 / 5., 0.5),
+            });
+            stage.arbiter.upsert(Box::new(ActivitySnapshot {
+                id,
+                channel: DEFAULT_ACTIVITY_CHANNEL.into(),
+                priority: 1,
+                active: false,
+                accent: None,
+                views: ActivityViews::default(),
+            }));
+        }
+        let mut policy = PluginPolicy::default();
+        policy.channels.insert(
+            DEFAULT_ALERT_CHANNEL.into(),
+            ChannelPolicy::Alert {
+                level: InterruptionLevel::Peek,
+                enabled: true,
+            },
+        );
+        stage.handle(Input::Configure("e".into(), policy), now);
+        let fifth = ActivityId::new("e", "live");
+        let anchor = stage.anchor_for(&fifth).unwrap();
+        let blob = BlobId::Anchor(anchor);
+        if expanded {
+            stage.handle(Input::OpenActivity(fifth, false), now);
+        }
+        let id = ActivityId::new("e", "peek");
+        let mut alert = AlertSnapshot::new(id.clone(), ActivityViews::default());
+        alert.revision = 17;
+        stage.handle(Input::Command(HostCommand::Alert(Box::new(alert))), now);
+        assert!(stage.body(&blob).is_none());
+        assert!(stage.arbiter.decision().peek(Anchor::Dock).is_some());
+        assert!(stage.drain_events().next().is_none());
+
+        // 让前四组同时落地；不再发输入，直接检查起飞当帧的布局和回执。
+        stage.snap_layout(None);
+        stage.advance(0., now);
+        assert!(stage.arbiter.decision().peek(Anchor::Dock).is_none());
+        let target = stage.body(&blob).unwrap().geom.target_rect();
+        if expanded {
+            assert!(stage.drain_events().eq([StageEvent::AlertEnded(
+                id,
+                17,
+                AlertEndReason::Suppressed
+            )]));
+        } else {
+            assert_eq!(
+                stage.arbiter.decision().peek(anchor),
+                Some(&Owner::Alert(id))
+            );
+            assert_eq!(target.right(), work.right() - crate::TOP_MARGIN);
+            assert!(stage.drain_events().next().is_none());
         }
     }
 }

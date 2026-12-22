@@ -604,8 +604,8 @@ fn clicking_minimal_before_hover_migrates_its_visible_view_and_preserves_its_nei
     h.input(Input::Up(at));
     h.settle();
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Activity(id(1)))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Activity(id(1)))
     );
     assert_eq!(h.kinds(), before);
     assert_eq!(h.member(1).rect.width, 0.);
@@ -805,7 +805,7 @@ fn dock_selector_combines_only_folded_and_on_demand_members_and_wheel_continues_
             .blobs
             .iter()
             .filter_map(|b| {
-                if !matches!(b.id, BlobId::Anchor(Anchor::More(_))) {
+                if !matches!(b.id, BlobId::Anchor(Anchor::More(None, _))) {
                     return None;
                 }
                 let bounds = b.contour.rect();
@@ -841,7 +841,7 @@ fn dock_selector_combines_only_folded_and_on_demand_members_and_wheel_continues_
 }
 
 #[test]
-fn selector_deduplicates_redocked_on_demand_members_and_ignores_detached_dots() {
+fn detached_dots_open_local_rows_and_redocked_on_demand_members_appear_only_once() {
     let mut h = Host::new(232.);
     for rank in 1..=6 {
         h.summon_only(rank);
@@ -855,7 +855,10 @@ fn selector_deduplicates_redocked_on_demand_members_and_ignores_detached_dots() 
         h.publish(rank, 100.);
     }
     h.settle();
-    let detached = BlobId::Anchor(h.stage.anchor_for(&id(1)).unwrap());
+    let anchor = h.stage.anchor_for(&id(1)).unwrap();
+    let Anchor::Detached(group) = anchor else {
+        panic!("应恢复脱离组");
+    };
     let click = |h: &mut Host, blob| {
         let point = h
             .stage
@@ -867,8 +870,21 @@ fn selector_deduplicates_redocked_on_demand_members_and_ignores_detached_dots() 
         h.input(Input::Down(point, Gesture::Left));
         h.input(Input::Up(point));
     };
-    click(&mut h, detached);
+    click(&mut h, BlobId::Anchor(anchor));
+    h.settle();
+    assert!(h.stage.more_open());
+    assert_eq!(h.stage.arbiter().decision().expanded(Anchor::Dock), None);
+    let first = Anchor::More(Some(group), 0);
+    let row = h.stage.segments(&BlobId::Anchor(first)).next().unwrap();
+    let (owner, point) = (row.owner.clone(), row.rect.midpoint());
+    assert_eq!(
+        h.stage.hit_test(point).unwrap().owner.as_ref(),
+        Some(&owner)
+    );
+    h.input(Input::Down(point, Gesture::Left));
+    h.input(Input::Up(point));
     assert!(!h.stage.more_open());
+    assert_eq!(h.stage.arbiter().decision().expanded(anchor), Some(&owner));
     h.input(Input::ReturnMembers(members));
     h.settle();
     assert_eq!(h.kinds(), [SegmentKind::Compact, SegmentKind::Overflow(5)]);
@@ -983,7 +999,10 @@ fn on_demand_wheel_over_a_resident_survives_hover_debounce_and_same_pixel_moves(
     );
     h.input(Input::Down(point, Gesture::Left));
     h.input(Input::Up(point));
-    assert_eq!(h.stage.arbiter().decision().expanded, Some(selected));
+    assert_eq!(
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&selected)
+    );
 }
 
 #[test]
@@ -1120,8 +1139,8 @@ fn narrow_overflow_shares_width_only_between_full_segments_and_reserves_a_minima
     h.input(Input::Viewport(v));
     h.settle();
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Activity(id(2)))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Activity(id(2)))
     );
     assert_eq!(
         h.kinds(),
@@ -1167,8 +1186,8 @@ fn closed_segments_keep_their_clickable_seam_without_adding_spacing_to_visible_e
         h.input(Input::Up(at));
         h.settle();
         assert_eq!(
-            h.stage.arbiter().decision().expanded,
-            Some(Owner::Activity(id(expanded)))
+            h.stage.arbiter().decision().expanded(Anchor::Dock),
+            Some(&Owner::Activity(id(expanded)))
         );
         let visible: Vec<_> = h
             .stage
@@ -1194,6 +1213,6 @@ fn closed_segments_keep_their_clickable_seam_without_adding_spacing_to_visible_e
         let seam = h.member(expanded).rect.midpoint();
         h.input(Input::Down(seam, Gesture::Left));
         h.input(Input::Up(seam));
-        assert!(h.stage.arbiter().decision().expanded.is_none());
+        assert!(!h.stage.arbiter().decision().any_expanded());
     }
 }

@@ -904,7 +904,7 @@ fn immediate_timeout_cannot_leave_a_stale_expanded_blob_after_pointer_reconcilia
     alert.duration = Some(Duration::ZERO);
     h.input(Input::Command(HostCommand::Alert(Box::new(alert))));
     h.settle();
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
     assert!(
         h.stage
             .frame()
@@ -2088,6 +2088,69 @@ fn an_external_migration_starts_at_the_sibling_outside_the_migrating_container()
         near(from.x, to.x);
         near(from.y, to.y);
     }
+}
+
+#[test]
+fn simultaneous_dock_and_side_peeks_blur_out_together() {
+    use island_core::{DockEdge, arbiter::PluginPolicy, stage::StageEvent};
+
+    let mut h = Host::new(false);
+    let mut policy = PluginPolicy::default();
+    policy.channels.insert(
+        DEFAULT_ALERT_CHANNEL.into(),
+        ChannelPolicy::Alert {
+            level: InterruptionLevel::Peek,
+            enabled: true,
+        },
+    );
+    h.input(Input::Configure("other".into(), policy.clone()));
+    h.input(Input::Configure("sample".into(), policy));
+    h.input(Input::Restore(DetachedGroup {
+        members: vec![ActivityId::new("sample", "parked")],
+        placement: Placement {
+            edge: Some(DockEdge::Right),
+            ..Placement::clamped(1., 0.5)
+        },
+    }));
+    h.update("parked", "1", Transition::Instant);
+    h.settle();
+    // 两个插件共用本地 ID 和渠道名，替换只作用于各自的 peek。
+    let peeks = |name: &str| ["other", "sample"].map(|plugin| ActivityId::new(plugin, name));
+    for name in ["first", "next"] {
+        for id in peeks(name) {
+            let alert = AlertSnapshot::new(
+                id,
+                ActivityViews {
+                    compact_leading: Some(View::ring(0.5, None).key("peek")),
+                    ..Default::default()
+                },
+            );
+            h.input(Input::Command(HostCommand::Alert(Box::new(alert))));
+        }
+        h.tick(100);
+    }
+    let ended = |name: &str, reason| peeks(name).map(|id| StageEvent::AlertEnded(id, 0, reason));
+    assert_eq!(
+        h.stage.drain_events().collect::<Vec<_>>(),
+        ended("first", AlertEndReason::Preempted)
+    );
+    // 同一帧退场：横排仍有锚点目标，侧边附着体已不在新布局中。
+    let deadline = h.stage.arbiter().next_deadline().unwrap();
+    while Duration::from_millis(h.now) < deadline {
+        h.tick(10);
+    }
+    let [dock, side]: [Sample; 2] = h.samples("peek").try_into().unwrap();
+    assert_eq!([dock.owner, side.owner], peeks("next").map(Owner::Alert));
+    assert_eq!(dock.blob, BlobId::Anchor(Anchor::Dock));
+    assert!(matches!(side.blob, BlobId::Expanded(Anchor::Detached(_))));
+    assert!(dock.blur > 0.);
+    near(side.blur, dock.blur);
+    h.settle();
+    assert!(h.samples("peek").is_empty());
+    assert_eq!(
+        h.stage.drain_events().collect::<Vec<_>>(),
+        ended("next", AlertEndReason::Timeout)
+    );
 }
 
 #[test]

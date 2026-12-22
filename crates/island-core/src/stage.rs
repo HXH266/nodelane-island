@@ -1,5 +1,6 @@
 //! UI-thread entry point. Commands, pointer input and deadlines use one monotonic
 //! clock. After handling input, call advance; present only when it returns true.
+mod auto_hide;
 mod avoidance;
 mod button;
 mod composition;
@@ -17,6 +18,7 @@ mod slider;
 mod transient;
 mod visibility;
 
+use auto_hide::AutoHide;
 use button::ButtonPress;
 pub use button::ButtonRepeat;
 use menu::Menu;
@@ -55,8 +57,6 @@ use std::{
 
 const WHEEL_INTERVAL: Duration = Duration::from_millis(140);
 const IDLE_SIZE: Size = Size::new(96., 24.);
-const DOCK_BAR_SIZE: Size = Size::new(64., 8.);
-const DOCK_REVEAL_DELAY: Duration = Duration::from_millis(200);
 const DWELL_DELAY: Duration = Duration::from_millis(300);
 const SWITCH_DELAY: Duration = Duration::from_millis(150);
 
@@ -360,6 +360,7 @@ enum Flight {
 struct Park {
     members: Vec<ActivityId>,
     slot: Option<(DockPosition, Rect)>,
+    hide: AutoHide,
     flight: Flight,
     order: u64,
     center: Point,
@@ -483,10 +484,7 @@ pub struct Stage<M> {
     reduced: bool,
     auto_hide_dock: bool,
     auto_hide_delay: AutoHideDelay,
-    dock_bar: bool,
-    dock_hide_at: Option<Duration>,
-    dock_reveal_pending: bool,
-    dock_exit_point: Option<Point>,
+    dock_hide: AutoHide,
     /// 偏好窗口指定静态预览；桌面单元仍按可用长度决定呈现。
     preview: Option<Presentation>,
     /// 临时窗口固定首发锚点，保持独立的工作区和 DPI。
@@ -502,6 +500,7 @@ pub struct Stage<M> {
     frame: Frame,
     events: Vec<StageEvent>,
     interaction: u64,
+    interaction_anchor: Option<Anchor>,
     presentations: Presentations,
     canvas_hover: Option<HoveredCanvas>,
     emitted_canvas_hover: Option<HoveredCanvas>,
@@ -517,31 +516,31 @@ pub struct Stage<M> {
     pressed: Option<Press>,
     button_press: Option<ButtonPress>,
     slider: Option<SliderCapture>,
-    scroll_drag: Option<(f32, f32)>,
-    bookmark: Option<scroll::Bookmark>,
-    pending_scroll: Option<scroll::Pending>,
+    scroll_drag: Option<(BlobId, f32, f32)>,
+    bookmark: HashMap<BlobId, scroll::Bookmark>,
+    pending_scroll: HashMap<BlobId, scroll::Pending>,
     drag: Option<Drag>,
     dock_drag: Option<DockDrag>,
     menu: Option<Menu>,
-    selector: Option<Selector>,
+    selectors: BTreeMap<Anchor, Selector>,
     navigation: Option<Navigation>,
     editor: Option<(Hit, Option<Point>)>,
     pending_editor: Option<Hit>,
-    awaiting_pointer: Option<Owner>,
-    collapse_at: Option<Duration>,
+    awaiting_pointer: BTreeMap<Anchor, Owner>,
+    collapse_at: BTreeMap<Anchor, Duration>,
     manual_hidden: bool,
     hide_policy: HidePolicy,
     foreground: Foreground,
     foreground_edge: Option<(Foreground, Duration)>,
     wheel_delta: i64,
-    wheel_at: Duration,
+    wheel_deadlines: BTreeMap<Anchor, Duration>,
     stationary_wheel: bool,
     dirty: bool,
     last_targets: Vec<Target>,
     focus: HashMap<Anchor, ActivityId>,
     /// 单元收缩或按钮触发展开体换档时，保留锚点和静止指针的原点击位置。
     stationary_click: Option<(BlobId, Point)>,
-    departing: Option<Anchor>,
+    departing: Vec<(Anchor, crate::motion::AxisTransform)>,
     density_hover: Option<(BlobId, Owner)>,
     peek_origin: Option<PeekOrigin>,
     input_through: Duration,
@@ -567,10 +566,7 @@ impl<M: TextMeasurer> Stage<M> {
             reduced: reduced_motion,
             auto_hide_dock: false,
             auto_hide_delay: AutoHideDelay::default(),
-            dock_bar: false,
-            dock_hide_at: None,
-            dock_reveal_pending: false,
-            dock_exit_point: None,
+            dock_hide: AutoHide::default(),
             preview: None,
             pin: None,
             cache: HashMap::new(),
@@ -583,6 +579,7 @@ impl<M: TextMeasurer> Stage<M> {
             // 首次命中与跨画布切换复用预留容量，动画帧不为悬停事件分配内存。
             events: Vec::with_capacity(2),
             interaction: 0,
+            interaction_anchor: None,
             presentations: Presentations::default(),
             canvas_hover: None,
             emitted_canvas_hover: None,
@@ -597,29 +594,29 @@ impl<M: TextMeasurer> Stage<M> {
             button_press: None,
             slider: None,
             scroll_drag: None,
-            bookmark: None,
-            pending_scroll: None,
+            bookmark: HashMap::new(),
+            pending_scroll: HashMap::new(),
             drag: None,
             dock_drag: None,
             menu: None,
-            selector: None,
+            selectors: BTreeMap::new(),
             navigation: None,
             editor: None,
             pending_editor: None,
-            awaiting_pointer: None,
-            collapse_at: None,
+            awaiting_pointer: BTreeMap::new(),
+            collapse_at: BTreeMap::new(),
             manual_hidden: false,
             hide_policy: HidePolicy::default(),
             foreground: Foreground::Normal,
             foreground_edge: None,
             wheel_delta: 0,
-            wheel_at: Duration::ZERO,
+            wheel_deadlines: BTreeMap::new(),
             stationary_wheel: false,
             dirty: true,
             last_targets: Vec::new(),
             focus: HashMap::new(),
             stationary_click: None,
-            departing: None,
+            departing: Vec::new(),
             density_hover: None,
             peek_origin: None,
             input_through: Duration::MAX,
@@ -649,8 +646,9 @@ impl<M: TextMeasurer> Stage<M> {
         self.events.push(event);
     }
 
-    /// 主岛和临时岛共用一个操作序号，插件异步返回时只认最后一次。
+    /// 桌面和临时岛共用一个操作序号，插件异步返回时只认最后一次。
     pub fn next_interaction(&mut self) -> u64 {
+        self.interaction_anchor = None;
         self.interaction += 1;
         self.interaction
     }
@@ -662,6 +660,29 @@ impl<M: TextMeasurer> Stage<M> {
         self.next_interaction();
         true
     }
+
+    fn previous_activity(targets: &[Target], anchor: Anchor) -> Option<&Owner> {
+        targets
+            .iter()
+            .filter_map(Target::expansion)
+            .find_map(|(a, owner)| {
+                (a == anchor && matches!(owner, Owner::Activity(_))).then_some(owner)
+            })
+    }
+
+    fn expansion_changed(&mut self, anchor: Anchor) {
+        // 空隙命中没有 owner，展开位换主或从空变为有主时不能沿用旧按压。
+        self.pressed
+            .take_if(|p| p.blank_click_anchor() == Some(anchor));
+        // 只撤销来源展开体失效或本锚点被抢占的操作。激活提醒本身就会结束提醒。
+        if self.interaction_anchor == Some(anchor)
+            && (!self.arbiter.allows_anchor_click(anchor)
+                || Self::previous_activity(&self.last_targets, anchor).is_some())
+        {
+            self.next_interaction();
+        }
+    }
+
     /// The Activity's Presentation in the current layout target, before motion settles.
     pub fn presentation(&self, id: &ActivityId) -> Option<Presentation> {
         self.presentations.get(id)
@@ -755,7 +776,7 @@ impl<M: TextMeasurer> Stage<M> {
         self.canvas_synced = false;
         self.handle_input(input, at, free_move);
         // 菜单、捕获和键盘导航可能提前消费输入，退出时也要重新计时。
-        self.schedule_dock();
+        self.schedule_auto_hide();
         let synced = std::mem::take(&mut self.canvas_synced);
         if !is_move || !synced {
             self.sync_canvas_hover();
@@ -772,6 +793,10 @@ impl<M: TextMeasurer> Stage<M> {
         let now = self.now;
         if self.transient_input(&input) {
             return;
+        }
+        if matches!(input, Input::Key(_)) {
+            // 长按的重复按键会在导航分发前被按钮消费。
+            self.interaction_anchor = self.focus_anchor();
         }
         if self.button_input(&input, at) || self.slider_input(&input) || self.page_input(&input) {
             self.collect_notices();
@@ -823,6 +848,9 @@ impl<M: TextMeasurer> Stage<M> {
                 if matches!(owner, Owner::Alert(_)) {
                     self.pressed.take_if(|p| {
                         p.hit.owner.as_ref() == Some(&owner) && p.hit.control().is_none()
+                            || p.blank_click_anchor().is_some_and(|a| {
+                                self.arbiter.decision().expanded(a) == Some(&owner)
+                            })
                     });
                 }
                 // 拒绝提交时插件可以原值回传；即使布局完全相同也要恢复权威值。
@@ -833,11 +861,7 @@ impl<M: TextMeasurer> Stage<M> {
                 if matches!(command, HostCommand::End(_) | HostCommand::Dismiss(_)) {
                     self.forget_canvas_owner(&owner);
                 }
-                if let HostCommand::Upsert(snapshot) = command {
-                    self.arbiter.upsert(snapshot);
-                } else {
-                    self.arbiter.command(command, now);
-                }
+                self.arbiter.apply_command(command, now);
                 self.sync_parking();
             }
             Input::Configure(plugin, p) => {
@@ -848,13 +872,14 @@ impl<M: TextMeasurer> Stage<M> {
             Input::Unload(plugin) => {
                 self.forget_canvas_plugin(&plugin, true);
                 self.presentations.forget(&plugin);
-                self.arbiter.unload(&plugin, now);
+                self.arbiter.apply_unload(&plugin);
                 self.sync_parking();
             }
             Input::Reload(plugin) => {
                 self.forget_canvas_plugin(&plugin, false);
-                self.arbiter.reload(&plugin, now);
-                self.sync(None);
+                self.arbiter.apply_reload(&plugin, now);
+                // 宽限期保留旧单元，但上一代的 peek 已撤回，贴边组要按新宽度避让。
+                self.sync_parking();
             }
             Input::Restore(group) => {
                 self.restore_group(group);
@@ -959,16 +984,15 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Input::AutoHideDock(enabled) => {
                 self.auto_hide_dock = enabled;
-                self.dock_hide_at = None;
-                self.dock_exit_point = None;
-                if self.dock_bar || self.menu_open() {
+                self.restart_auto_hide();
+                if self.any_bar() || self.menu_open() {
                     self.sync(None);
                 }
             }
             Input::AutoHideDelay(delay) => {
                 self.auto_hide_delay = delay;
                 if self.auto_hide_dock {
-                    self.dock_hide_at = None;
+                    self.restart_auto_hide();
                 }
             }
             Input::ExpandOnHover(enabled) => {
@@ -979,9 +1003,17 @@ impl<M: TextMeasurer> Stage<M> {
             Input::BeginNavigation => self.begin_navigation(),
             Input::OpenActivity(id, toggle) => self.open_activity(id, toggle),
             Input::EndNavigation => {
-                if self.navigating() || self.menu_open() {
-                    self.exit_interaction();
-                    self.close_user_expansion();
+                // 按压和焦点可在不同岛。先锁定本次收起目标，避免重排后追着新焦点关闭别岛。
+                let target = self.more_cancel_target().or_else(|| self.focus_anchor());
+                let pressed = self.pressed.take();
+                self.exit_interaction();
+                // 失焦只结束本次阅读，不代表用户处理了提醒。
+                if let Some(anchor) = target
+                    && self.user_expanded_at(anchor)
+                {
+                    self.close_at(anchor);
+                } else if pressed.is_some() {
+                    self.feedback();
                 }
             }
             Input::CancelInteraction | Input::Key(NavigationKey::Escape)
@@ -1027,6 +1059,8 @@ impl<M: TextMeasurer> Stage<M> {
                     self.close_user_expansion();
                 } else if let Some(hit) = self.hover.as_ref().filter(|h| self.allows_input(h.blob))
                 {
+                    // 滑块和长按可在松手激活之前提交动作。
+                    self.interaction_anchor = Some(hit.blob.anchor().parent());
                     if gesture == Gesture::Left && hit.slider.is_some() {
                         self.slider = Some(SliderCapture {
                             hit: hit.clone(),
@@ -1066,40 +1100,59 @@ impl<M: TextMeasurer> Stage<M> {
                 self.leave();
                 self.close_user_expansion();
             }
-            Input::Wheel { point, delta } => {
-                self.pointer_move(point, true);
-                let free = !self.capturing() && self.pressed.is_none();
-                // 精密滚轮按真实增量阅读，不能用切岛的节流和半格余量。
-                if free && self.scroll_at(point).is_some() {
-                    self.scroll_by(-(delta as f32) / 120. * 3., false);
-                } else if free
-                    && now >= self.wheel_at
-                    && self.arbiter.allows_anchor_click()
-                    && let Some(blob) = self.hover.as_ref().map(|h| h.blob)
-                    && !(self.dock_bar && blob.dock())
-                    && (matches!(blob, BlobId::Anchor(_)) || self.has_pages())
-                {
-                    // 展开体只吞掉落在自身的滚轮。先节流再累积，避免被忽略的半格抵消下一格。
-                    self.wheel_delta += i64::from(delta);
-                    if self.wheel_delta.abs() >= 120 {
-                        let reverse = self.wheel_delta < 0;
-                        self.wheel_delta %= 120;
-                        match blob {
-                            BlobId::Anchor(Anchor::More(_)) => self.scroll_more(reverse),
-                            BlobId::Anchor(anchor) => self.rotate(anchor, reverse),
-                            BlobId::Expanded(_) => {
-                                self.wheel_at = now.saturating_add(WHEEL_INTERVAL);
-                                self.turn_page(reverse);
-                            }
-                        }
-                    }
-                }
-            }
+            Input::Wheel { point, delta } => self.wheel(point, delta),
         }
         if pointer_changed {
             self.update_density(false);
         }
         self.collect_notices();
+    }
+
+    fn wheel(&mut self, point: Point, delta: i32) {
+        self.pointer_move(point, true);
+        let Some(blob) = self.hover.as_ref().map(|h| h.blob) else {
+            return;
+        };
+        if self.capturing() || self.pressed.is_some() || !self.allows_input(blob) {
+            return;
+        }
+        // 精密滚轮按真实增量阅读，不能用轮换的节流和半格余量。
+        if self.scroll_at(point).is_some() {
+            self.scroll_by(blob, -(delta as f32) / 120. * 3., false);
+            return;
+        }
+        let anchor = blob.anchor().parent();
+        if !self.arbiter.allows_anchor_click(anchor)
+            || matches!(blob, BlobId::Expanded(_)) && !self.has_pages(blob)
+            || self
+                .wheel_deadlines
+                .get(&anchor)
+                .is_some_and(|&at| at > self.now)
+        {
+            return;
+        }
+        // 半格只属于当前命中，轮换节流则由同一锚点的胶囊、更多行和展开体共享。
+        self.wheel_delta += i64::from(delta);
+        if self.wheel_delta.abs() < 120 {
+            return;
+        }
+        let reverse = self.wheel_delta < 0;
+        self.wheel_delta %= 120;
+        match blob {
+            BlobId::Anchor(Anchor::More(..)) => self.scroll_more(anchor, reverse),
+            BlobId::Anchor(_) => self.rotate(anchor, reverse),
+            BlobId::Expanded(_) => {
+                self.hold_wheel(anchor);
+                self.turn_page(blob, reverse);
+            }
+        }
+    }
+
+    fn hold_wheel(&mut self, anchor: Anchor) {
+        // 只在实际轮换、滚动列表或翻页时回收过期节流，不额外唤醒。
+        self.wheel_deadlines.retain(|_, at| *at > self.now);
+        self.wheel_deadlines
+            .insert(anchor, self.now.saturating_add(WHEEL_INTERVAL));
     }
 
     fn collect_notices(&mut self) {
@@ -1152,34 +1205,77 @@ impl<M: TextMeasurer> Stage<M> {
         self.sync_content(None, Some(now), None);
     }
 
+    fn reconcile_reading(&mut self) {
+        // 紧凑单元也可触发按钮；整组离席时可能没有展开体换主通知。
+        if let Some(Anchor::Detached(id)) = self.interaction_anchor
+            && !self.parks.contains_key(&id)
+        {
+            self.next_interaction();
+        }
+        // 快捷键可先于排队恢复的实体到达，只按仲裁结果撤销等待。
+        let decision = self.arbiter.decision();
+        let waiting = self.awaiting_pointer.contains_key(&Anchor::Dock);
+        self.awaiting_pointer
+            .retain(|&a, owner| decision.expanded(a) == Some(owner));
+        // 移出计时属于上次布局的阅读对象，不能让同锚点的新内容继承旧期限。
+        self.collapse_at.retain(|&a, _| match decision.expanded(a) {
+            Some(owner @ Owner::Activity(_)) => {
+                !self.awaiting_pointer.contains_key(&a)
+                    && Self::previous_activity(&self.last_targets, a) == Some(owner)
+            }
+            Some(Owner::Overflow(_)) => self
+                .last_targets
+                .iter()
+                .any(|t| t.id.more() && t.id.anchor().parent() == a),
+            _ => false,
+        });
+        if waiting && !self.awaiting_pointer.contains_key(&Anchor::Dock) {
+            self.arbiter.dock_hover(self.over_dock(), self.now);
+        }
+    }
+
+    fn user_expanded_at(&self, anchor: Anchor) -> bool {
+        matches!(
+            self.arbiter.decision().expanded(anchor),
+            Some(Owner::Activity(_) | Owner::Overflow(_))
+        )
+    }
+
     fn close_user_expansion(&mut self) {
-        // 岛外按下、输入窗命中落空或导航失焦只取消交互，不算用户处理了 Alert。
-        if !matches!(self.arbiter.decision().expanded, Some(Owner::Alert(_))) {
-            self.close();
-        } else if self.pressed.take().is_some() {
+        self.stationary_click = None;
+        let pressed = self.pressed.take();
+        if self.arbiter.close_user_expansions(false, self.now) {
+            self.sync(None);
+        } else if pressed.is_some() {
             self.feedback();
         }
     }
 
-    fn close(&mut self) {
-        self.button_press = None;
-        self.pressed = None;
-        self.stationary_click = None;
-        self.collapse_at = None;
-        self.arbiter.close(self.now);
+    fn close_at(&mut self, anchor: Anchor) {
+        let anchor = anchor.parent();
+        self.button_press
+            .take_if(|p| p.hit.blob.anchor().parent() == anchor);
+        self.pressed
+            .take_if(|p| p.hit.blob.anchor().parent() == anchor);
+        self.stationary_click
+            .take_if(|(blob, _)| blob.anchor().parent() == anchor);
+        self.collapse_at.remove(&anchor);
+        self.arbiter.close_at(anchor, self.now);
         self.sync(None);
     }
+
     fn animation_start(&self) -> Option<Duration> {
         if self.concealed() {
             return None;
         }
+        let fullscreen = self.arbiter.hidden().then_some(self.arbiter.decision());
         self.content
-            .deadline(self.arbiter.hidden())
+            .deadline(fullscreen)
             .into_iter()
             .chain(
                 self.bodies
                     .iter()
-                    .filter(|b| !self.arbiter.hidden() || b.id.fullscreen_visible())
+                    .filter(|b| fullscreen.is_none_or(|d| b.id.fullscreen_visible(d)))
                     .filter_map(|b| b.wait_shape),
             )
             .min()
@@ -1187,7 +1283,7 @@ impl<M: TextMeasurer> Stage<M> {
 
     pub fn next_deadline(&self) -> Option<Duration> {
         [
-            self.pending_scroll.as_ref().map(|_| self.now),
+            (!self.pending_scroll.is_empty()).then_some(self.now),
             self.arbiter.next_deadline(),
             self.button_press.as_ref().and_then(|p| p.next),
             self.animation_start().filter(|at| *at > self.now),
@@ -1199,8 +1295,8 @@ impl<M: TextMeasurer> Stage<M> {
                 })
             }),
             self.dwell.map(|(_, at)| at),
-            self.collapse_at,
-            self.dock_hide_at,
+            self.collapse_deadline(),
+            self.auto_hide_deadline(),
             self.avoidance.return_at,
             // 禁用的策略仍记住观测时刻，重新启用时无需等下一次窗口事件。
             self.foreground_edge
@@ -1214,9 +1310,9 @@ impl<M: TextMeasurer> Stage<M> {
         .min()
     }
 
-    /// One-shot leave deadline for the user's expanded Activity.
+    /// 宿主只需为最早移出到期的阅读区复核一次指针。
     pub fn collapse_deadline(&self) -> Option<Duration> {
-        self.collapse_at
+        self.collapse_at.values().copied().min()
     }
 
     /// Reconcile window ownership and the current pointer before expiring a leave
@@ -1233,14 +1329,21 @@ impl<M: TextMeasurer> Stage<M> {
             return;
         }
         if self.cursor != point {
-            if self.collapse_at.is_some() && point.is_some_and(|p| self.keeps_user_expansion(p)) {
-                self.collapse_at = None;
+            if !self.collapse_at.is_empty()
+                && let Some(p) = point
+            {
+                // handle_input 会先兑现到期动作，只提前取消指针确实返回的阅读区。
+                for (anchor, _) in self.arbiter.decision().expansions() {
+                    if self.keeps_expansion(anchor, p) {
+                        self.collapse_at.remove(&anchor);
+                    }
+                }
             }
             // 重采样和全局钩子没有按键状态，只校正命中、取消旧计时，不能代替自由移动。
             let is_move = point.is_some();
             self.canvas_synced = false;
             self.handle_input(point.map_or(Input::Leave, Input::Move), now, false);
-            self.schedule_dock();
+            self.schedule_auto_hide();
             let synced = std::mem::take(&mut self.canvas_synced);
             if !is_move || !synced {
                 self.sync_canvas_hover();
@@ -1262,8 +1365,8 @@ impl<M: TextMeasurer> Stage<M> {
         self.canvas_synced = false;
         self.expire_input(now);
         // 远跳只在消息泵有工作时补一段，不能让帧采样触发排版。
-        if let Some(pending) = self.pending_scroll.take() {
-            self.position_scroll(pending.target, false);
+        for (blob, pending) in std::mem::take(&mut self.pending_scroll) {
+            self.position_scroll(blob, pending.target, false);
         }
         if !std::mem::take(&mut self.canvas_synced) {
             self.sync_canvas_hover();
@@ -1281,10 +1384,7 @@ impl<M: TextMeasurer> Stage<M> {
         if self.avoidance.return_at.is_some_and(|at| at <= through) {
             self.review_avoidance(true);
         }
-        if self.dock_hide_at.take_if(|at| *at <= through).is_some() {
-            self.dock_bar = true;
-            self.sync(None);
-        }
+        self.expire_auto_hide(through);
     }
 
     fn expire_scene(&mut self, now: Duration) {
@@ -1301,10 +1401,18 @@ impl<M: TextMeasurer> Stage<M> {
             self.foreground = next;
             self.update_visibility();
         }
-        if self.collapse_at.is_some_and(|at| at <= now) {
-            self.collapse_at = None;
-            if !self.cursor.is_some_and(|p| self.keeps_user_expansion(p)) {
-                self.close();
+        while let Some(anchor) = self
+            .collapse_at
+            .iter()
+            .find_map(|(&anchor, &at)| (at <= now).then_some(anchor))
+        {
+            // 同时到期的提醒可能刚抢占阅读区，绝不能用原计时关闭它。
+            if self.user_expanded_at(anchor)
+                && !self.cursor.is_some_and(|p| self.keeps_expansion(anchor, p))
+            {
+                self.close_at(anchor);
+            } else {
+                self.collapse_at.remove(&anchor);
             }
         }
         if self.hover_at.is_some_and(|at| at <= now) {
@@ -1317,7 +1425,7 @@ impl<M: TextMeasurer> Stage<M> {
 
     /// The Island is Hidden with no fullscreen exception to display.
     pub fn concealed(&self) -> bool {
-        self.arbiter.hidden() && self.arbiter.decision().expanded.is_none()
+        self.arbiter.hidden() && !self.arbiter.decision().any_expanded()
     }
 
     /// 合成器不可见时撤销绘制唤醒，业务期限仍由消息泵处理。
@@ -1370,13 +1478,18 @@ impl<M: TextMeasurer> Stage<M> {
                 }
             }
         }
-        let fullscreen_alert = self.arbiter.hidden() && self.arbiter.decision().expanded.is_some();
-        self.frame
-            .rebuild(&self.bodies, self.reduced, fullscreen_alert);
         let concealed = self.concealed();
+        // 完全隐藏时仍绘制原场景的退场；有穿透时只保留获准锚点及其展开体。
+        let fullscreen = (self.arbiter.hidden() && !concealed).then_some(self.arbiter.decision());
+        self.frame.rebuild(&self.bodies, self.reduced, fullscreen);
         let can_cycle = !concealed && self.preview.is_none();
         let dock_viewport = self.anchor_viewport(Anchor::Dock);
         let dock_top = self.dock_top(dock_viewport);
+        let dock_bounds = Rect {
+            y: dock_top,
+            height: dock_viewport.work.bottom() - dock_top,
+            ..dock_viewport.work
+        };
         let dragging = self.dragging_blob();
         let pinned = self
             .pin
@@ -1394,6 +1507,12 @@ impl<M: TextMeasurer> Stage<M> {
             for (slot, &i) in c.blobs().iter().enumerate() {
                 let blob = &mut self.frame.blobs[i];
                 let id = blob.id;
+                let p = blob.contour.center;
+                let screen = self
+                    .monitors
+                    .iter()
+                    .find(|(_, v)| v.monitor.contains(p.x, p.y))
+                    .map_or(self.viewport, |(_, v)| *v);
                 let b = self
                     .bodies
                     .iter_mut()
@@ -1406,25 +1525,24 @@ impl<M: TextMeasurer> Stage<M> {
                     let p = b.transform(self.reduced).0;
                     blob.raster_x = p.x;
                     blob.raster_y = p.y;
-                } else if id.dock() {
-                    // 随收窄和贴边进度压平两个角。由实际边距决定方向，换边途中自然恢复圆角。
+                } else if id.dock() || id.detached() {
+                    // 工作区按各自所在屏取边界；只有 Dock 允许贴顶栏，任务栏则贴实测空隙。
+                    let work = if id.dock() {
+                        blob.raster_x = self.dock_position.raster_x(
+                            dock_viewport,
+                            blob.contour,
+                            b.taskbar_slot,
+                        );
+                        dock_bounds
+                    } else {
+                        screen.work
+                    };
                     let r = b.surface_rect(b.geom.rect());
-                    let work = dock_viewport.work;
-                    let bar = smoothstep(
-                        IDLE_SIZE.height,
-                        DOCK_BAR_SIZE.height,
-                        r.width.min(r.height),
-                    );
-                    let flat = |gap| smoothstep(crate::TOP_MARGIN, 0., gap);
-                    blob.raster_x =
-                        self.dock_position
-                            .raster_x(dock_viewport, blob.contour, b.taskbar_slot);
-                    blob.contour.flat_edge = bar
-                        * if r.width < r.height {
-                            flat(work.right() - r.right()) - flat(r.x - work.x)
-                        } else {
-                            flat(work.bottom() - r.bottom()) - flat(r.y - dock_top)
-                        };
+                    let flat = auto_hide::flat_edge(r, b.taskbar_slot.unwrap_or(work));
+                    blob.contour.flat_edge = flat;
+                    if id.detached() && r.width < r.height && flat != 0. {
+                        blob.raster_x = if flat < 0. { r.x } else { r.right() };
+                    }
                 }
                 // 只看决定光栅原点的轴，正文滚动或按钮悬停不能让整个簇切回亚像素。
                 raster_stable &= b.geom.x.is_settled()
@@ -1455,13 +1573,7 @@ impl<M: TextMeasurer> Stage<M> {
                         b,
                         &self.frame.blobs[top + 1..],
                         background_covered,
-                        self.monitors
-                            .iter()
-                            .find(|(_, v)| {
-                                let p = self.frame.blobs[i].contour.center;
-                                v.monitor.contains(p.x, p.y)
-                            })
-                            .map_or(self.viewport.monitor, |(_, v)| v.monitor),
+                        screen.monitor,
                         dt,
                     )
                 {
@@ -1484,14 +1596,15 @@ impl<M: TextMeasurer> Stage<M> {
         if self.concealed() {
             return self.bodies.iter().all(|b| b.hidden.is_settled());
         }
+        let fullscreen = self.arbiter.hidden().then_some(self.arbiter.decision());
         self.menu.as_ref().is_none_or(Menu::settled)
             && self.navigation.as_ref().is_none_or(Navigation::settled)
             && self.animation_start().is_none_or(|at| at > self.now)
-            && self.content.settled(self.arbiter.hidden())
+            && self.content.settled(fullscreen)
             && self
                 .bodies
                 .iter()
-                .filter(|b| !self.arbiter.hidden() || b.id.fullscreen_visible())
+                .filter(|b| fullscreen.is_none_or(|d| b.id.fullscreen_visible(d)))
                 .all(Body::settled)
     }
 
@@ -1510,20 +1623,18 @@ impl<M: TextMeasurer> Stage<M> {
         if let Some(nav) = &mut self.navigation {
             nav.advance(dt, self.reduced);
         }
-        if let Some(anchor) = self.departing {
-            let waiting = self
-                .body(&BlobId::Anchor(anchor))
-                .zip(self.body(&BlobId::Expanded(anchor)))
-                .is_some_and(|(source, dest)| {
-                    self.content.crosses_anchor(source, dest, self.reduced)
-                });
-            if !waiting {
-                self.departing = None;
+        // 每个锚点只等自己的迁移墨迹。先采样展开体的旧坐标系，内容推进时再换回新坐标系。
+        self.departing.retain_mut(|(a, before)| {
+            let body = |id| self.bodies.iter().find(|b| b.id == id);
+            let Some((source, dest)) = body(BlobId::Anchor(*a)).zip(body(BlobId::Expanded(*a)))
+            else {
+                return false;
+            };
+            if !self.content.crosses_anchor(source, dest, self.reduced) {
+                return false;
             }
-        }
-        let departure = self.departing.and_then(|a| {
-            self.body(&BlobId::Expanded(a))
-                .map(|b| (a, b.axes(self.reduced)[0]))
+            *before = dest.axes(self.reduced)[0];
+            true
         });
         for b in &mut self.bodies {
             let content_moving = !self.content.blob_settled(&b.id, self.now);
@@ -1536,7 +1647,10 @@ impl<M: TextMeasurer> Stage<M> {
             } else {
                 None
             };
-            let waiting = self.departing.is_some_and(|a| b.id == BlobId::Anchor(a));
+            let waiting = self
+                .departing
+                .iter()
+                .any(|(a, _)| b.id == BlobId::Anchor(*a));
             b.geom.hold_horizontal(waiting);
             for slot in &mut b.segments {
                 slot.geom.hold_horizontal(waiting);
@@ -1556,7 +1670,7 @@ impl<M: TextMeasurer> Stage<M> {
             }
         }
         self.content
-            .advance(dt, self.now, self.reduced, &self.bodies, departure);
+            .advance(dt, self.now, self.reduced, &self.bodies, &self.departing);
         scene::bridges(&mut self.bodies, self.reduced, dt);
         self.finish_flights();
         self.bodies.retain(|b| {
@@ -1588,7 +1702,7 @@ impl<M: TextMeasurer> Stage<M> {
         {
             self.scrub_slider(p);
         } else if self.track_pointer() {
-            self.schedule_dock();
+            self.schedule_auto_hide();
         }
         self.flush_canvas_hover();
         true
@@ -1597,7 +1711,7 @@ impl<M: TextMeasurer> Stage<M> {
     fn record_host_alert(&mut self) {
         if self.preview.is_some()
             || !matches!(
-                &self.arbiter.decision().expanded,
+                self.arbiter.decision().expanded(Anchor::Dock),
                 Some(Owner::Alert(id)) if id.plugin.as_ref() == HOST_ALERT_CHANNEL
             )
         {

@@ -5,7 +5,7 @@ use windows::{
 };
 
 const DOCK: BlobId = BlobId::Anchor(Anchor::Dock);
-const FIRST: BlobId = BlobId::Anchor(Anchor::More(0));
+const FIRST: BlobId = BlobId::Anchor(Anchor::More(None, 0));
 
 #[test]
 fn selector_never_activates_and_releases_capture_and_hooks() -> Result<(), Error> {
@@ -259,7 +259,7 @@ fn check_selector(name: &str) -> Result<(), Error> {
             assert!(app.stage.more_open() && app.stage.collapse_deadline().is_none());
             click(&mut app, card.midpoint(), now)?;
             assert_eq!(
-                app.stage.arbiter().decision().expanded.as_ref(),
+                app.stage.arbiter().decision().expanded(Anchor::Dock),
                 Some(&current(expected)[0])
             );
             app.stage.handle(Input::OutsideDown, now);

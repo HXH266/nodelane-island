@@ -4,7 +4,7 @@ use island_core::{
     stage::NavigationKey,
 };
 
-const FIRST: BlobId = BlobId::Anchor(Anchor::More(0));
+const FIRST: BlobId = BlobId::Anchor(Anchor::More(None, 0));
 
 fn policy() -> PluginPolicy {
     let mut p = PluginPolicy::default();
@@ -55,7 +55,7 @@ fn open(h: &mut Host) -> Rect {
 }
 
 #[test]
-fn shortcut_switches_between_more_and_detached_without_reparking() {
+fn shortcuts_keep_dock_and_detached_open_independently_without_reparking() {
     let mut h = timers(9, false);
     open(&mut h);
     h.input(Input::OpenActivity(id("T9"), true));
@@ -84,13 +84,21 @@ fn shortcut_switches_between_more_and_detached_without_reparking() {
             Some(Presentation::Expanded)
         );
         assert_eq!(h.anchor("parked"), anchor);
+        assert_eq!(
+            h.stage.presentation(&id("T9")),
+            Some(Presentation::Expanded)
+        );
         assert!(!h.stage.navigating() && h.stage.focus_ring().is_none());
     }
     h.input(Input::OpenActivity(id("parked"), true));
-    assert!(h.stage.arbiter().decision().expanded.is_none() && !h.stage.navigating());
+    assert!(h.stage.arbiter().decision().expanded(anchor).is_none() && !h.stage.navigating());
+    assert_eq!(
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Activity(id("T9")))
+    );
     h.input(Input::OpenActivity(id("T3"), true));
     h.input(Input::OutsideDown);
-    assert!(h.stage.arbiter().decision().expanded.is_none() && !h.stage.navigating());
+    assert!(!h.stage.arbiter().decision().any_expanded() && !h.stage.navigating());
 }
 
 #[test]
@@ -123,7 +131,7 @@ fn shortcut_waits_for_pointer_entry_then_collapses_like_a_click() {
             );
             h.ticks(80);
         }
-        assert!(h.stage.arbiter().decision().expanded.is_none());
+        assert!(!h.stage.arbiter().decision().any_expanded());
         h.ticks(500);
         assert!(h.stage.arbiter().decision().dock.is_empty());
     }
@@ -208,7 +216,7 @@ fn shortcut_respects_hidden_off_retirement_and_prominent_alerts() {
     h.ticks(600);
     for name in ["off", "missing"] {
         h.input(Input::OpenActivity(id(name), true));
-        assert!(h.stage.arbiter().decision().expanded.is_none());
+        assert!(!h.stage.arbiter().decision().any_expanded());
     }
     h.input(Input::OpenActivity(id("T1"), true));
     assert_eq!(
@@ -217,17 +225,17 @@ fn shortcut_respects_hidden_off_retirement_and_prominent_alerts() {
     );
     h.input(Input::Hidden(true));
     h.input(Input::OpenActivity(id("T1"), true));
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
     h.input(Input::Hidden(false));
     h.input(alert("urgent", "urgent"));
     h.input(Input::OpenActivity(id("T1"), true));
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Alert(id("urgent")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("urgent")))
     );
     h.input(Input::Reload("test".into()));
     h.input(Input::OpenActivity(id("T1"), true));
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
 }
 
 #[test]
@@ -245,7 +253,10 @@ fn side_rows_stay_horizontal_and_open_toward_the_work_area() {
         } else {
             near(first.right(), dock.x - 6.);
         }
-        let next = h.blob(&BlobId::Anchor(Anchor::More(1))).contour.rect();
+        let next = h
+            .blob(&BlobId::Anchor(Anchor::More(None, 1)))
+            .contour
+            .rect();
         near(next.bottom(), first.y - 6.);
         h.click(first.midpoint());
         h.ticks(180);
@@ -276,9 +287,9 @@ fn more_keeps_the_dock_and_connects_only_real_compact_neighbors() {
         assert_eq!(edges.len(), if reduced { 0 } else { usize::from(count) });
         for i in 0..count {
             let owner = format!("T{}", i + 2);
-            let row = h.blob(&BlobId::Anchor(Anchor::More(i)));
+            let row = h.blob(&BlobId::Anchor(Anchor::More(None, i)));
             let r = row.contour.rect();
-            assert_eq!(h.anchor(&owner), Anchor::More(i));
+            assert_eq!(h.anchor(&owner), Anchor::More(None, i));
             near(r.width, 168.);
             near(r.height, 34.);
             near(r.midpoint().x, dots.midpoint().x);
@@ -341,7 +352,7 @@ fn mixed_width_rows_bridge_and_scroll_up_from_both_bottom_corners() {
         near(first.width, 34.);
         let mut previous = h.blob(&DOCK).contour;
         for i in 0..6 {
-            let current = h.blob(&BlobId::Anchor(Anchor::More(i))).contour;
+            let current = h.blob(&BlobId::Anchor(Anchor::More(None, i))).contour;
             near(current.rect().bottom(), previous.rect().y - 6.);
             near(contour_gap(previous, current), 6.);
             let bridge = Point::new(dots.x, previous.rect().y - 3.);
@@ -356,11 +367,11 @@ fn mixed_width_rows_bridge_and_scroll_up_from_both_bottom_corners() {
             delta: 120,
         });
         h.ticks(180);
-        assert_eq!(h.anchor("T3"), Anchor::More(0));
+        assert_eq!(h.anchor("T3"), Anchor::More(None, 0));
         h.input(Input::BeginNavigation);
         h.input(Input::Key(NavigationKey::Up));
         h.input(Input::Key(NavigationKey::PageUp));
-        assert_eq!(h.anchor("T10"), Anchor::More(5));
+        assert_eq!(h.anchor("T10"), Anchor::More(None, 5));
     }
 }
 
@@ -372,25 +383,25 @@ fn scroll_is_bounded_and_partial_detents_are_throttled_without_rotating_the_dock
     h.input(wheel(120));
     h.input(wheel(-60));
     h.ticks(24);
-    assert_eq!(h.anchor("T2"), Anchor::More(0));
+    assert_eq!(h.anchor("T2"), Anchor::More(None, 0));
     h.input(wheel(-60));
     h.ticks(10);
     h.input(wheel(-120));
     h.ticks(180);
-    assert_eq!(h.anchor("T3"), Anchor::More(0));
+    assert_eq!(h.anchor("T3"), Anchor::More(None, 0));
     for _ in 0..16 {
         h.input(wheel(-120));
         h.ticks(24);
     }
     h.ticks(180);
-    assert_eq!(h.anchor("T20"), Anchor::More(5));
+    assert_eq!(h.anchor("T20"), Anchor::More(None, 5));
     assert_eq!(h.stage.presentation(&id("T2")), None);
     assert_eq!(
         h.stage.arbiter().decision().dock,
         [Owner::Activity(id("T1"))]
     );
     h.input(wheel(120));
-    assert_eq!(h.anchor("T14"), Anchor::More(0));
+    assert_eq!(h.anchor("T14"), Anchor::More(None, 0));
     h.click(entry(&h).midpoint());
     assert!(!h.stage.more_open());
 }
@@ -413,16 +424,19 @@ fn keyboard_can_reach_the_last_hidden_member_in_a_short_work_area() {
     h.ticks(180);
     assert!(h.stage.more_open() && !h.stage.needs_escape());
     assert_eq!(h.stage.frame().blobs.len(), 3);
-    let last = h.blob(&BlobId::Anchor(Anchor::More(1))).contour.rect();
+    let last = h
+        .blob(&BlobId::Anchor(Anchor::More(None, 1)))
+        .contour
+        .rect();
     assert!(last.x >= work.x + 8. && last.right() <= work.right() - 8.);
     assert!(last.bottom() <= work.bottom() - 8.);
     h.input(Input::Key(NavigationKey::Down));
     h.input(Input::Key(NavigationKey::PageDown));
-    assert_eq!(h.anchor("T5"), Anchor::More(1));
+    assert_eq!(h.anchor("T5"), Anchor::More(None, 1));
     h.input(Input::Key(NavigationKey::PageUp));
     h.input(Input::Key(NavigationKey::Up));
     h.input(Input::Key(NavigationKey::BackTab));
-    assert_eq!(h.anchor("T20"), Anchor::More(1));
+    assert_eq!(h.anchor("T20"), Anchor::More(None, 1));
     h.ticks(180);
     h.input(Input::Key(NavigationKey::Space));
     assert!(!h.stage.more_open());
@@ -506,7 +520,7 @@ fn row_buttons_menu_and_drag_target_the_real_activity_and_never_persist_the_list
     h.input(Input::Key(NavigationKey::Escape));
     assert!(h.stage.more_open() && h.stage.drain_events().next().is_none());
     let to = Point::new(420., 360.);
-    h.begin_drag(Anchor::More(0), to);
+    h.begin_drag(Anchor::More(None, 0), to);
     assert!(!h.stage.more_open());
     h.ticks(180);
     h.input(Input::Up(to));
@@ -517,7 +531,7 @@ fn row_buttons_menu_and_drag_target_the_real_activity_and_never_persist_the_list
     );
     h.ticks(180);
     open(&mut h);
-    assert_eq!(h.anchor("T3"), Anchor::More(0));
+    assert_eq!(h.anchor("T3"), Anchor::More(None, 0));
     assert!(matches!(h.anchor("T2"), Anchor::Detached(_)));
 }
 
@@ -554,6 +568,7 @@ fn cancel_and_external_capture_loss_end_the_whole_gesture() {
         Input::OutsideDown,
         Input::CaptureLost,
         Input::CancelInteraction,
+        Input::EndNavigation,
         Input::Key(NavigationKey::Escape),
         Input::Hidden(true),
     ] {
@@ -570,6 +585,53 @@ fn cancel_and_external_capture_loss_end_the_whole_gesture() {
         } else {
             assert_eq!(h.stage.presentation(&id("T1")), Some(Presentation::Compact));
         }
+        assert!(h.stage.drain_events().next().is_none());
+    }
+}
+
+#[test]
+fn end_navigation_unlike_escape_also_releases_focus_on_another_island() {
+    for (cancel, keep_focus) in [
+        (Input::Key(NavigationKey::Escape), true),
+        (Input::EndNavigation, false),
+    ] {
+        let mut h = Host::new(true);
+        regressions::enable_prominent(&mut h);
+        for n in 1..=2 {
+            let mut a = timer(n);
+            a.channel = "manual".into();
+            h.upsert(a);
+        }
+        h.input(Input::Restore(regressions::group(
+            &["b"],
+            Point::new(200., 500.),
+        )));
+        h.upsert(snapshot("b", 1));
+        h.ticks(180);
+        h.click(h.center(Anchor::Dock));
+        h.ticks(180);
+        let row = open(&mut h).midpoint();
+        let b = h.anchor("b");
+        // 列表收起后 Dock 的排队提醒会接手，旧按压和失焦都不能处理它。
+        let waiting = ActivityId::new("other", "waiting");
+        h.input(alert_for(waiting.clone(), "alert"));
+        h.input(alert("call", "urgent"));
+        h.ticks(180);
+        assert!(h.stage.more_open_at(Anchor::Dock));
+        h.input(Input::Move(h.blob(&BlobId::Expanded(b)).contour.center));
+        h.input(Input::BeginNavigation);
+        h.input(left_down(row));
+        assert_eq!(h.stage.focus_anchor(), Some(b));
+        assert!(h.stage.pointer_captured());
+
+        h.input(cancel);
+        assert!(!h.stage.more_open() && !h.stage.pointer_captured());
+        assert_eq!(h.stage.focus_ring().is_some(), keep_focus);
+        assert_eq!(h.stage.can_navigate(), !keep_focus);
+        h.input(Input::Up(row));
+        let d = h.stage.arbiter().decision();
+        assert_eq!(d.expanded(Anchor::Dock), Some(&Owner::Alert(waiting)));
+        assert_eq!(d.expanded(b), Some(&Owner::Alert(id("call"))));
         assert!(h.stage.drain_events().next().is_none());
     }
 }
@@ -612,7 +674,10 @@ fn leaving_the_last_row_starts_one_collapse_then_a_new_return_delay() {
     let mut h = timers(20, true);
     open(&mut h);
     let start = entry(&h).midpoint();
-    let last = h.blob(&BlobId::Anchor(Anchor::More(5))).contour.rect();
+    let last = h
+        .blob(&BlobId::Anchor(Anchor::More(None, 5)))
+        .contour
+        .rect();
     for i in 1..=60 {
         let t = i as f32 / 60.;
         let p = Point::new(
@@ -649,6 +714,81 @@ fn leaving_the_last_row_starts_one_collapse_then_a_new_return_delay() {
     h.now += ON_DEMAND_LEAVE_DELAY;
     h.stage.expire(h.now);
     assert!(h.stage.arbiter().decision().dock.is_empty());
+}
+
+#[test]
+fn detached_row_press_survives_reordering_and_preemption_of_the_dock_list() {
+    let mut h = Host::new(true);
+    h.input(Input::Configure(
+        "other".into(),
+        regressions::prominent_policy(),
+    ));
+    let work = Rect::new(0., 0., 232., 1000.);
+    h.input(Input::Viewport(Viewport {
+        monitor: work,
+        work,
+    }));
+    let parked = ["x", "y", "z"];
+    h.input(Input::Restore(regressions::group(
+        &parked,
+        viewport().work.midpoint(),
+    )));
+    // 两岛各留一个完整单元，其余两个都折到自己的更多里。
+    let item = |name, priority| {
+        let mut a = snapshot(name, priority);
+        a.views.minimal = None;
+        a.views.compact_leading = Some(View::text(name, TextStyle::Label).frame(Some(120.), None));
+        a
+    };
+    for [first, second, third] in [["a", "b", "c"], parked] {
+        h.upsert(item(first, 4));
+        h.upsert(item(second, 2));
+        h.upsert(item(third, 1));
+    }
+    h.ticks(180);
+    let other = h.anchor("x");
+    assert!(matches!(other, Anchor::Detached(_)));
+    for anchor in [Anchor::Dock, other] {
+        let dots = h.stage.segments(&BlobId::Anchor(anchor)).last().unwrap();
+        assert_eq!(dots.kind, SegmentKind::Overflow(2));
+        let point = dots.rect.midpoint();
+        let owner = Owner::Overflow(anchor);
+        assert_eq!(
+            h.stage.hit_test(point).unwrap().owner.as_ref(),
+            Some(&owner)
+        );
+        h.click(point);
+        assert_eq!(h.stage.arbiter().decision().expanded(anchor), Some(&owner));
+    }
+    // 两次点击间不推进帧，等行可命中但还没到第一组的 450ms 移出期限。
+    h.ticks(36);
+    let first_row = |h: &Host, anchor: Anchor, name: &str| {
+        assert!(h.stage.more_open_at(anchor));
+        let row = anchor.row(0);
+        assert_eq!(h.anchor(name), row);
+        let point = h.center(row);
+        let hit = h.stage.hit_test(point).unwrap();
+        assert_eq!(
+            (hit.blob, hit.owner),
+            (BlobId::Anchor(row), Some(Owner::Activity(id(name))))
+        );
+        point
+    };
+    first_row(&h, Anchor::Dock, "b");
+    let point = first_row(&h, other, "y");
+    h.input(left_down(point));
+    h.upsert(item("c", 3));
+    assert_eq!(h.anchor("c"), Anchor::Dock.row(0));
+    assert!(h.stage.pointer_captured());
+    assert_eq!(first_row(&h, other, "y"), point);
+    let call = ActivityId::new("other", "call");
+    h.input(alert_for(call.clone(), "urgent"));
+    assert!(!h.stage.more_open_at(Anchor::Dock) && h.stage.pointer_captured());
+    assert_eq!(first_row(&h, other, "y"), point);
+    h.input(Input::Up(point));
+    let d = h.stage.arbiter().decision();
+    assert_eq!(d.expanded(other), Some(&Owner::Activity(id("y"))));
+    assert_eq!(d.expanded(Anchor::Dock), Some(&Owner::Alert(call)));
 }
 
 #[test]
@@ -706,7 +846,7 @@ fn replacing_a_user_expansion_or_being_preempted_does_not_restore_the_previous_o
         Some(Presentation::Compact)
     );
     h.input(Input::Key(NavigationKey::Escape));
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
     for start in [card.midpoint(), Point::new(card.midpoint().x, card.y + 74.)] {
         h.ticks(180);
         open(&mut h);
@@ -716,11 +856,11 @@ fn replacing_a_user_expansion_or_being_preempted_does_not_restore_the_previous_o
         assert!(!h.stage.pointer_captured() && !h.stage.more_open());
         h.input(Input::Up(card.midpoint()));
         assert_eq!(
-            h.stage.arbiter().decision().expanded,
-            Some(Owner::Alert(id("incoming")))
+            h.stage.arbiter().decision().expanded(Anchor::Dock),
+            Some(&Owner::Alert(id("incoming")))
         );
         h.input(Input::Command(HostCommand::Dismiss(id("incoming"))));
-        assert!(h.stage.arbiter().decision().expanded.is_none());
+        assert!(!h.stage.arbiter().decision().any_expanded());
         assert_eq!(h.stage.presentation(&id("T1")), Some(Presentation::Compact));
         h.input(Input::Move(entry(&h).midpoint()));
     }
@@ -750,8 +890,8 @@ fn banners_keep_their_original_stay_and_ttl_while_the_user_is_browsing() {
     );
     h.input(Input::OutsideDown);
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Alert(id("first")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("first")))
     );
     assert_eq!(h.stage.arbiter().next_deadline(), Some(h.now + remaining));
 }

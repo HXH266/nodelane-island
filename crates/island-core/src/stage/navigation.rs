@@ -60,8 +60,26 @@ impl<M: TextMeasurer> Stage<M> {
         self.navigation.is_some() || self.editor.is_some()
     }
 
+    /// 菜单、正文编辑或键盘导航当前保护的常驻胶囊，供宿主判断其他岛是否仍需跟踪指针。
+    pub fn focus_anchor(&self) -> Option<Anchor> {
+        self.menu
+            .as_ref()
+            .map(|menu| &menu.target)
+            .or_else(|| self.editor.as_ref().map(|(hit, _)| hit))
+            .or_else(|| self.navigation.as_ref().map(|nav| &nav.focus))
+            .map(|hit| hit.blob.anchor().parent())
+    }
+
+    /// 临时岛已接管键盘时，撤销桌面上尚未兑现的编辑授权，保留已展开的正文。
+    pub fn cancel_autofocus(&mut self) {
+        self.pending_editor = None;
+    }
+
     pub fn focus_ring(&self) -> Option<FocusRing> {
         let nav = self.navigation.as_ref()?;
+        if self.page_drag_blob() == Some(nav.focus.blob) {
+            return None;
+        }
         let (target, outline_of) = self.focus_contour(&nav.focus, true)?;
         let width = 2.;
         let centerline = 2. + width * 0.5;
@@ -120,10 +138,9 @@ impl<M: TextMeasurer> Stage<M> {
                 .find(|t| t.id == hit.blob)?
                 .segments
                 .first()?;
-            let button =
-                slot.layout.primitives.iter().find(|p| {
-                    &p.id == node && p.paint.interactive() && self.content.current_page(p)
-                })?;
+            let button = slot.layout.primitives.iter().find(|p| {
+                &p.id == node && p.paint.interactive() && self.content.current_page(&slot.owner, p)
+            })?;
             if button.page.is_some() {
                 // 页内容还没到位时不能把焦点环画在上一页的操作上。
                 return None;
@@ -160,15 +177,57 @@ impl<M: TextMeasurer> Stage<M> {
         Some((body.contour(self.reduced), Some(body.id)))
     }
 
-    /// Built only on input or a new layout, in layout order (never paint/Z order).
+    fn keyboard_ready(&self, hit: &Hit) -> bool {
+        if hit.control().is_some() {
+            // 控件和长按共用中心命中复核，不能激活尚未到位的翻页内容。
+            return self.focus_contour(hit, false).is_some();
+        }
+        if !matches!(hit.owner, Some(Owner::Alert(_))) {
+            return true;
+        }
+        let Some((contour, _)) = self.focus_contour(hit, false) else {
+            return false;
+        };
+        let rect = contour.rect();
+        let inset = rect.capsule_radius().min(1.);
+        if inset <= 0. || !self.alert_ready(hit) {
+            return false;
+        }
+        // peek 只取自身单元。竖排锚点可能挡住边中点，沿内缩后圆角的 45° 方向补查四角。
+        let Point { x, y } = contour.center;
+        let inner = rect.outset(-inset);
+        let radius = (contour.blob.radius - inset).max(0.);
+        let corners = inner.outset(-radius * (1. - std::f32::consts::FRAC_1_SQRT_2));
+        let visible = |p| {
+            // 本条的可用子控件也能证明提醒可见，实际激活仍交给原本体焦点。
+            self.hit_test(p).is_some_and(|front| {
+                !front.blocked && front.blob == hit.blob && front.owner == hit.owner
+            })
+        };
+        // shortcut: 每次激活最多检查九点，若需识别任意窄缝再按遮挡轮廓求交。
+        visible(contour.center)
+            || visible(Point::new(inner.x, y))
+            || visible(Point::new(inner.right(), y))
+            || visible(Point::new(x, inner.y))
+            || visible(Point::new(x, inner.bottom()))
+            || [corners.x, corners.right()].into_iter().any(|x| {
+                visible(Point::new(x, corners.y)) || visible(Point::new(x, corners.bottom()))
+            })
+    }
+
+    /// 只在输入或重排时按布局顺序生成。展开体和更多只接管各自锚点的导航。
     fn navigation_targets(&self) -> Vec<Hit> {
         let mut targets = Vec::new();
-        let mut empty = None;
-        if let Some(t) = self
-            .last_targets
-            .iter()
-            .find(|t| matches!(t.id, BlobId::Expanded(_)))
-        {
+        let mut idle = None;
+        let visible = |t: &&Target| {
+            (!self.arbiter.hidden() || t.id.fullscreen_visible(self.arbiter.decision()))
+                && self.body(&t.id).is_some_and(|b| b.hidden.target != 0.)
+        };
+        for t in self.last_targets.iter().filter(visible) {
+            let BlobId::Expanded(anchor) = t.id else {
+                continue;
+            };
+            let start = targets.len();
             let slot = &t.segments[0];
             let hit = Hit {
                 blob: t.id,
@@ -185,7 +244,7 @@ impl<M: TextMeasurer> Stage<M> {
                     .enumerate()
                     .filter(|(i, p)| {
                         p.paint.interactive()
-                            && self.content.current_page(p)
+                            && self.content.current_page(&slot.owner, p)
                             && p.opacity > 0.
                             && p.rect.width > 0.
                             && p.rect.height > 0.
@@ -193,7 +252,7 @@ impl<M: TextMeasurer> Stage<M> {
                             && !items[i + 1..].iter().any(|front| {
                                 (front.paint.interactive() || front.paint.blocks_input())
                                     && front.opacity > 0.
-                                    && self.content.current_page(front)
+                                    && self.content.current_page(&slot.owner, front)
                                     && front.paint.control_contains(front.rect, front.radius, p.rect.midpoint())
                             })
                     })
@@ -207,68 +266,85 @@ impl<M: TextMeasurer> Stage<M> {
                     }),
             );
             // 只读翻页区和有主操作的提醒本体也能承接焦点。
-            if slot.layout.pager.is_some() && !targets.iter().any(|h| self.page_focus(h))
+            if slot.layout.pager.is_some() && !targets[start..].iter().any(|h| self.page_focus(h))
                 || hit.alert_action(&self.arbiter).is_some()
+                || targets.len() == start
+                    && (matches!(slot.owner, Owner::Alert(_))
+                        || !self.arbiter.allows_anchor_click(anchor))
             {
                 targets.push(hit);
-                return targets;
-            }
-            if !targets.is_empty() {
-                return targets;
-            }
-            // A prominent Alert owns input until it ends. A buttonless banner
-            // can still be focused when no Activity is available.
-            if !self.arbiter.allows_anchor_click() {
-                targets.push(hit);
-                return targets;
-            }
-            if matches!(slot.owner, Owner::Alert(_)) {
-                empty = Some(hit);
             }
         }
-        for target in self
-            .last_targets
-            .iter()
-            .filter(|t| matches!(t.id, BlobId::Anchor(_)) && (!self.more_open() || t.id.more()))
-        {
-            if self.body(&target.id).is_none_or(|b| b.hidden.target == 0.) {
+        let expanded = targets.len();
+        for target in self.last_targets.iter().filter(visible) {
+            let BlobId::Anchor(anchor) = target.id else {
+                continue;
+            };
+            if !self.arbiter.allows_anchor_click(anchor)
+                || self.more_open_at(anchor) && !target.id.more()
+            {
                 continue;
             }
-            if target.segments.is_empty() && !target.absorbed && empty.is_none() {
-                empty = Some(Hit {
-                    blob: target.id,
-                    owner: None,
-                    button: None,
-                    toggle: None,
-                    slider: None,
-                    blocked: false,
-                });
+            let hit = Hit {
+                blob: target.id,
+                owner: None,
+                button: None,
+                toggle: None,
+                slider: None,
+                blocked: false,
+            };
+            if target.segments.is_empty() && !target.anchor {
+                // 黑条按原布局顺序占一位；没有常驻或可唤出单元的 Dock 仍按 Idle 排最后。
+                if self.auto_hide(anchor).is_bar()
+                    && (!self.arbiter.decision().members(anchor).is_empty()
+                        || target.id.dock() && self.arbiter.can_summon_on_demand())
+                {
+                    targets.push(hit);
+                } else {
+                    idle.get_or_insert(hit);
+                }
+                continue;
             }
+            // 控件接管本岛的导航时仍能打开更多；无操作的 banner 不遮掉普通单元。
+            let controls = targets[..expanded].iter().any(|h| {
+                *h.blob.anchor() == anchor
+                    && (h.control().is_some()
+                        || h.alert_action(&self.arbiter).is_some()
+                        || self.page_focus(h))
+            });
             targets.extend(
                 target
                     .segments
                     .iter()
-                    .filter(|s| !matches!(s.owner, Owner::Overflow(Anchor::Detached(_))))
+                    .filter(|s| !controls || matches!(s.owner, Owner::Overflow(_)))
                     .map(|s| Hit {
-                        blob: target.id,
                         owner: Some(s.owner.clone()),
-                        button: None,
-                        toggle: None,
-                        slider: None,
-                        blocked: false,
+                        ..hit.clone()
                     }),
             );
         }
-        targets.extend(empty);
+        targets.extend(idle);
         targets
     }
 
-    fn initial_focus(&self, targets: &[Hit]) -> Option<Hit> {
-        let expanded = self.arbiter.decision().expanded.as_ref();
-        expanded
-            .and_then(|owner| targets.iter().find(|h| h.owner.as_ref() == Some(owner)))
-            .or_else(|| targets.first())
-            .cloned()
+    fn initial_focus(&mut self, targets: &[Hit]) -> Option<Hit> {
+        let previous = self.focus_anchor();
+        let hovered = self.hover.as_ref().map(|h| h.blob.anchor().parent());
+        targets
+            .iter()
+            .min_by_key(|h| {
+                let anchor = h.blob.anchor().parent();
+                let owner = self.arbiter.decision().expanded(anchor);
+                let expanded = h.blob.more() || owner.is_some() && h.owner.as_ref() == owner;
+                // 同岛换主优先留在原锚点。新会话优先当前阅读的展开体，避免其他岛的提醒抢焦点。
+                (
+                    previous != Some(anchor),
+                    !expanded,
+                    expanded && hovered != Some(anchor),
+                    matches!(owner, Some(Owner::Alert(_))),
+                )
+            })
+            .and_then(|hit| self.resolve_navigation_target(hit, false))
     }
 
     fn navigation_blocked(&self) -> bool {
@@ -284,27 +360,41 @@ impl<M: TextMeasurer> Stage<M> {
         if self.navigation_blocked() {
             return;
         }
-        // 授权后先还原黑条背后的 Dock，再从实际单元解析焦点。
-        if self.dock_bar {
-            self.dock_bar = false;
-            if self.arbiter.can_summon_on_demand() {
-                self.arbiter.click_idle(self.now);
-            }
-            self.sync(None);
-        }
         if let Some(focus) = self.initial_focus(&self.navigation_targets()) {
             self.focus_navigation(focus);
-            self.hold_reading();
+        }
+    }
+
+    // 选中占位后才唤出该组。按新布局的首尾移焦，不能沿用收起前的单元或下标。
+    fn resolve_navigation_target(&mut self, hit: &Hit, reverse: bool) -> Option<Hit> {
+        let anchor = hit.blob.anchor().parent();
+        if !self.auto_hide(anchor).is_bar() {
+            return Some(hit.clone());
+        }
+        self.wake_anchor(anchor);
+        if anchor == Anchor::Dock && self.arbiter.can_summon_on_demand() {
+            self.arbiter.click_idle(self.now);
+        }
+        self.sync(None);
+        let mut group = self
+            .navigation_targets()
+            .into_iter()
+            .filter(|h| h.blob.moves_with(anchor));
+        if reverse {
+            group.next_back()
+        } else {
+            group.next()
         }
     }
 
     // 只在选取或重新解析焦点时构建读屏名称，避免逐帧格式化和朗读活动正文。
     fn focus_navigation(&mut self, focus: Hit) {
-        let name: Option<Arc<str>> = match (focus.blob, focus.owner.as_ref(), &self.selector) {
+        let anchor = focus.blob.anchor().parent();
+        let name: Option<Arc<str>> = match (focus.blob, focus.owner.as_ref()) {
             // 键盘展开会在正文淡入前确定焦点。读屏名称取目标图元，激活仍须复核实时命中。
-            (BlobId::Expanded(_), Some(Owner::Activity(_)), _)
+            (BlobId::Expanded(_), Some(owner @ Owner::Activity(_)))
                 if let Some((node, path)) = &focus.button
-                    && let Some(t) = self.content.scroll()
+                    && let Some(t) = self.content.scroll(owner)
                     && t.item.id == *node
                     && t.item.path == *path
                     && let Some(options) = t.item.paint.editor() =>
@@ -318,11 +408,13 @@ impl<M: TextMeasurer> Stage<M> {
                     .into(),
                 )
             }
-            (_, Some(Owner::Alert(id)), _) if focus.alert_action(&self.arbiter).is_some() => {
+            (_, Some(Owner::Alert(id))) if focus.alert_action(&self.arbiter).is_some() => {
                 Some(format!("打开{}提醒", self.arbiter.plugin_name(&id.plugin)).into())
             }
-            (BlobId::Anchor(Anchor::Dock), Some(Owner::Overflow(_)), _) => Some("更多活动".into()),
-            (BlobId::Anchor(Anchor::More(row)), Some(owner), Some(more)) => {
+            (BlobId::Anchor(_), Some(Owner::Overflow(_))) => Some("更多活动".into()),
+            (BlobId::Anchor(Anchor::More(_, row)), Some(owner))
+                if let Some(more) = self.selectors.get(&anchor) =>
+            {
                 self.arbiter.channel(owner).map(|(id, _)| {
                     let index = more.top + usize::from(row) + 1;
                     let name = self.arbiter.plugin_name(&id.plugin);
@@ -346,12 +438,12 @@ impl<M: TextMeasurer> Stage<M> {
             }),
             opacity: previous.map_or_else(|| Spring::with_velocity(0., 1., 0.), |nav| nav.opacity),
         });
+        self.hold_reading();
     }
 
     fn page_focus(&self, hit: &Hit) -> bool {
-        self.content.pager.as_ref().is_some_and(|pager| {
-            hit.blob == pager.blob
-                && hit.owner.as_ref() == Some(&pager.owner)
+        self.content.pager(hit.blob).is_some_and(|pager| {
+            hit.owner.as_ref() == Some(&pager.owner)
                 && hit
                     .control()
                     .is_none_or(|(_, path)| path.slot == pager.layout.path.slot)
@@ -361,7 +453,9 @@ impl<M: TextMeasurer> Stage<M> {
     pub(super) fn reconcile_interaction(&mut self) {
         self.reconcile_menu();
         // 等待挂载期间目标也可能换文档，即使尚无可见内容变化也要撤销旧授权。
-        if self.pending_editor.is_some() && self.autofocus() != self.pending_editor {
+        if let Some(hit) = &self.pending_editor
+            && self.autofocus(hit.blob.anchor().parent()) != self.pending_editor
+        {
             self.pending_editor = None;
         }
         // 编辑焦点不能像导航焦点一样回退到相邻目标。
@@ -384,10 +478,10 @@ impl<M: TextMeasurer> Stage<M> {
                 // 分页器换成普通内容时也优先留在原 Slot，不能跳到固定的快捷动作。
                 .or_else(|| {
                     targets.iter().find(|h| {
-                        self.page_focus(&nav.focus) && self.page_focus(h)
-                            || h.owner == nav.focus.owner
-                                && matches!((nav.focus.control(), h.control()),
-                                    (Some((_, a)), Some((_, b))) if a.slot == b.slot)
+                        h.owner == nav.focus.owner
+                            && (self.page_focus(&nav.focus) && self.page_focus(h)
+                                || matches!((nav.focus.control(), h.control()),
+                                    (Some((_, a)), Some((_, b))) if a.slot == b.slot))
                     })
                 })
                 .or_else(|| {
@@ -404,15 +498,9 @@ impl<M: TextMeasurer> Stage<M> {
             }
         }
         self.reconcile_button();
-        if self.menu_open() || self.navigating() {
+        if self.navigation.is_none() && (self.menu_open() || self.editing()) {
             self.hold_reading();
         }
-    }
-
-    pub(super) fn hold_reading(&mut self) {
-        self.collapse_at = None;
-        self.arbiter.dock_hover(true, self.now);
-        self.arbiter.banner_hover(true, self.now);
     }
 
     pub(super) fn resume_pointer(&mut self) {
@@ -438,22 +526,65 @@ impl<M: TextMeasurer> Stage<M> {
         }
     }
 
+    /// 切换前台时结束所有「更多」，普通 Esc 仍由当前交互所在组处理。
+    pub fn dismiss_more(&mut self) {
+        if !self.arbiter.close_user_expansions(true, self.now) {
+            return;
+        }
+        self.stationary_click
+            .take_if(|(blob, _)| self.selectors.contains_key(&blob.anchor().parent()));
+        self.sync(None);
+    }
+
+    fn focus_more(&mut self, key: NavigationKey) -> bool {
+        use NavigationKey::*;
+        let Some(nav) = self.navigation.as_ref().filter(|n| n.focus.blob.more()) else {
+            return false;
+        };
+        let anchor = nav.focus.blob.anchor().parent();
+        // 只有一岛时 Tab 在全部候选间循环。多岛先逐行滚动，到列表两端才转入桌面环。
+        let step = match key {
+            Tab | BackTab if self.last_targets.iter().any(|t| !t.id.moves_with(anchor)) => {
+                if key == Tab { Right } else { Left }
+            }
+            _ => key,
+        };
+        let previous = (step != key).then(|| nav.focus.clone());
+        let Some(row) = self.navigate_more(step) else {
+            return false;
+        };
+        // 行号只在所属列表内有效，滚动后同一行的 Activity 也可能已变。
+        if self.navigating()
+            && let Some(next) = self
+                .navigation_targets()
+                .into_iter()
+                .find(|h| h.blob == BlobId::Anchor(anchor.row(row as u8)))
+        {
+            if previous.as_ref() == Some(&next) {
+                return false;
+            }
+            self.focus_navigation(next);
+        }
+        true
+    }
+
     pub(super) fn navigation_key(&mut self, key: NavigationKey, at: Duration) {
-        if self.editor.is_some() && key == NavigationKey::Escape {
+        if let Some((hit, _)) = &self.editor
+            && key == NavigationKey::Escape
+        {
+            let anchor = hit.blob.anchor().parent();
             self.exit_interaction();
-            self.close_user_expansion();
+            self.close_at(anchor);
             return;
         }
         // 按下到松手或失去捕获期间，菜单不能截走手势的结束事件；Esc 仍可退出导航。
         if key != NavigationKey::Escape && (self.pressed.is_some() || self.capturing()) {
             return;
         }
-        if let Some(row) = self.navigate_more(key) {
-            if self.navigating()
-                && let Some(next) = self.navigation_targets().get(row)
-            {
-                self.focus_navigation(next.clone());
-            }
+        let Some(anchor) = self.focus_anchor() else {
+            return;
+        };
+        if self.focus_more(key) {
             return;
         }
         let Some(nav) = &self.navigation else { return };
@@ -466,10 +597,9 @@ impl<M: TextMeasurer> Stage<M> {
         {
             return;
         }
-        // 接受连续翻页，但焦点随新页到位前，回车和调值不能触发未显示的动作。
-        let ready =
-            || nav.focus.control().is_none() || self.focus_contour(&nav.focus, false).is_some();
-        let key = if matches!(nav.focus.blob, BlobId::Anchor(a) if self.vertical(a)) {
+        let reading = nav.focus.owner.as_ref() == self.arbiter.decision().expanded(anchor)
+            && nav.focus.owner.is_some();
+        let key = if !reading && matches!(nav.focus.blob, BlobId::Anchor(a) if self.vertical(a)) {
             match key {
                 NavigationKey::Up => NavigationKey::Left,
                 NavigationKey::Down => NavigationKey::Right,
@@ -481,19 +611,21 @@ impl<M: TextMeasurer> Stage<M> {
         match key {
             NavigationKey::Escape => {
                 self.exit_interaction();
-                self.close();
+                self.close_at(anchor);
             }
             NavigationKey::Preferences => {
                 // Ctrl+, 和应用键定位当前渠道；菜单首项则直达插件设置。
-                let target = nav
-                    .focus
+                let target = self
+                    .menu
+                    .as_ref()
+                    .map_or(&nav.focus, |menu| &menu.target)
                     .owner
                     .as_ref()
                     .and_then(|o| self.arbiter.channel(o))
                     .map_or(PreferencesTarget::Home, |(id, _)| {
                         PreferencesTarget::Channel(id)
                     });
-                self.host_action(MenuAction::Preferences(target));
+                self.host_action(MenuAction::Preferences(target), anchor);
             }
             NavigationKey::ContextMenu => {
                 if let Some((contour, _)) = self.focus_contour(&nav.focus, false) {
@@ -505,7 +637,7 @@ impl<M: TextMeasurer> Stage<M> {
                 }
             }
             NavigationKey::Enter | NavigationKey::Space => {
-                if !ready() || !self.alert_ready(&nav.focus) {
+                if !self.keyboard_ready(&nav.focus) {
                     return;
                 }
                 let hit = nav.focus.clone();
@@ -526,7 +658,7 @@ impl<M: TextMeasurer> Stage<M> {
                 } else {
                     0.01
                 };
-                if ready() {
+                if self.keyboard_ready(&nav.focus) {
                     self.step_slider(nav.focus.clone(), step);
                 }
             }
@@ -539,18 +671,26 @@ impl<M: TextMeasurer> Stage<M> {
                     let index = targets.iter().position(|h| h == &nav.focus);
                     let reverse = matches!(key, NavigationKey::BackTab | NavigationKey::Left);
                     let next = &targets[cycle(index, targets.len(), reverse)];
-                    self.focus_navigation(next.clone());
+                    if let Some(focus) = self.resolve_navigation_target(next, reverse) {
+                        self.focus_navigation(focus);
+                    }
                 }
             }
             NavigationKey::Up
             | NavigationKey::Down
             | NavigationKey::PageUp
             | NavigationKey::PageDown => {
+                if !reading {
+                    return;
+                }
+                // 没有控件的正文由其单元承接焦点，滚动仍交给对应展开体。
+                let blob = BlobId::Expanded(anchor);
                 let down = matches!(key, NavigationKey::Down | NavigationKey::PageDown);
-                if self.has_pages() {
-                    self.turn_page(down);
+                if self.has_pages(blob) {
+                    self.turn_page(blob, down);
                 } else {
                     self.scroll_by(
+                        blob,
                         if down { 1. } else { -1. },
                         matches!(key, NavigationKey::PageUp | NavigationKey::PageDown),
                     );

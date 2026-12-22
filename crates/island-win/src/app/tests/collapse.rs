@@ -353,7 +353,7 @@ fn only_free_window_motion_can_switch_the_activity_being_read() -> Result<(), Er
             now += Duration::from_millis(200);
             app.stage.expire(now);
             let owner = |name| Owner::Activity(ActivityId::new("region", name));
-            assert_eq!(app.stage.reading_owner(), Some(&owner("first")));
+            assert!(app.stage.reading_owners().eq([&owner("first")]));
             let next = POINT {
                 x: screen.x + 1,
                 ..screen
@@ -362,12 +362,12 @@ fn only_free_window_motion_can_switch_the_activity_being_read() -> Result<(), Er
             app.pointer_motion(next, now, false)?;
             now += Duration::from_millis(200);
             app.stage.expire(now);
-            assert_eq!(app.stage.reading_owner(), Some(&owner("first")));
+            assert!(app.stage.reading_owners().eq([&owner("first")]));
             // 同坐标的真实自由移动不能被先到的钩子消息吞掉。
             app.pointer_message(&mouse_screen(app, WM_MOUSEMOVE, next), now)?;
             now += Duration::from_millis(150);
             app.stage.expire(now);
-            assert_eq!(app.stage.reading_owner(), Some(&owner("second")));
+            assert!(app.stage.reading_owners().eq([&owner("second")]));
             Ok(())
         },
         |_| {},
@@ -397,7 +397,7 @@ fn reduced_side_readout_remains_reachable_across_the_transparent_gap() -> Result
             settle(&mut app.stage, &mut now);
             app.draw(false, now)?;
             app.sync_hook(now)?;
-            assert!(app.stage.arbiter().decision().expanded.is_none());
+            assert!(!app.stage.arbiter().decision().any_expanded());
             // 无液桥时，离开输入窗的那几像素只能由阅读保护跟踪。
             let gap = Point::new(p.x + 20., p.y);
             assert!(!app.hits_island(gap));
@@ -411,7 +411,7 @@ fn reduced_side_readout_remains_reachable_across_the_transparent_gap() -> Result
                 app.pointer_message(&mouse(app, kind, q), now)?;
             }
             assert!(matches!(
-                app.stage.arbiter().decision().expanded,
+                app.stage.arbiter().decision().expanded(Anchor::Dock),
                 Some(Owner::Activity(_))
             ));
             Ok(())
@@ -482,7 +482,13 @@ fn refused_navigation_and_external_window_events_preserve_the_menu_owner() -> Re
                 .unwrap()
                 .contour
                 .center;
-            let owner = app.stage.arbiter().decision().expanded.clone().unwrap();
+            let owner = app
+                .stage
+                .arbiter()
+                .decision()
+                .expanded(Anchor::Dock)
+                .unwrap()
+                .clone();
             for (kind, switch_window) in [
                 (hook::WINDOW_INTERACTION, true),
                 (hook::POINTER_INTERACTION, false),
@@ -496,7 +502,7 @@ fn refused_navigation_and_external_window_events_preserve_the_menu_owner() -> Re
                 keyboard::tests::DENY_FOREGROUND.set(false);
                 assert!(app.stage.menu_open() && !app.stage.navigating());
                 assert_eq!(
-                    app.stage.arbiter().decision().expanded.as_ref(),
+                    app.stage.arbiter().decision().expanded(Anchor::Dock),
                     Some(&owner)
                 );
                 assert_eq!(keyboard::foreground_window(), external.window);
@@ -524,7 +530,7 @@ fn refused_navigation_and_external_window_events_preserve_the_menu_owner() -> Re
                 // A second queued WinEvent from the retired menu must not collapse the panel.
                 app.pointer_message(&event, now)?;
                 assert_eq!(
-                    app.stage.arbiter().decision().expanded.as_ref(),
+                    app.stage.arbiter().decision().expanded(Anchor::Dock),
                     Some(&owner)
                 );
                 keyboard::tests::FOREGROUND.set(Some(external.window));
@@ -713,7 +719,10 @@ fn shortcuts_open_on_demand_without_activating_keyboard_navigation() -> Result<(
             // SAFETY: 只读本测试 UI 线程的实际键盘焦点。
             assert_eq!(unsafe { GetFocus() }, input);
             send(app, WM_KEYDOWN, VK_RETURN.0 as usize, 0)?;
-            assert_eq!(app.stage.arbiter().decision().expanded, Some(first));
+            assert_eq!(
+                app.stage.arbiter().decision().expanded(Anchor::Dock),
+                Some(&first)
+            );
             let before = app.stats.frame;
             send(app, WM_KEYDOWN, VK_ESCAPE.0 as usize, 0)?;
             assert_eq!(app.stats.frame, before);
@@ -727,7 +736,7 @@ fn shortcuts_open_on_demand_without_activating_keyboard_navigation() -> Result<(
                     0
                 );
             }
-            assert!(app.stage.arbiter().decision().expanded.is_none());
+            assert!(!app.stage.arbiter().decision().any_expanded());
             let due = app.stage.arbiter().next_deadline().unwrap();
             app.stage.expire(due);
             assert!(app.stage.arbiter().decision().dock.is_empty());
@@ -753,7 +762,7 @@ fn shortcuts_open_on_demand_without_activating_keyboard_navigation() -> Result<(
             send(app, WM_KEYDOWN, VK_DOWN.0 as usize, 0)?;
             assert_eq!(
                 app.stage.focus_ring().unwrap().outline_of,
-                Some(BlobId::Anchor(Anchor::More(1)))
+                Some(BlobId::Anchor(Anchor::More(None, 1)))
             );
             assert_eq!(
                 app.stage
@@ -766,8 +775,8 @@ fn shortcuts_open_on_demand_without_activating_keyboard_navigation() -> Result<(
             send(app, WM_KEYDOWN, VK_TAB.0 as usize, 0)?;
             send(app, WM_KEYDOWN, VK_RETURN.0 as usize, 0)?;
             assert_eq!(
-                app.stage.arbiter().decision().expanded,
-                Some(Owner::Activity(ActivityId::new("region", "fourth")))
+                app.stage.arbiter().decision().expanded(Anchor::Dock),
+                Some(&Owner::Activity(ActivityId::new("region", "fourth")))
             );
             send(app, WM_KEYDOWN, VK_ESCAPE.0 as usize, 0)?;
             assert!(!app.stage.navigating() && !app.stage.more_open());
@@ -809,8 +818,11 @@ fn shortcuts_open_on_demand_without_activating_keyboard_navigation() -> Result<(
                 Default::default(),
             ))?;
             app.messages(&rx, start, &mut |_| {})?;
-            let third = Some(Owner::Activity(target));
-            assert_eq!(app.stage.arbiter().decision().expanded, third);
+            let third = Owner::Activity(target);
+            assert_eq!(
+                app.stage.arbiter().decision().expanded(Anchor::Dock),
+                Some(&third)
+            );
             let assert_passive = |app: &App| {
                 assert!(app.keyboard_focus.is_none() && !app.stage.navigating());
                 assert!(app.stage.focus_ring().is_none());
@@ -841,7 +853,10 @@ fn shortcuts_open_on_demand_without_activating_keyboard_navigation() -> Result<(
                 Default::default(),
             ))?;
             app.messages(&rx, start, &mut |_| {})?;
-            assert_eq!(app.stage.arbiter().decision().expanded, third);
+            assert_eq!(
+                app.stage.arbiter().decision().expanded(Anchor::Dock),
+                Some(&third)
+            );
             assert_passive(app);
             // 命令完成前指针已移走，仍使用触发点；已核销的序号和离屏矩形不得替换它。
             let point = app.display.screen(app.display.viewport().work.midpoint());
@@ -909,17 +924,26 @@ fn shortcuts_open_on_demand_without_activating_keyboard_navigation() -> Result<(
             keyboard::tests::DENY_FOREGROUND.set(true);
             toggle(app)?;
             keyboard::tests::DENY_FOREGROUND.set(false);
-            let second = Some(Owner::Activity(ActivityId::new("region", "second")));
-            assert_eq!(app.stage.arbiter().decision().expanded, second);
+            let second = Owner::Activity(ActivityId::new("region", "second"));
+            assert_eq!(
+                app.stage.arbiter().decision().expanded(Anchor::Dock),
+                Some(&second)
+            );
             assert_passive(app);
             let serial = external.record(true)?;
             keyboard::tests::FOREGROUND.set(Some(input));
             toggle(app)?;
-            assert_eq!(app.stage.arbiter().decision().expanded, second);
+            assert_eq!(
+                app.stage.arbiter().decision().expanded(Anchor::Dock),
+                Some(&second)
+            );
             assert!(tx.captured_hotkey().is_none());
             keyboard::tests::FOREGROUND.set(Some(external.window));
             toggle(app)?;
-            assert_eq!(app.stage.arbiter().decision().expanded, second);
+            assert_eq!(
+                app.stage.arbiter().decision().expanded(Anchor::Dock),
+                Some(&second)
+            );
             let captured = Some((serial, config.binding));
             assert_eq!(tx.captured_hotkey(), captured);
             // SAFETY: 录制时向自有输入窗投递；刻意等到取消并开始下一次录制后才消费。
@@ -932,11 +956,14 @@ fn shortcuts_open_on_demand_without_activating_keyboard_navigation() -> Result<(
             unsafe { PostMessageW(Some(input), WM_HOTKEY, WPARAM(2), LPARAM(data))? };
             keyboard::finish_recording(input);
             app.messages(&rx, start, &mut |_| {})?;
-            assert_eq!(app.stage.arbiter().decision().expanded, second);
+            assert_eq!(
+                app.stage.arbiter().decision().expanded(Anchor::Dock),
+                Some(&second)
+            );
             // 私有桌面直接投递的按键没有物理间隔，跨过 Windows 最粗的 15.625 ms 时钟刻度。
             thread::sleep(Duration::from_millis(16));
             toggle(app)?;
-            assert!(app.stage.arbiter().decision().expanded.is_none());
+            assert!(!app.stage.arbiter().decision().any_expanded());
             assert_passive(app);
 
             // 把插件键转回宿主。原插件在配置受理前退出，旧路由立即失效，预留仍生效。
@@ -948,7 +975,7 @@ fn shortcuts_open_on_demand_without_activating_keyboard_navigation() -> Result<(
             tx.send(Input::Commands("region".into(), 6, Arc::default()))?;
             toggle(app)?;
             assert!(
-                tx.hotkey_status().is_empty() && app.stage.arbiter().decision().expanded.is_none()
+                tx.hotkey_status().is_empty() && !app.stage.arbiter().decision().any_expanded()
             );
             assert!(Registration::new(app.render_window.0, 3, config.binding).is_err());
             tx.finish_hotkeys(Some(Bindings::from([(PAUSE.into(), config)])))?;
@@ -1614,8 +1641,13 @@ fn saturated_snapshots_allow_clicks_and_frames_before_the_last_update_then_sleep
                 s.click(point).unwrap();
                 (round, s.stats.frame, s.presents(), s.now)
             });
-            (s.stage.arbiter().decision().expanded.is_some() && s.presents() >= presents + 3).then(
-                || {
+            (s.stage
+                .arbiter()
+                .decision()
+                .expanded(Anchor::Dock)
+                .is_some()
+                && s.presents() >= presents + 3)
+                .then(|| {
                     (
                         from,
                         round,
@@ -1623,8 +1655,7 @@ fn saturated_snapshots_allow_clicks_and_frames_before_the_last_update_then_sleep
                         s.presents() - presents,
                         s.now - at,
                     )
-                },
-            )
+                })
         });
         writer.join().unwrap();
         eprintln!(
@@ -1633,7 +1664,7 @@ fn saturated_snapshots_allow_clicks_and_frames_before_the_last_update_then_sleep
         assert!(from < to && to < ROUNDS && frames >= 3);
         desktop.input.send(Input::OutsideDown).unwrap();
         desktop.until(|s| {
-            (settled(s) && s.stage.arbiter().decision().expanded.is_none()).then(|| {
+            (settled(s) && !s.stage.arbiter().decision().any_expanded()).then(|| {
                 for i in 0..16 {
                     let id = ActivityId::new("region", &i.to_string());
                     let last = s.stage.arbiter().activity(&id).unwrap();
@@ -1648,16 +1679,33 @@ fn saturated_snapshots_allow_clicks_and_frames_before_the_last_update_then_sleep
 #[test]
 fn fullscreen_deadline_releases_press_or_drag_and_old_region_while_prominent_stays()
 -> Result<(), Error> {
-    for (drag, in_frame) in [(false, false), (false, true), (true, false), (true, true)] {
+    let run = |same: bool, drag: bool, in_frame: bool| {
         desktop_fixture(
             vec![],
             move |app, _| {
                 let mut now = Duration::ZERO;
                 let placement = Placement::clamped(0.25, 0.6);
                 let p = app.display.viewport().restore(placement);
-                let hit = |app: &App| {
+                let hit = |app: &App, point| {
                     OwnedRegion::from_window(app.input_window.0)
-                        .contains(app.display.screen(p), app.display)
+                        .contains(app.display.screen(point), app.display)
+                };
+                let center = |app: &App, id| {
+                    app.stage
+                        .frame()
+                        .blobs
+                        .iter()
+                        .find(|b| b.id == id)
+                        .unwrap()
+                        .contour
+                        .center
+                };
+                let check_capture = |app: &App, held: bool| {
+                    assert_eq!(app.stage.capturing(), held && drag);
+                    assert_eq!(app.stage.pointer_captured(), held);
+                    assert_eq!(app.captured.is_some(), held);
+                    // SAFETY: 在私有桌面的 UI 线程核对实际捕获，包括尚未起拖的普通按下。
+                    assert_eq!(unsafe { GetCapture() } == app.input_window.0, held);
                 };
                 let mut policy = PluginPolicy::default();
                 policy.overrides.insert(
@@ -1670,16 +1718,29 @@ fn fullscreen_deadline_releases_press_or_drag_and_old_region_while_prominent_sta
                 );
                 app.stage
                     .handle(Input::Configure("region".into(), policy), now);
+                // 提醒由 region 发布；仅同插件的分岛接收它，优先于 Dock 上的高优先级活动。
+                let plugin = if same { "region" } else { "music" };
                 app.stage.handle(
                     Input::Restore(DetachedGroup {
-                        members: vec![ActivityId::new("region", "first")],
+                        members: vec![ActivityId::new(plugin, "first")],
                         placement,
                     }),
                     now,
                 );
-                app.stage.handle(activity("first", 1), now);
+                app.stage.handle(plugin_activity(plugin, "first", 1), now);
+                if same {
+                    app.stage.handle(activity("second", 2), now);
+                }
                 settle(&mut app.stage, &mut now);
                 app.draw(false, now)?;
+                let pressed = *app.stage.hit_test(p).unwrap().blob.anchor();
+                assert!(matches!(pressed, Anchor::Detached(_)));
+                let (allowed, excluded) = if same {
+                    (pressed, center(app, BlobId::Anchor(Anchor::Dock)))
+                } else {
+                    (Anchor::Dock, p)
+                };
+                assert!(hit(app, p) && hit(app, excluded));
                 app.pointer_message(&mouse(app, WM_LBUTTONDOWN, p), now)?;
                 if drag {
                     app.pointer_message(
@@ -1687,17 +1748,21 @@ fn fullscreen_deadline_releases_press_or_drag_and_old_region_while_prominent_sta
                         now,
                     )?;
                 }
-                assert_eq!(app.stage.capturing(), drag);
-                // SAFETY: 未起拖的按下也由私有桌面上的输入窗持有实际捕获。
-                assert_eq!(unsafe { GetCapture() }, app.input_window.0);
+                check_capture(app, true);
                 let id = win_events::push_alert(app, "urgent", DEFAULT_ALERT_CHANNEL, now);
+                let owner = Owner::Alert(id);
+                // 同岛抢占立即打断手势；跨岛按下或拖动要一直保留到全屏确认。
+                app.sync_hook(now)?;
+                assert_eq!(
+                    app.stage.arbiter().decision().expanded(allowed),
+                    Some(&owner)
+                );
+                check_capture(app, !same);
                 app.stage
                     .handle(Input::Foreground(Foreground::Fullscreen), now);
                 app.advance(0.149, now + Duration::from_millis(149))?;
-                assert!(hit(app));
-                assert_eq!(app.stage.capturing(), drag);
-                // SAFETY: 抢占已取消普通按下，只有进行中的拖动才等到全屏确认。
-                assert_eq!(unsafe { GetCapture() } == app.input_window.0, drag);
+                assert!(!app.stage.arbiter().hidden() && hit(app, excluded));
+                check_capture(app, !same);
                 now += Duration::from_millis(150);
                 if in_frame {
                     app.advance(0.001, now)?;
@@ -1705,40 +1770,37 @@ fn fullscreen_deadline_releases_press_or_drag_and_old_region_while_prominent_sta
                     let (_tx, rx) = mailbox::channel(&app.monitor_point)?;
                     app.messages(&rx, Instant::now() - now, &mut |_| {})?;
                 }
-                assert!(app.stage.arbiter().hidden() && !app.stage.capturing());
+                assert!(app.stage.arbiter().hidden());
+                check_capture(app, false);
                 assert_eq!(
-                    app.stage.arbiter().decision().expanded,
-                    Some(Owner::Alert(id))
+                    app.stage.arbiter().decision().expanded(allowed),
+                    Some(&owner)
                 );
-                // SAFETY: 未注入松手，最迟在全屏确认时必须交还捕获。
-                assert_ne!(unsafe { GetCapture() }, app.input_window.0);
-                assert!(app.captured.is_none());
-                if drag {
-                    assert!(!hit(app));
+                if !same {
+                    // 跨岛捕获刚刚释放，旧区域必须在下一次绘制前撤掉。
+                    assert!(!hit(app, excluded));
                 }
                 app.draw(false, now)?;
-                assert!(!hit(app));
-                let alert = app
-                    .stage
-                    .frame()
-                    .blobs
-                    .iter()
-                    .find(|b| b.id == BlobId::Expanded(Anchor::Dock))
-                    .unwrap()
-                    .contour
-                    .center;
-                assert!(
-                    OwnedRegion::from_window(app.input_window.0)
-                        .contains(app.display.screen(alert), app.display)
+                assert!(!hit(app, excluded) && app.stage.hit_test(excluded).is_none());
+                let alert = center(app, BlobId::Expanded(allowed));
+                assert!(hit(app, alert));
+                assert_eq!(
+                    app.stage.hit_test(alert).unwrap().blob,
+                    BlobId::Expanded(allowed)
                 );
                 app.pointer_message(&mouse(app, WM_LBUTTONDOWN, alert), now)?;
                 // SAFETY: 全屏穿透的 Alert 自己仍能正常接收下一次按下。
                 assert_eq!(unsafe { GetCapture() }, app.input_window.0);
                 app.pointer_message(&mouse(app, WM_LBUTTONUP, alert), now)?;
+                check_capture(app, false);
                 Ok(())
             },
             |_| {},
-        )?;
+        )
+    };
+    for (drag, in_frame) in [(false, false), (false, true), (true, false), (true, true)] {
+        run(false, drag, in_frame)?;
+        run(true, drag, in_frame)?;
     }
     Ok(())
 }
@@ -1749,7 +1811,7 @@ fn dock_selector_is_nonactivating_and_sleeps_with_more_open() -> Result<(), Erro
     inputs.extend((1..=20).map(|i| activity(&i.to_string(), 21 - i)));
     on_desktop(inputs, |desktop| {
         const DOCK: BlobId = BlobId::Anchor(Anchor::Dock);
-        const FIRST: BlobId = BlobId::Anchor(Anchor::More(0));
+        const FIRST: BlobId = BlobId::Anchor(Anchor::More(None, 0));
         desktop.until(|s| {
             settled(s).then(|| {
                 let point = contour(s, DOCK).midpoint();
@@ -1781,10 +1843,10 @@ fn dock_selector_is_nonactivating_and_sleeps_with_more_open() -> Result<(), Erro
                 );
                 let p = contour(s, FIRST).midpoint();
                 for i in 0..6 {
-                    let r = contour(s, BlobId::Anchor(Anchor::More(i)));
+                    let r = contour(s, BlobId::Anchor(Anchor::More(None, i)));
                     assert!(in_region(s, r.midpoint()));
                 }
-                let last = contour(s, BlobId::Anchor(Anchor::More(5)));
+                let last = contour(s, BlobId::Anchor(Anchor::More(None, 5)));
                 assert!(!in_region(s, Point::new(p.x, last.bottom() + 3.)));
                 // SAFETY: 私有桌面的输入窗口仅查激活响应，不切换前台。
                 assert_eq!(
@@ -1806,7 +1868,7 @@ fn dock_selector_is_nonactivating_and_sleeps_with_more_open() -> Result<(), Erro
                 );
                 assert_eq!(
                     s.stage.anchor_for(&ActivityId::new("region", "3")),
-                    Some(Anchor::More(0))
+                    Some(Anchor::More(None, 0))
                 );
                 assert_eq!(
                     s.stage.arbiter().decision().dock,
@@ -1834,7 +1896,7 @@ fn dock_selector_is_nonactivating_and_sleeps_with_more_open() -> Result<(), Erro
                     s.stage.arbiter().decision().dock,
                     [Owner::Activity(ActivityId::new("region", "1"))]
                 );
-                assert!(s.stage.arbiter().decision().expanded.is_none());
+                assert!(!s.stage.arbiter().decision().any_expanded());
                 assert!(s.stage.next_deadline().is_none());
             })
         });
@@ -1911,8 +1973,8 @@ fn click_first(desktop: &Desktop) -> Point {
 }
 
 fn is_open(s: &Sample<'_>) -> bool {
-    s.stage.arbiter().decision().expanded
-        == Some(Owner::Activity(ActivityId::new("region", "first")))
+    s.stage.arbiter().decision().expanded(Anchor::Dock)
+        == Some(&Owner::Activity(ActivityId::new("region", "first")))
 }
 
 fn idle_second(desktop: &Desktop, expanded: bool) -> (u64, u64) {
@@ -1927,13 +1989,12 @@ fn idle_second(desktop: &Desktop, expanded: bool) -> (u64, u64) {
     };
     // 消息泵取批前已复位邮箱。直接从静止开始计量，额外的邮箱唤醒也算失败。
     let (start, frames, presents, before, messages) = desktop.until(move |s| {
-        (s.stage.arbiter().decision().expanded.is_some() == expanded && settled(s))
-            .then(|| snapshot(s))
+        (s.stage.arbiter().decision().any_expanded() == expanded && settled(s)).then(|| snapshot(s))
     });
     thread::sleep(Duration::from_secs(1));
     let ((end, frames_after, presents_after, after, messages_after), last) =
         desktop.read(move |s| {
-            assert_eq!(s.stage.arbiter().decision().expanded.is_some(), expanded);
+            assert_eq!(s.stage.arbiter().decision().any_expanded(), expanded);
             (snapshot(s), LAST_MESSAGE.get())
         });
     assert!(end - start >= Duration::from_secs(1));

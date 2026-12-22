@@ -201,7 +201,9 @@ impl App {
     fn discard_transient(&mut self, now: Duration) {
         if self.stage.transient().is_some() {
             self.stage.dismiss_transient(now);
-            self.hook = None;
+            if !self.stage.needs_escape() {
+                self.hook = None;
+            }
         }
         self.transient = None;
     }
@@ -237,7 +239,10 @@ impl App {
             // Retain only the rendered exit spring. Clicks must pass through immediately.
             if !t.retiring {
                 t.retiring = true;
-                self.hook = None;
+                // 其他岛的更多仍使用同一代 Esc 监听；普通外按监听由主窗复核范围。
+                if !self.stage.needs_escape() {
+                    self.hook = None;
+                }
                 // HWND 隐藏后系统可能另选前台，先按原编辑会话归还焦点。
                 w.editor = None;
                 w.keyboard_focus = None;
@@ -247,6 +252,9 @@ impl App {
                 self.transient = None;
                 return;
             }
+        } else {
+            // 主窗快捷键可以展开另一岛，但不能在临时岛仍持有键盘时再挂载 EDIT。
+            self.stage.cancel_autofocus();
         }
         if (w.captured.is_some() || w.stage.editing() || w.keyboard_focus.is_some())
             && let Err(error) = w.sync_hook(now)

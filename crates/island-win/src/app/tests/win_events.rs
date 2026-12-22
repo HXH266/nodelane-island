@@ -457,8 +457,8 @@ fn pending_hit_test_allows_reading_changes_collapse_reopen_and_quit() -> Result<
     app.pointer_message(&stale, now)?;
     assert!(app.stage.navigating());
     assert_eq!(
-        app.stage.arbiter().decision().expanded,
-        Some(Owner::Alert(alert))
+        app.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(alert))
     );
     assert_eq!(
         reply.try_recv(),
@@ -581,7 +581,7 @@ fn check_activity(app: &mut App, near: &Source, now: &mut Duration) -> Result<()
             }
             deliver(app, near, event, at, *now)?;
             assert_eq!(
-                app.stage.arbiter().decision().expanded.as_ref(),
+                app.stage.arbiter().decision().expanded(Anchor::Dock),
                 Some(&active)
             );
         }
@@ -591,8 +591,8 @@ fn check_activity(app: &mut App, near: &Source, now: &mut Duration) -> Result<()
             (event == EVENT_SYSTEM_MOVESIZESTART).then(|| push_alert(app, "queued", "alert", *now));
         let msg = deliver(app, near, event, at, *now)?;
         assert_eq!(
-            app.stage.arbiter().decision().expanded,
-            queued.clone().map(Owner::Alert)
+            app.stage.arbiter().decision().expanded(Anchor::Dock),
+            queued.clone().map(Owner::Alert).as_ref()
         );
         if let Some(id) = queued {
             assert!(app.hook.is_none());
@@ -620,7 +620,7 @@ fn check_activity(app: &mut App, near: &Source, now: &mut Duration) -> Result<()
     assert!(app.stage.keeps_user_expansion(app.display.point(at)));
     let msg = deliver(app, near, EVENT_SYSTEM_CAPTURESTART, at, *now)?;
     assert_eq!(
-        app.stage.arbiter().decision().expanded.as_ref(),
+        app.stage.arbiter().decision().expanded(Anchor::Dock),
         Some(&active)
     );
     let down = MSG {
@@ -629,7 +629,7 @@ fn check_activity(app: &mut App, near: &Source, now: &mut Duration) -> Result<()
     };
     assert_eq!(app.hook.as_ref().unwrap().take_down(&down), Some(at));
     app.pointer_message(&down, *now)?;
-    assert!(app.stage.arbiter().decision().expanded.is_none());
+    assert!(!app.stage.arbiter().decision().any_expanded());
     Ok(())
 }
 
@@ -685,7 +685,7 @@ fn check_filters(
     )?;
     let msg = interaction(app, hook::WINDOW_INTERACTION, at);
     app.pointer_message(&msg, *now)?;
-    assert!(app.stage.arbiter().decision().expanded.is_none());
+    assert!(!app.stage.arbiter().decision().any_expanded());
     Ok(())
 }
 
@@ -701,7 +701,7 @@ pub(super) fn ended(app: &mut App) -> Vec<(AlertId, AlertEndReason)> {
 
 pub(super) fn assert_alert_stays(app: &mut App, owner: &Owner, deadline: Duration) {
     assert_eq!(
-        app.stage.arbiter().decision().expanded.as_ref(),
+        app.stage.arbiter().decision().expanded(Anchor::Dock),
         Some(owner)
     );
     assert_eq!(app.stage.arbiter().next_deadline(), Some(deadline));

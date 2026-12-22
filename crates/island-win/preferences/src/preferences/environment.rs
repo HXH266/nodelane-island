@@ -15,7 +15,8 @@ use island_core::{
 };
 use std::sync::{Arc, LazyLock};
 
-pub(super) const AUTO_HIDE_HINT: &str = "在黑条上停稳 0.2 秒即可恢复。提醒时不隐藏。";
+pub(super) const AUTO_HIDE_HINT: &str =
+    "适用于停靠区和贴边胶囊。在黑条上停稳 0.2 秒即可恢复。提醒时不隐藏。";
 
 // 选中项和写回共用同一张表，不依赖策略枚举的声明顺序。
 fn selected_index<T: Eq, L>(options: &[(T, L)], value: T) -> usize {

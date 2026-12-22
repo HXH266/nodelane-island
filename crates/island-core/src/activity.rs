@@ -148,7 +148,7 @@ pub enum Residency {
 /// Interruption level of an Alert Channel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum InterruptionLevel {
-    /// Occupies the first Segment of the Dock for 1.5 s.
+    /// 横排占所属胶囊的首单元，竖排向内附着，固定停留 1.5 秒。
     Peek,
     /// Attached Expanded Blob in the size tier the plugin chooses.
     #[default]

@@ -321,7 +321,7 @@ fn identically_keyed_buttons_in_neighboring_segments_receive_independent_feedbac
     assert!(d.pixel(&pressed, p)[0] > d.pixel(&hovered, p)[0]);
     assert_eq!(d.pixel(&pressed, other), d.pixel(&resting, other));
     d.input(Input::Up(p));
-    assert!(d.stage.arbiter().decision().expanded.is_none());
+    assert!(!d.stage.arbiter().decision().any_expanded());
     let clicked = d.stage.hit_test(p).unwrap().owner.unwrap();
     assert!(
         d.stage

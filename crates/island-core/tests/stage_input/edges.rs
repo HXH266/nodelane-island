@@ -110,14 +110,14 @@ fn a_vertical_snapshot_falling_back_to_minimal_waits_for_a_real_dwell() {
         h.stage.presentation(&id("timer")),
         Some(Presentation::Minimal)
     );
-    assert!(h.stage.reading_owner().is_none());
+    assert!(h.stage.reading_owners().next().is_none());
     h.input(Input::Move(Point::new(p.x + 1., p.y)));
     h.now += Duration::from_millis(299);
     h.stage.expire(h.now);
-    assert!(h.stage.reading_owner().is_none());
+    assert!(h.stage.reading_owners().next().is_none());
     h.now += Duration::from_millis(1);
     h.stage.expire(h.now);
-    assert_eq!(h.stage.reading_owner(), Some(&Owner::Activity(id("timer"))));
+    assert!(h.stage.reading_owners().eq([&Owner::Activity(id("timer"))]));
 }
 
 #[test]
@@ -132,7 +132,7 @@ fn dismissing_a_side_readout_does_not_cancel_a_pending_command() {
     let serial = h.stage.next_interaction();
     h.input(Input::Leave);
     h.ticks(180);
-    assert!(h.stage.reading_owner().is_none());
+    assert!(h.stage.reading_owners().next().is_none());
     assert!(h.stage.take_expansion(serial));
 }
 
@@ -191,9 +191,10 @@ fn side_fallback_readout_and_expansion_keep_the_other_slots_still() {
             h.stage
                 .sample_pointer(Some(Point::new(mid.x + sign * i as f32, mid.y)), h.now);
             h.tick();
-            assert_eq!(
-                h.stage.reading_owner(),
-                Some(&Owner::Activity(id("minimal")))
+            assert!(
+                h.stage
+                    .reading_owners()
+                    .eq([&Owner::Activity(id("minimal"))])
             );
         }
         h.input(Input::Move(readout.midpoint()));
@@ -515,7 +516,10 @@ fn taskbar_folds_then_retreats_and_recovers_on_the_same_side() {
         .unwrap();
     h.click(more.rect.midpoint());
     h.ticks(180);
-    let row = h.blob(&BlobId::Anchor(Anchor::More(0))).contour.rect();
+    let row = h
+        .blob(&BlobId::Anchor(Anchor::More(None, 0)))
+        .contour
+        .rect();
     assert!(row.bottom() <= 1032.);
     near(h.blob(&DOCK).contour.rect().y - row.bottom(), 6.);
     h.input(Input::Key(NavigationKey::Escape));

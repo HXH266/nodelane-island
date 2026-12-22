@@ -83,14 +83,14 @@ impl<M: TextMeasurer> Stage<M> {
             self.set_destination(None);
             return;
         }
-        if self.dock_bar {
+        if self.dock_hide.is_bar() {
             self.avoidance.reset_position();
             return;
         }
         if !self.can_hide_dock() {
             self.avoidance.reveal_hold = false;
         }
-        if self.preview.is_some() || !self.dock_can_switch() || self.editing() || self.over_dock() {
+        if self.preview.is_some() || self.holds_capsule(Anchor::Dock) || self.over_dock() {
             self.avoidance.return_at = None;
             return;
         }

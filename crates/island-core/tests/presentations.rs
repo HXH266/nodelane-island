@@ -375,6 +375,8 @@ fn hidden_and_debounced_fullscreen_conceal_all_activities_even_with_a_prominent_
         h.upsert(snapshot(id, priority));
     }
     h.settle();
+    let anchor = h.stage.anchor_for(&parked).unwrap();
+    assert!(matches!(anchor, Anchor::Detached(_)));
     let visible = [COMPACT, MINIMAL, COMPACT];
     h.expect(visible, &all);
     h.input(Input::Hidden(true));
@@ -394,14 +396,13 @@ fn hidden_and_debounced_fullscreen_conceal_all_activities_even_with_a_prominent_
     h.expire_after(1);
     h.expect([None; 3], &all);
 
-    // An Alert may share an Activity's local id.
+    // 提醒与 Dock 上的高优先级活动同名，仍跟随同插件的脱离活动。
     let mut alert = AlertSnapshot::new(high.clone(), ActivityViews::default());
     alert.channel = "urgent".into();
     h.input(Input::Command(HostCommand::Alert(Box::new(alert))));
-    assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Alert(high.clone()))
-    );
+    let decision = h.stage.arbiter().decision();
+    assert_eq!(decision.expanded(anchor), Some(&Owner::Alert(high.clone())));
+    assert_eq!(decision.expanded(Anchor::Dock), None);
     h.expect([None; 3], &[]);
     h.settle();
     h.expect([None; 3], &[]);

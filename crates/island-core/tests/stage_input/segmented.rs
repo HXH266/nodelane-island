@@ -148,8 +148,8 @@ fn choosing_a_value_does_not_dismiss_the_alert() {
     h.input(Input::Key(NavigationKey::Enter));
     assert_choice(&mut h, "work");
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Alert(id("banner")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("banner")))
     );
 }
 

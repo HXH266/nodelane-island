@@ -123,7 +123,9 @@ fn interruption_drops_capture_and_late_release_never_targets_a_successor() {
         h.input(Input::Up(rect.midpoint()));
         assert!(commits(&mut h).is_empty());
         h.ticks(70);
-        if h.stage.arbiter().decision().expanded == Some(Owner::Activity(id("music"))) {
+        if h.stage.arbiter().decision().expanded(Anchor::Dock)
+            == Some(&Owner::Activity(id("music")))
+        {
             assert_eq!(slider(&h).1, 0.4);
         }
     }

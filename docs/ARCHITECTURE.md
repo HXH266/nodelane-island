@@ -105,6 +105,7 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
 
 ## 窗口与输入
 
+- Dock 和所有 Detached Blob 共用一个桌面 `Stage`、一对窗口、同一合成帧时钟和渲染管线。分组不复制插件或窗口。键盘焦点、指针捕获各只有一个；菜单、关闭和 `Esc` 作用于当前交互目标。
 - **Dock** 默认跟随光标，也可跟随前台窗口、跟随主屏或固定在指定显示器（按接口路径或设备名摘要标识，离线暂回主屏，接回恢复）。`DockPosition` 独立选择八个预设、沿边万分比或任务栏侧别，默认上中。**Detached Blob** 留在各自的停放屏幕。**Transient** 首发时确定屏幕和物理锚点。来源单元按自身所在屏投影，外部矩形按最大相交面积选屏。临时岛按需使用同一 UI 线程上的窗口对，默认不激活，独立核对工作区、DPI 和全屏状态，不参与吸附。
 - [双窗口分离](adr/0006-split-render-and-input-windows.md)：渲染窗口以 `WS_EX_LAYERED | WS_EX_TRANSPARENT` 跨进程穿透，覆盖虚拟桌面，按簇使用所在屏的缩放。[输入窗口](adr/0010-seamless-multi-segment-fusion.md)只接收各屏工作区内可交互 Blob、它们之间的液桥和菜单上的输入；在任务栏内只接收各自实测空隙内的 Dock 或 Detached Blob 本体，在外部桌面顶栏上只接收贴顶 Dock 及其吸收展开体。输入窗的窗口矩形只包住当帧可交互像素行的外接矩形，随交互轮廓收紧，避免截图工具的窗口识别把透明工作区当成整屏窗口；`screenshot_hide` 只负责捕获像素亲和性，两者互不替代。
 - **底部任务栏**：MTA 后台线程通过 UI Automation 批量读取控件边界，拖动或停靠期间订阅结构和几何变化，合并成最新快照交给 UI。宿主只在空隙内布局。[可选扩展](../scripts/taskbar/README.md)以未显示的标记窗口为占位请求，在 Explorer 内调整按钮组边距；宿主仍以实测结果为准。
@@ -112,12 +113,12 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
 - **避让关闭按钮**：默认开启。仅在开启且 Dock 停靠在没有外部桌面顶栏的顶边时采集。前台与已跟踪窗口的移动、可见性变化先在 UI 线程读取 DWM 标题栏按钮边界并平移既有快照，再由按需启动的独立 MTA 线程合并 `100 ms` 内的窗口变更，受限读取顶部标签栏关闭按钮。标签栏订阅结构、位置、可见性、选中和启用变化，静默 `230 ms` 后复核已订阅窗口，连续变化时限时采样并在结束后复核。不监听窗口标题，不轮询。收起的 Compact 留出 `6 DIP` 间距向右寻找空位；本行放不下时，越过本行最先让出空间的按钮下沿，从原横坐标重新向右找。原位恢复安全 `1 s` 后归位，不改写 `DockPosition`。停用时撤销订阅并取消临时落点。
 - 前台窗口切换、重新显示或解除隐藏时，复用前台窗口通知核对普通前台窗口与外部桌面顶栏的实际 Z 序；外部顶栏持有前台焦点或展开弹出面板期间暂不抢层，待其交互结束并确认错序后，按渲染窗、输入窗、临时岛的顺序无激活地恢复置顶。
 - 运动与静止均在物理像素中心按 SDF（`d ≤ 0`）命中，按簇缓存轮廓，像素并集不变时复用已安装的区域。退场 Blob 及其液桥只参与绘制，从收起首帧起交还外圈点击。拖动期间持有 `SetCapture`，不逐帧更新区域，`WM_CAPTURECHANGED` 视为在当前位置松手。
-- `Hidden` 态：收起弹簧静止后直接 `ShowWindow(SW_HIDE)`，唤醒前 `ShowWindow(SW_SHOWNA)`。
+- `Hidden` 态：没有穿透提醒且收起弹簧静止后调用 `ShowWindow(SW_HIDE)`，唤醒前 `ShowWindow(SW_SHOWNA)`。
 - 需要检测展开体或临时岛外部输入时，专用线程安装 `WH_MOUSE_LL` 并订阅外部 WinEvent。移动消息合并，鼠标按下与窗口交互分别投递，监听结束后一并卸载钩子。只接受可见外部窗口自身的事件，菜单还可由其菜单或系统菜单对象报告。捕获、移动尺寸和菜单事件的窗口进程必须与光标下根窗口的进程相同。前台激活要求顶层窗口，两者进程不同时再核对当前前台窗口。
-- UI 线程按当帧轮廓和该点的实际窗口判定岛内外。岛外按下立即收起用户展开的 Activity。阅读保护区内忽略外部窗口交互，保护区包括锚点与展开体的容错框，以及指针尚未移开时的原触发点。单独显示 Alert 时不安装岛外输入钩子，悬停由输入窗跟踪。岛外按下、导航失焦和外部窗口交互都不结束 Alert。
+- UI 线程按当帧轮廓和该点的实际窗口判定岛内外。岛外按下立即收起所有用户展开，不处理 Alert。各锚点独立维护阅读保护区和 `450 ms` 移出期限；其他锚点展开或收到提醒不直接收起本组。保护区包括锚点与展开体的容错框，以及指针尚未移开时的原触发点。区内忽略外部窗口交互。单独显示 Alert 时不安装岛外输入钩子，悬停由输入窗跟踪。导航失焦和外部窗口交互都不结束 Alert。
 - 黑条唤出、精简单元预览和可选的停留展开共用一个[停稳计时](design/visual-and-motion.md#3-pc-交互规范)，独立于悬停浅底。只由自由移动启动，跨目标或超出起点半径重新计时。与按钮长按共用消息泵已处理到的时间，避免绘制时钟先于队列中的取消消息触发动作。
 - 只在输入窗内移动、按下或滚动时订阅一次 `TME_LEAVE`。释放捕获、区域变化或收到 `WM_MOUSELEAVE` 后复核当前光标；此时 `WindowFromPoint` 命中不代表鼠标已进入，立即重挂可能使离开消息循环投递。没有跟踪时普通胶囊清除悬停，用户展开的 Activity 和更多合并 `EVENT_OBJECT_LOCATIONCHANGE` 的 `OBJID_CURSOR` 事件，覆盖低级钩子未收到移动的阅读保护区。指针静止时不轮询。越出容错框后只等待 `450 ms` 收起期限，到期复核一次。
-- Island 的普通指针交互和自绘紧凑菜单不激活窗口（`MA_NOACTIVATE`）。活动快捷键和 `ctx:expand` 复用单击展开路径，不启动键盘导航。指针首次移入阅读保护区后才开始处理移出收起，岛外按下始终可关闭。正文编辑框保留单击时的自动聚焦规则。
+- Island 的普通指针交互和自绘紧凑菜单不激活窗口（`MA_NOACTIVATE`）。活动快捷键和 `ctx:expand` 在目标所属胶囊展开，不启动键盘导航。仅这类展开等待指针首次移入本组阅读保护区后才处理移出收起，岛外按下始终可关闭。正文编辑框保留单击时的自动聚焦规则。
 - [快捷命令](plugin-api/commands.md)以宿主 ID、`插件ID.命令ID@来源` 或 `插件ID.activity@来源/转义后的活动ID` 持久化。Lua 顶层成功后，输出邮箱发布本代自定义操作和已有 Activity 的目标表。增删活动同步更新目标表，内容刷新不变更路由，退役时整表撤销。Transient 的单次发布不生成绑定。Island 消息泵独占 `RegisterHotKey`，仅为有效且启用的项注册。前台偏好窗录制期间，已注册键按录制序号经快照回传，不触发命令。
 - 录制序号和截止时间保存在宿主输入窗。对比 `WM_HOTKEY` 入队时间，丢弃录制取消后才到达的按键；偏好进程异常退出也由宿主结束录制。
 - 改绑先预注册新键，内部重新分配复用现有注册。写入线程复核完整绑定、组合键唯一性与目标声明，自动入口须在受理时仍有对应活动。整批立即原子写盘，成功后才切换路由、释放旧键；外部修改或写盘失败时撤销预注册，不延迟重放旧确认。静态操作可离线设置，仍检查系统占用，插件恢复前不持有注册。
@@ -125,7 +126,7 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
 - 用户激活[正文编辑框](plugin-api/views/content.md#正文编辑框)后，输入窗临时挂载[分层编辑子窗口](adr/0006-split-render-and-input-windows.md)，仅对它翻译字符消息。此时卸载岛外输入钩子，以实际失焦区分切走和点击候选窗。`EN_CHANGE` 回到消息泵后采样草稿和选区，修复异常换行和残缺的代理对，只投递已订阅的事件。结束时补读最终值。
 - `TextEditor` 按 Activity、Key 和文档代次投递。`set` 按实际发布顺序续接同 Key 的代次，包括 `view` 重入更新；切换文档、撤回重建或重载后重新分配。编辑通知独立排队，与普通动作共享序号。通常仅合并相邻的同文档、同类草稿、选区或提交。历史达到 256 条后优先淘汰选区和聚焦通知，再按组淘汰已有更新值的正文通知及依赖它们的动作。每篇在场文档保留草稿、提交、确认、取消和失焦各自的最新值及其前置通知。
 - Per-Monitor-V2 DPI；处理 `WM_DPICHANGED`、`WM_DISPLAYCHANGE`、显示器热插拔、`TaskbarCreated`（Explorer 重启）、睡眠唤醒。
-- **事件驱动前台检测**（零轮询）：复用 `SetWinEventHook` 与 AppBar 通知 `ABN_FULLSCREENAPP`。先核对前台窗口覆盖范围及 `SHQueryUserNotificationState`，未全屏再看 `WS_MAXIMIZE` 和所属显示器。仅在对应开关开启且名单非空时查询进程映像名，无法识别按未匹配处理。策略修改时重采样；Stage 统一防抖。命中白名单按普通窗口处理，否则全屏进入 Hidden，最大化只收起工作区内的 Dock。
+- **事件驱动前台检测**（零轮询）：复用 `SetWinEventHook` 与 AppBar 通知 `ABN_FULLSCREENAPP`。先核对前台窗口覆盖范围及 `SHQueryUserNotificationState`，未全屏再看 `WS_MAXIMIZE` 和所属显示器。仅在对应开关开启且名单非空时查询进程映像名，无法识别按未匹配处理。策略修改时重采样；Stage 统一防抖。命中白名单按普通窗口处理。全屏隐藏和手动暂停作用于整个桌面，仅全屏时允许获准的 `prominent` 及各自锚点显示和接收输入。最大化沿用 Dock 所在屏的工作区策略。
 
 ## 发布与仲裁
 
@@ -133,20 +134,20 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
 
 - `HostCommand::Upsert(ActivitySnapshot)` / `HostCommand::End(id)`：快照包含所属 Channel、Priority、[活跃状态](plugin-api/publication.md#activity)、强调色和各 Presentation 的 View。插件可自行排版或使用[呈现令牌](design/plugin-presentation.md)。`island.presentation` 通过 `package.preload` 在首次 `require` 时由插件 VM 编译，源码与 LuaLS 共用；桌面只接收普通 View。
 - `HostCommand::Alert(AlertSnapshot)` / `HostCommand::Dismiss(id)`：Alert 带所属 Channel、`duration`、`ttl` 和 View。
-- [Transient](plugin-api/publication.md#transient) 复用 Activity 渠道与 View。`HostCommand::Transient` 确定身份、初始形态和锚点，`UpdateTransient` 替换同一发布的内容和尺寸，`End` 撤回。直达首帧在插件回调内暂存。主 Stage 统一核销岛上操作与快捷命令的序号，新窗口试绘成功后再交接展开位和按需单元。每个在途发布预留一个结束回执，优先撤销同一身份未处理的布局、展开和编辑通知。同插件交接只撤销旧句柄。可用宽高变化独立合并，UI 不等待回调。
+- [Transient](plugin-api/publication.md#transient) 复用 Activity 渠道与 View。`HostCommand::Transient` 确定身份、初始形态和锚点，`UpdateTransient` 替换同一发布的内容和尺寸，`End` 撤回。直达首帧在插件回调内暂存。桌面 Stage 统一核销岛上操作与快捷命令的序号，新窗口试绘成功后再交接展开位和按需单元。首发定位独立于仲裁：Activity 来源使用所属胶囊的展开位，其他来源使用 Dock 的展开位。每个在途发布预留一个结束回执，优先撤销同一身份未处理的布局、展开和编辑通知。同插件交接只撤销旧句柄。可用宽高变化独立合并，UI 不等待回调。
 - 临时窗口的 Stage 复用内容轨道、命中和弹簧。单根 View 走 `Slot::Root`，以可用宽高为布局缓存键的一部分；先定宽，再按换行结果定高。首帧直达先选定 Expanded，省去 Compact 帧。普通更新只改目标，动效帧不重新求值 View。
 
 宿主回传 `PluginEvent::AlertEnded(id, revision, reason)`，仅当前版本的 Alert 接收结束原因。
 
-core 的 Arbiter 根据发布内容、Channel 策略、Detached 分组、用户交互和系统上下文，决定锚点层与展开层。
+core 的 Arbiter 按常驻胶囊分别决定锚点层与展开层。Dock 是未分组 Activity、按需候选和归位单元的默认去处。
 
 - **Channel 策略**：插件在 Header 中声明 Channel 及其默认值，用户在 `config.toml` 中覆盖。Activity Channel 的常驻程度为 `always`、`on_demand` 或 `off`；Alert Channel 有打扰等级 `peek` / `banner` / `prominent`、`enabled` 和 `break_fullscreen`。
-- **锚点层**：Dock 以[单条连续胶囊](adr/0010-seamless-multi-segment-fusion.md)承载全部未脱离的可见单元。每条胶囊独立选择方向，超长时低 Priority 单元在原位收窄为 Minimal。`peek` 占临时首单元；侧边将它或悬停读数绘制为向内的横向 Compact，复用 `BlobId::Expanded(anchor)`，不占用仲裁器的展开位。`on_demand` Activity 活跃时自动占位，其余时间可临时唤出。按需保留更多入口，全空时为 Idle。
-- **展开层（全局最多一个展开体）**：抢占顺序为 `prominent` > 用户展开（含更多和 Transient）> `banner`，同级 Alert 先进先出。单击某单元时，展开体对准**该单元主轴中心**以液桥向工作区内侧附着；同一 Activity 内同一元素在该单元与展开体之间迁移，胶囊内其余单元留在原位照常实时更新。所有 Alert 都附着在 Dock 上。
-- **Alert 时序**：同 `id` 原地更新，停留、排队与结束原因见 [ADR-0008](adr/0008-display-model-channels-attached-expansion.md#channel)。
+- **锚点层**：每条[连续胶囊](adr/0010-seamless-multi-segment-fusion.md)独立选择方向，超长时低 Priority 单元在原位收窄为 Minimal。`peek` 占临时首单元；侧边将它或悬停读数绘制为向内的横向 Compact，复用 `BlobId::Expanded(anchor)`，不占用仲裁器的展开位。未脱离的 `on_demand` Activity 活跃时自动占位，其余时间可临时唤出。Dock 全空时为 Idle。`auto_hide_dock` 按胶囊独立收起贴边或停靠在任务栏内的锚点，自由停放不隐藏。
+- **展开层**：每个锚点一个展开位，`prominent` > 用户展开（含更多和 Transient）> `banner`。组间可同时展开，分页、滚动和收起互不重置。同一 Activity 内的元素在目标单元与展开体之间迁移，其余单元照常实时更新。
+- **Alert**：按插件身份跟随可用的脱离活动，没有时归 Dock。宿主提示固定在 Dock。各组独立排队、抢占和计时，悬停只暂停命中的 banner。同 `id` 原地更新，锚点变更与结束规则见 [ADR-0008](adr/0008-display-model-channels-attached-expansion.md#channel)。
 - **拖动与合体**：左键拖单元撕出 Activity，左键拖单单元 Detached Blob 直接平移。右键或 `Alt`+左键整条移动，静止右键打开菜单。以指针所在屏判断吸附。Dock 松手保存边和中心比例或任务栏侧别；Detached Blob 优先与 Dock 或另一静止 Detached Blob 按目标主轴合体，其次吸附，最后自由停放。Alert 不可拖动。几何与时序见视觉规格 2.6 节。
 - **Placement**：按停放顺序持久化每组的显示器标识、工作区归一化坐标 `(fx, fy)`、可选吸附边 `edge`、任务栏标记 `taskbar` 及其内部有序 `ActivityId` 列表，由持久化线程读写 `%LOCALAPPDATA%\Island\state\placement.toml`。每次松手或融合时立即写入一次，UI 线程只投递消息。无 `edge` 时自由停放；无屏幕标识或原屏离线时回退到主屏，接回原屏可恢复；合入 Dock 即清除其 Placement。
-- Activity 默认单击展开，可在[偏好](design/preferences.md#布局与导航)中开启「鼠标停留时展开」。切换同胶囊内的单元时，展开体水平移动；单击已展开单元、点击外部或移出后收起。单击 Idle 和 Dock 滚轮共用按需候选和顺序。Dock [更多](design/visual-and-motion.md#31-dock-按需唤出与更多)在实际折叠项后补入未显示的按需项，逐行展示真实 Compact。点行正文切入 Dock 并直接展开。
+- Activity 默认单击展开，可在[偏好](design/preferences.md#布局与导航)中开启「鼠标停留时展开」。切换同胶囊内的单元时，展开体沿主轴移动。每组[更多](design/visual-and-motion.md#31-dock-按需唤出与更多)逐行展示本组折叠项的真实 Compact，点行正文在原组展开。仅 Dock 补入未显示的按需项，与单击 Idle 和 Dock 滚轮共用候选和顺序。
 - [滚动正文](plugin-api/views/content.md#滚动正文)按发布身份、插件代次与 Key 区分文档，以首行字节位置和行内进度恢复阅读位置。先索引显式换行，在快照同步或输入时由 DirectWrite 精排当前视口、目标视口与弹簧行程。远跳分批处理，绘制复用行布局，静止零唤醒。
 
 ## 插件运行时

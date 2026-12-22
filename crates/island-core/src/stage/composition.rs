@@ -18,8 +18,25 @@ fn at_attachment_edge(mut slot: Rect, expansion: Rect, anchor: Point, side: bool
     slot
 }
 
+impl Target {
+    // 侧边读数与 peek 也用 Expanded Blob，但不占用用户展开位。
+    pub(super) fn expansion(&self) -> Option<(Anchor, &Owner)> {
+        let BlobId::Expanded(anchor) = self.id else {
+            return None;
+        };
+        let segment = &self.segments[0];
+        matches!(segment.form, Form::Expanded(_)).then_some((anchor, &segment.owner))
+    }
+
+    fn peek(&self) -> Option<&Owner> {
+        let first = self.segments.first()?;
+        (matches!(first.owner, Owner::Alert(_)) && !matches!(first.form, Form::Expanded(_)))
+            .then_some(&first.owner)
+    }
+}
+
 impl<M: TextMeasurer> Stage<M> {
-    pub(super) fn expanded_limits(&self) -> Size {
+    fn expanded_limits(&self, owner: &Owner) -> Size {
         if let Some(pin) = &self.pin {
             let mut limits = pin.available(self.viewport);
             if pin.root.is_none() {
@@ -28,14 +45,16 @@ impl<M: TextMeasurer> Stage<M> {
             }
             return limits;
         }
-        // 宽度交给档位扣除屏幕留白；工作区四边各留 8，给锚点及净距留 34 + 6。
-        let anchor = match &self.arbiter.decision().expanded {
-            Some(Owner::Activity(id)) => self.anchor_for(id).unwrap_or(Anchor::Dock),
-            _ => Anchor::Dock,
-        };
+        // 提醒与 Activity 均按本次仲裁所属屏幕布局，迁移前后的两种呈现共用约束。
+        let anchor = self
+            .arbiter
+            .decision()
+            .expansions()
+            .find_map(|(a, o)| (o == owner).then_some(a))
+            .expect("展开内容有对应锚点");
         let viewport = self.anchor_viewport(anchor);
         let work = viewport.work;
-        // 主岛的 Activity 和 Alert 仍允许与锚点重叠，保留原来的最小分栏高度。
+        // 档位另扣 32 DIP 屏幕留白；展开方向预留两侧边距、锚点和净距共 56 DIP。
         let (width, height) = if self.vertical(anchor) {
             (work.width - 24., work.height - 16.)
         } else {
@@ -55,7 +74,7 @@ impl<M: TextMeasurer> Stage<M> {
         }
         // 同屏换向也会交换锚点占用的轴；迁移时省略哪些 Key 同样取决于展开体的可用宽高。
         let limits = if matches!(form, Form::Expanded(_)) || omit.is_some() {
-            self.expanded_limits()
+            self.expanded_limits(owner)
         } else {
             Size::default()
         };
@@ -91,11 +110,7 @@ impl<M: TextMeasurer> Stage<M> {
         let prune = expanded.as_deref();
         let layout = Arc::new(match form {
             Form::Expanded(tier) => {
-                let scroll = self
-                    .content
-                    .scroll()
-                    .filter(|s| &s.owner == owner)
-                    .map(|s| &s.item);
+                let scroll = self.content.scroll(owner).map(|s| &s.item);
                 if let Some(root) = self.pin.as_ref().and_then(|pin| pin.root.as_deref()) {
                     layout::transient_root(root, limits, &self.measurer, scroll)
                 } else {
@@ -224,29 +239,44 @@ impl<M: TextMeasurer> Stage<M> {
         self.content.move_to_monitor(&self.bodies, moving);
     }
 
+    fn attachment(&self, anchor: Anchor) -> Option<(ExpandedSize, Option<Color>, Owner)> {
+        let owner = self.arbiter.decision().expanded(anchor)?;
+        let (tier, stroke) = match owner {
+            Owner::Overflow(_) => return None,
+            Owner::Activity(id) => (self.arbiter.activity(id)?.views.expanded.size, None),
+            Owner::Alert(id) => {
+                let (alert, level) = self.arbiter.alert(id)?;
+                if level == InterruptionLevel::Prominent {
+                    (ExpandedSize::Xl, Some(self.accent(owner)))
+                } else {
+                    (alert.views.expanded.size, None)
+                }
+            }
+        };
+        Some((tier, stroke, owner.clone()))
+    }
+
+    // 展开体和更多行共用开启动作的顺序，偶数位前留给同簇锚点；刷新不抢层级。
+    fn raise_card(&mut self, card: &mut Target) -> (u8, u64) {
+        let rank = if card.stroke.is_some() { 4 } else { 3 };
+        let order = if let Some(old) = self
+            .last_targets
+            .iter()
+            .find(|old| old.id == card.id && old.segments[0].owner == card.segments[0].owner)
+        {
+            old.z.1
+        } else {
+            self.order += 1;
+            self.order * 2
+        };
+        card.z = (rank, order);
+        (rank, order - 1)
+    }
+
     fn targets(&mut self) -> Vec<Target> {
         if self.is_transient() {
             return self.transient_targets();
         }
-        let expanded = self.arbiter.decision().expanded.clone().and_then(|owner| {
-            let (anchor, tier, stroke) = match &owner {
-                Owner::Overflow(_) => return None,
-                Owner::Activity(id) => (
-                    self.anchor_for(id)?,
-                    self.arbiter.activity(id)?.views.expanded.size,
-                    None,
-                ),
-                Owner::Alert(id) => {
-                    let (a, level) = self.arbiter.alert(id)?;
-                    if level == InterruptionLevel::Prominent {
-                        (Anchor::Dock, ExpandedSize::Xl, Some(self.accent(&owner)))
-                    } else {
-                        (Anchor::Dock, a.views.expanded.size, None)
-                    }
-                }
-            };
-            Some((anchor, tier, stroke, owner))
-        });
         let mut anchors = vec![Anchor::Dock];
         anchors.extend(
             self.parks
@@ -254,34 +284,35 @@ impl<M: TextMeasurer> Stage<M> {
                 .filter(|(_, p)| p.flight != Flight::Queued)
                 .map(|(&id, _)| Anchor::Detached(id)),
         );
-        let mut targets = Vec::with_capacity(anchors.len() + usize::from(expanded.is_some()));
+        let mut targets =
+            Vec::with_capacity(anchors.len() + self.arbiter.decision().expansions().count());
         for a in anchors {
             let viewport = self.anchor_viewport(a);
             let side = self.vertical(a);
             let left = self.edge(a) == Some(DockEdge::Left);
-            let attachment = expanded.as_ref().filter(|(anchor, ..)| *anchor == a);
+            let attachment = self.attachment(a);
             let migration = attachment
+                .as_ref()
                 .filter(|(.., o)| matches!(o, Owner::Activity(_)))
-                .map(|(_, t, _, o)| (o, *t));
-            let bar = a == Anchor::Dock && self.dock_bar;
+                .map(|(tier, _, o)| (o, *tier));
+            let bar = self.auto_hide(a).is_bar();
             let (mut segments, size) = if bar {
-                (
-                    Vec::new(),
-                    if side {
-                        Size::new(DOCK_BAR_SIZE.height, DOCK_BAR_SIZE.width)
-                    } else {
-                        DOCK_BAR_SIZE
-                    },
-                )
+                (Vec::new(), auto_hide::bar_size(side))
+            } else if self.arbiter.hidden()
+                && attachment.is_none()
+                && let Anchor::Detached(id) = a
+            {
+                // Hidden 不发布后台单元，但换屏仍须按真实停放尺寸对齐，不能退成 Idle。
+                (Vec::new(), self.parks[&id].size)
             } else {
                 self.capsule(a, self.owners(a), migration)
             };
             let park = match a {
-                Anchor::Dock | Anchor::More(_) => None,
+                Anchor::Dock | Anchor::More(..) => None,
                 Anchor::Detached(id) => Some(&self.parks[&id]),
             };
             let moving = a == Anchor::Dock && self.dock_drag.is_some();
-            let raised = attachment.is_some() || a == Anchor::Dock && self.more_open();
+            let raised = attachment.is_some() || self.more_open_at(a);
             let taskbar = self.anchor_taskbar(a);
             let mut rect = match (park, taskbar) {
                 (Some(_), Some((side, slot))) => side.in_slot(slot, size),
@@ -293,16 +324,7 @@ impl<M: TextMeasurer> Stage<M> {
                 // 高任务栏或 Idle 的上留白可能超过液桥连接上限，展开期间将锚点靠向工作区。
                 rect.y = rect.y.min(viewport.work.bottom() + 6.);
             } else if !moving && bar {
-                // 小黑条贴所在区域外缘，落入任务栏后仍留在原空隙内。
-                match self.dock_position.edge() {
-                    DockEdge::Top => rect.y = self.dock_top(viewport),
-                    DockEdge::Bottom => {
-                        rect.y =
-                            self.taskbar_slot().unwrap_or(viewport.work).bottom() - size.height;
-                    }
-                    DockEdge::Left => rect.x = viewport.work.x,
-                    DockEdge::Right => rect.x = viewport.work.right() - size.width,
-                }
+                self.align_bar(a, &mut rect);
             }
             let center = rect.midpoint();
             let absorbed = attachment.is_some()
@@ -312,9 +334,7 @@ impl<M: TextMeasurer> Stage<M> {
                     [only] => !self.reduced && migration.is_some() && !only.layout.has_elements(),
                     _ => false,
                 };
-            let rank = if raised {
-                3
-            } else if moving {
+            let rank = if moving {
                 2
             } else {
                 match park.map(|p| p.flight) {
@@ -323,9 +343,10 @@ impl<M: TextMeasurer> Stage<M> {
                     _ => 0,
                 }
             };
-            let z = (rank, park.map_or(0, |p| p.order));
-            let expansion = attachment
-                .map(|(_, tier, stroke, owner)| {
+            let mut z = (rank, park.map_or(0, |p| p.order));
+            let mut expansion = attachment
+                .as_ref()
+                .map(|(tier, stroke, owner)| {
                     let item = segments.iter().find(|p| p.owner == *owner);
                     let local = item.filter(|_| segments.len() > 1).map(|p| p.rect);
                     let origin =
@@ -354,21 +375,19 @@ impl<M: TextMeasurer> Stage<M> {
                         }],
                         absorbed: false,
                         anchor: false,
-                        z: (4, 0),
+                        z,
                         stroke: *stroke,
                     }
                 })
                 .or_else(|| {
-                    if !side
-                        || expanded.is_some()
-                        || bar
-                        || self.capturing()
-                        || self.arbiter.hidden()
-                    {
+                    if !side || raised || bar || self.arbiter.hidden() {
                         return None;
                     }
                     self.side_readout(a, rect, &mut segments)
                 });
+            if let Some(card) = &mut expansion {
+                z = self.raise_card(card);
+            }
             // 上下都放不下时，翻到上方的展开体会被工作区顶边推回。临时让锚点下移，
             // 保留同组其他单元的命中区；不改 Placement，收起后回到停放点。
             if !absorbed
@@ -394,16 +413,30 @@ impl<M: TextMeasurer> Stage<M> {
             });
             targets.extend(expansion);
         }
-        if self.more_open() {
-            let Some(rows) = self.more_rows(&targets[0]) else {
-                self.arbiter.close(self.now);
-                self.clear_more();
-                return self.targets();
+        // 先排完所有常驻锚点，逐簇避让。入口失效只释放本组，再排入可能恢复的 banner。
+        let mut retry = false;
+        for i in 0..targets.len() {
+            let BlobId::Anchor(a) = targets[i].id else {
+                continue;
             };
+            if !self.more_open_at(a) {
+                continue;
+            }
+            let Some(mut rows) = self.more_rows(&targets[i]) else {
+                self.arbiter.close_at(a, self.now);
+                self.clear_more(a);
+                retry = true;
+                continue;
+            };
+            for row in &mut rows {
+                row.z.1 *= 2;
+            }
+            let (rank, first) = rows[0].z;
+            targets[i].z = (rank, first - 1);
             self.avoid_more(&rows, &mut targets);
             targets.extend(rows);
         }
-        targets
+        if retry { self.targets() } else { targets }
     }
 
     // 竖排 Minimal 的横向读数和 peek 共用附着几何，不占用 Arbiter 的展开位。
@@ -413,20 +446,15 @@ impl<M: TextMeasurer> Stage<M> {
         anchor: Rect,
         segments: &mut [SegmentPlan],
     ) -> Option<Target> {
-        let peek = self
-            .arbiter
-            .decision()
-            .dock
-            .first()
-            .filter(|o| matches!(o, Owner::Alert(_)));
-        let (owner, cy) = if let Some(alert) = peek {
-            if a != Anchor::Dock {
-                return None;
-            }
+        let (owner, cy) = if let Some(alert) = self.arbiter.decision().peek(a) {
             (alert.clone(), anchor.y + 17.)
         } else {
             // 普通悬停也会记录单元；快照退回 Minimal 时须等停稳后才有预览起点。
-            if self.expand_on_hover || self.navigating() || self.peek_origin.is_none() {
+            if self.expand_on_hover
+                || self.navigating()
+                || self.capturing()
+                || self.peek_origin.is_none()
+            {
                 return None;
             }
             let (blob, owner) = self.density_hover.as_ref()?;
@@ -479,14 +507,16 @@ impl<M: TextMeasurer> Stage<M> {
             }],
             anchor: false,
             absorbed: false,
-            z: (4, 0),
+            z: (0, 0),
             stroke: None,
         })
     }
 
     fn create_body(&mut self, target: &Target) {
         let source = match target.id {
-            BlobId::Expanded(a) => self.body(&BlobId::Anchor(a)),
+            BlobId::Expanded(a) | BlobId::Anchor(a @ Anchor::More(..)) => {
+                self.body(&BlobId::Anchor(a.parent()))
+            }
             _ => self.body(&BlobId::Anchor(Anchor::Dock)),
         };
         let mut rect = match target.id {
@@ -505,9 +535,11 @@ impl<M: TextMeasurer> Stage<M> {
                 .or_else(|| source.map(|b| b.surface_rect(b.geom.rect())))
                 .or(target.origin)
                 .unwrap_or(target.rect),
-            BlobId::Anchor(Anchor::More(_)) if !self.reduced => {
+            BlobId::Anchor(Anchor::More(..)) if !self.reduced => {
                 target.origin.expect("更多行从三点长出")
             }
+            // 全屏期间不从 Dock 飞出，直接在所属屏幕的停放点显隐。
+            BlobId::Anchor(Anchor::Detached(_)) if self.arbiter.hidden() => target.rect,
             BlobId::Anchor(a @ Anchor::Detached(_)) => self.dock_position_rect(
                 self.dock_position,
                 self.anchor_viewport(a),
@@ -540,7 +572,10 @@ impl<M: TextMeasurer> Stage<M> {
         } else if target.id.more() {
             body.opacity.snap(0.);
         }
-        if target.id.detached() && self.anchor_viewport(*target.id.anchor()) == self.viewport {
+        if target.id.detached() && self.arbiter.hidden() {
+            body.hidden.snap(0.);
+        } else if target.id.detached() && self.anchor_viewport(*target.id.anchor()) == self.viewport
+        {
             body.bridge.target = Some(Anchor::Dock);
             body.bridge.connected = true;
         }
@@ -558,9 +593,7 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     fn apply_target(&mut self, target: &Target, special: Option<Preset>) {
-        let hidden = self.arbiter.hidden();
-        let shown =
-            !hidden || self.arbiter.decision().expanded.is_some() && target.id.fullscreen_visible();
+        let shown = !self.arbiter.hidden() || target.id.fullscreen_visible(self.arbiter.decision());
         let flight = match target.id {
             BlobId::Anchor(Anchor::Detached(id)) => self.parks.get(&id).map(|p| p.flight),
             _ => None,
@@ -720,9 +753,9 @@ impl<M: TextMeasurer> Stage<M> {
             b.opacity.target = 0.;
             b.bridge_motion = BridgeMotion::Resting;
             match b.id {
-                BlobId::Anchor(Anchor::More(_)) => {
+                BlobId::Anchor(a @ Anchor::More(..)) => {
                     if !self.reduced
-                        && self.selector.is_none()
+                        && !self.selectors.contains_key(&a.parent())
                         && let Some(origin) = self
                             .last_targets
                             .iter()
@@ -818,9 +851,8 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn discard_expansion(&mut self) {
-        self.scroll_drag = None;
-        self.bookmark = None;
-        self.pending_scroll = None;
+        self.clear_scroll();
+        self.departing.clear();
         self.bodies
             .retain(|b| !matches!(b.id, BlobId::Expanded(_)) && !b.id.more());
         self.content.discard_expansion();
@@ -837,17 +869,52 @@ impl<M: TextMeasurer> Stage<M> {
         open_at: Option<(BlobId, Point)>,
     ) {
         // 强提醒必须附着在原停靠点。取消会先清除拖动，再按原屏幕重新排版。
-        if self.dock_drag.is_some() && !self.arbiter.allows_anchor_click() {
-            self.release(false);
+        if self.dock_drag.is_some() && !self.arbiter.allows_anchor_click(Anchor::Dock)
+            || self
+                .drag
+                .as_ref()
+                .is_some_and(|d| !self.arbiter.allows_anchor_click(Anchor::Detached(d.id)))
+        {
+            // 复用取消拖动的归位路径；自动抢占不算一次新的全局操作。
+            self.handle_input(Input::CancelInteraction, self.now, false);
             return;
         }
-        // 在同一次布局里还原提醒锚点，避免提醒先附着到黑条再跳到完整 Dock。
-        if self.dock_bar && (!self.can_hide_dock() || self.dock_required()) {
-            self.dock_bar = false;
-        }
+        self.update_auto_hide();
         self.compose(wheel, handoff_at, open_at);
         self.reconcile_interaction();
-        self.schedule_dock();
+        self.schedule_auto_hide();
+    }
+
+    fn reconcile_expansions(&mut self, targets: &[Target]) {
+        // 交接等到展开体真正入场才启动。收起或换主时仅终止本组旧墨迹的等待。
+        for i in 0..self.last_targets.len() {
+            if let Some((anchor, old)) = self.last_targets[i].expansion()
+                && !targets.iter().any(|t| t.expansion() == Some((anchor, old)))
+            {
+                self.expansion_changed(anchor);
+                self.departing.retain(|(a, _)| *a != anchor);
+            }
+        }
+        for (anchor, owner) in targets.iter().filter_map(Target::expansion) {
+            match self
+                .last_targets
+                .iter()
+                .filter_map(Target::expansion)
+                .find(|(a, _)| *a == anchor)
+            {
+                Some((_, old)) if old == owner => continue,
+                None => self.expansion_changed(anchor),
+                _ => {}
+            }
+            if matches!(owner, Owner::Activity(_))
+                && targets.iter().any(|t| {
+                    t.id == BlobId::Anchor(anchor) && (self.reduced || t.segments.len() > 1)
+                })
+            {
+                self.departing
+                    .push((anchor, crate::motion::AxisTransform::SCREEN));
+            }
+        }
     }
 
     fn compose(
@@ -856,22 +923,17 @@ impl<M: TextMeasurer> Stage<M> {
         handoff_at: Option<Duration>,
         open_at: Option<(BlobId, Point)>,
     ) {
-        // 按仲裁的展开对象交接，不按布局目标：排队恢复的脱离岛可能数帧后才有实体。
-        if self.awaiting_pointer.is_some()
-            && self.awaiting_pointer != self.arbiter.decision().expanded
-        {
-            self.awaiting_pointer = None;
-            self.arbiter.dock_hover(self.over_dock(), self.now);
-        }
-        if !matches!(self.arbiter.decision().expanded, Some(Owner::Overflow(_))) {
-            self.clear_more();
-        }
-        let anchor_click = self.arbiter.allows_anchor_click();
-        if !anchor_click {
-            self.pressed
-                .take_if(|p| matches!(p.hit.blob, BlobId::Anchor(_)));
+        self.reconcile_reading();
+        self.reconcile_selectors();
+        // 强提醒只封锁所属锚点，别组仍可按压、滚动和保持精简单元的预览。
+        let blocked = |id: BlobId| !self.arbiter.allows_anchor_click(id.anchor().parent());
+        let blocked_press = |h: &Hit| matches!(h.blob, BlobId::Anchor(_)) && blocked(h.blob);
+        self.pressed.take_if(|p| blocked_press(&p.hit));
+        self.button_press.take_if(|p| blocked_press(&p.hit));
+        if self.hover.as_ref().is_some_and(blocked_press) {
             self.wheel_delta = 0;
-            self.density_hover = None;
+        }
+        if self.density_hover.take_if(|(id, _)| blocked(*id)).is_some() {
             self.peek_origin = None;
         }
         self.cache.retain(|k, layout| match &k.owner {
@@ -879,7 +941,7 @@ impl<M: TextMeasurer> Stage<M> {
             Owner::Activity(id) => {
                 self.arbiter.activity(id).is_some()
                     && (!matches!(k.form, Form::Expanded(_))
-                        || self.arbiter.decision().expanded.as_ref() == Some(&k.owner)
+                        || self.arbiter.decision().is_expanded(&k.owner)
                         || !layout
                             .primitives
                             .iter()
@@ -887,15 +949,19 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Owner::Alert(id) => self.arbiter.alert(id).is_some(),
         });
-        if self.arbiter.hidden() || self.dock_bar {
-            self.content.pause_scroll(&self.arbiter, self.now);
+        if self.arbiter.hidden() || self.any_bar() {
+            self.content.pause_scroll(
+                &self.arbiter,
+                self.now,
+                auto_hide::bars(self.dock_hide, &self.parks),
+            );
         }
         if self.concealed() {
-            self.pending_scroll = None;
+            self.pressed = None;
+            self.clear_pending_scroll();
             self.presentations.update(&[]);
-            self.departing = None;
+            self.departing.clear();
             self.last_targets.clear();
-            self.collapse_at = None;
             self.hover_at = None;
             self.content.retain_hidden_owners(&self.arbiter);
             for b in &mut self.bodies {
@@ -913,25 +979,40 @@ impl<M: TextMeasurer> Stage<M> {
             self.collect_notices();
             return;
         }
-        // A fullscreen exception starts from its own anchor, including when two
-        // prominent Alerts meet at the same deadline without a visible Hidden frame.
-        if self.bodies.iter().any(|b| {
-            (matches!(b.id, BlobId::Expanded(_)) || b.id.more())
-                && (b.hidden.target == 0.
-                    || self.arbiter.hidden() && b.owner != self.arbiter.decision().expanded)
-        }) {
+        // 整体退场被打断时，旧展开体和更多行均不再复用。
+        if self.last_targets.is_empty()
+            && self.bodies.iter().any(|b| {
+                b.hidden.target == 0. && (matches!(b.id, BlobId::Expanded(_)) || b.id.more())
+            })
+        {
             self.discard_expansion();
         }
         let fullscreen = self.arbiter.hidden();
         if fullscreen {
-            self.content.fullscreen_alert(self.arbiter.decision());
+            // 同帧换主从本组锚点重开；失去穿透的簇立即隐藏，最后一组退场时不能再闪回。
+            let decision = self.arbiter.decision();
+            self.bodies.retain_mut(|b| {
+                if !b.id.fullscreen_visible(decision) {
+                    b.hidden.snap(0.);
+                }
+                match b.id {
+                    BlobId::Expanded(a) => {
+                        b.hidden.target != 0. && b.owner.as_ref() == decision.expanded(a)
+                    }
+                    BlobId::Anchor(_) => !b.id.more(),
+                }
+            });
+            self.departing.clear();
+            self.content.fullscreen_alert(decision);
         }
         let targets = self.targets();
-        // 读数和 peek 也使用附着体，按实际目标判定换主，避免无关刷新吞掉正在按下的点击。
+        // 读数、展开体和首单元 peek 按实际目标复核，防止松手命中新主人。
         self.pressed.take_if(|p| {
-            matches!(p.hit.blob, BlobId::Expanded(_))
+            (matches!(p.hit.blob, BlobId::Expanded(_))
+                || matches!(p.hit.owner, Some(Owner::Alert(_))))
                 && !targets.iter().any(|t| {
-                    t.id == p.hit.blob && Some(&t.segments[0].owner) == p.hit.owner.as_ref()
+                    t.id == p.hit.blob
+                        && t.segments.first().map(|s| &s.owner) == p.hit.owner.as_ref()
                 })
         });
         if targets == self.last_targets && wheel.is_none() && handoff_at.is_none() {
@@ -948,7 +1029,9 @@ impl<M: TextMeasurer> Stage<M> {
                 for (a, b) in old.segments.iter_mut().zip(&new.segments) {
                     if a.owner == b.owner
                         && !Arc::ptr_eq(&a.layout, &b.layout)
-                        && self.content.same_visible_ink(&a.layout, &b.layout)
+                        && self
+                            .content
+                            .same_visible_ink(&a.owner, &a.layout, &b.layout)
                     {
                         a.layout = b.layout.clone();
                     }
@@ -958,70 +1041,54 @@ impl<M: TextMeasurer> Stage<M> {
         // Even a prominent Alert breaking fullscreen reveals no Activities.
         self.presentations
             .update(if fullscreen { &[] } else { &targets });
-        // Background snapshots stay current through a fullscreen exception,
-        // without submitting the two visible Blobs again.
-        let visible = |t: &&Target| !fullscreen || t.id.fullscreen_visible();
+        // 只刷新后台快照不请求帧。旧帧中刚失去穿透的簇也要提交一次移除。
+        let decision = self.arbiter.decision();
+        let visible = |t: &&Target| !fullscreen || t.id.fullscreen_visible(decision);
         let visible_changed = !fullscreen && (wheel.is_some() || handoff_at.is_some())
+            || fullscreen
+                && self
+                    .frame
+                    .blobs
+                    .iter()
+                    .any(|b| !b.id.fullscreen_visible(decision))
             || !targets
                 .iter()
                 .filter(visible)
                 .eq(self.last_targets.iter().filter(visible));
-        let expansion = |targets: &[Target]| {
-            targets
-                .iter()
-                // 侧边悬停读数复用展开体的几何，但不占展开位，也不能撤销操作授权。
-                .find(|t| {
-                    matches!(t.id, BlobId::Expanded(_))
-                        && matches!(t.segments[0].form, Form::Expanded(_))
-                })
-                .map(|t| (t.id, t.segments[0].owner.clone()))
-        };
-        let next_expansion = expansion(&targets);
-        let previous = expansion(&self.last_targets);
-        if next_expansion != previous {
-            // 自动收起或被抢占也会结束原 Activity 的交互。提醒激活本身则会关闭提醒。
-            if matches!(previous, Some((_, Owner::Activity(_)))) || !anchor_click {
-                self.next_interaction();
-            }
-            self.departing = next_expansion.and_then(|(id, owner)| {
-                let anchor = *id.anchor();
-                (matches!(owner, Owner::Activity(_))
-                    && targets.iter().any(|t| {
-                        t.id == BlobId::Anchor(anchor) && (self.reduced || t.segments.len() > 1)
-                    }))
-                .then_some(anchor)
-            });
-            self.collapse_at = None;
-        }
-        let peek = |targets: &[Target]| {
-            targets
-                .iter()
-                .find(|t| t.id.dock())
-                .and_then(|t| t.segments.first())
-                .and_then(|p| match &p.owner {
-                    Owner::Alert(id) => Some(id.clone()),
-                    _ => None,
-                })
-        };
-        let peek = peek(&targets) != peek(&self.last_targets);
+        self.reconcile_expansions(&targets);
         // 应用目标会收窄甚至吸收锚点，须先在触发展开的这一帧命中 Compact。
         let open_page = self.opening_page(&targets, open_at);
         let mut plans = Vec::new();
+        let mut blur = Vec::new();
         for target in &targets {
+            let old = self.last_targets.iter().find(|t| t.id == target.id);
+            let peek_changed = target.peek() != old.and_then(Target::peek);
+            if peek_changed {
+                blur.push(target.id);
+            }
             let special = if self
                 .bodies
                 .iter()
                 .any(|b| b.merge_into.is_some_and(|a| target.id == BlobId::Anchor(a)))
             {
                 Some(Preset::MORPH_MERGE)
-            } else if wheel.is_some_and(|a| target.id == BlobId::Anchor(a))
-                || peek && target.id.dock()
-            {
+            } else if wheel.is_some_and(|a| target.id == BlobId::Anchor(a)) || peek_changed {
                 Some(Preset::MORPH_RETARGET)
             } else {
                 None
             };
             self.apply_target(target, special);
+        }
+        // 侧边 peek 退场后不再有目标项，仍按原附着体为其墨迹选退场动效。
+        for old in &self.last_targets {
+            if old.peek().is_some() && !targets.iter().any(|t| t.id == old.id) {
+                blur.push(old.id);
+            }
+        }
+        if let Some(id) = wheel.map(BlobId::Anchor)
+            && !blur.contains(&id)
+        {
+            blur.push(id);
         }
         self.retire_bodies(&targets);
         for target in &targets {
@@ -1046,19 +1113,20 @@ impl<M: TextMeasurer> Stage<M> {
                 });
             }
         }
-        let reading = self.content.scroll().map(|s| s.bookmark());
+        let reading = self.scroll_bookmarks();
         if self.content.sync(
             &plans,
             &self.bodies,
             handoff_at.unwrap_or(self.now),
             self.reduced,
-            wheel.or(peek.then_some(Anchor::Dock)).map(BlobId::Anchor),
+            &blur,
             open_page,
         ) {
             self.reset_page_input();
         }
         if !fullscreen {
-            self.content.resume_scroll(self.dock_bar);
+            self.content
+                .resume_scroll(auto_hide::bars(self.dock_hide, &self.parks));
         }
         self.sync_scroll(reading);
         self.last_targets = targets;

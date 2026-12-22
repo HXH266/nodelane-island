@@ -20,8 +20,12 @@ mod avoidance;
 mod button;
 #[path = "stage_input/capsule_background.rs"]
 mod capsule_background;
+#[path = "stage_input/edge_hiding.rs"]
+mod edge_hiding;
 #[path = "stage_input/edges.rs"]
 mod edges;
+#[path = "stage_input/islands.rs"]
+mod islands;
 #[path = "stage_input/menu_navigation.rs"]
 mod menu_navigation;
 #[path = "stage_input/pager.rs"]
@@ -273,17 +277,22 @@ fn snapshot(name: &str, priority: u8) -> ActivitySnapshot {
     }
 }
 
+fn other_snapshot(name: &str, priority: u8) -> ActivitySnapshot {
+    ActivitySnapshot {
+        id: ActivityId::new("other", name),
+        ..snapshot(name, priority)
+    }
+}
+
 fn alert(name: &str, channel: &str) -> Input {
-    Input::Command(HostCommand::Alert(Box::new(AlertSnapshot {
-        id: id(name),
-        revision: 0,
-        clickable: false,
-        channel: channel.into(),
-        duration: None,
-        ttl: DEFAULT_ALERT_TTL,
-        accent: None,
-        views: snapshot(name, 0).views,
-    })))
+    alert_for(id(name), channel)
+}
+
+fn alert_for(id: ActivityId, channel: &str) -> Input {
+    let views = snapshot(&id.id, 0).views;
+    let mut a = AlertSnapshot::new(id, views);
+    a.channel = channel.into();
+    Input::Command(HostCommand::Alert(Box::new(a)))
 }
 
 fn manual_policy() -> PluginPolicy {
@@ -514,8 +523,8 @@ fn xl_leaves_the_detached_group_accessible_in_a_short_work_area() {
     assert!(h.stage.collapse_deadline().is_some());
     h.click(h.segment_center("b"));
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Activity(id("b")))
+        h.stage.arbiter().decision().expanded(anchor),
+        Some(&Owner::Activity(id("b")))
     );
     h.input(Input::OutsideDown);
     h.ticks(180);
@@ -533,8 +542,8 @@ fn threshold_capture_loss_and_merge_emit_one_placement_per_release() {
     assert!(!h.stage.capturing());
     h.input(Input::Up(Point::new(primary.x + 2.99, primary.y + 2.)));
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Activity(id("a")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Activity(id("a")))
     );
     h.input(Input::OutsideDown);
     h.ticks(180);
@@ -577,7 +586,7 @@ fn threshold_capture_loss_and_merge_emit_one_placement_per_release() {
         h.stage.arbiter().decision().dock.first().cloned(),
         Some(Owner::Activity(id("a")))
     );
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
 }
 
 #[test]
@@ -1077,8 +1086,9 @@ fn fullscreen_exception_only_reveals_the_permitted_prominent_and_its_anchor() {
     let mut h = Host::new(true);
     h.upsert(snapshot("main", 2));
     h.upsert(snapshot("minimal", 1));
-    h.input(restore(id("parked"), Placement::clamped(0.3, 0.4)));
-    h.upsert(snapshot("parked", 3));
+    let parked = other_snapshot("parked", 3);
+    h.input(restore(parked.id.clone(), Placement::clamped(0.3, 0.4)));
+    h.upsert(parked);
     h.ticks(240);
     let mut p = PluginPolicy::default();
     p.channels.insert(
@@ -1299,14 +1309,14 @@ fn sixteen_detached_blobs_and_fifty_open_close_cycles_return_to_zero_idle_frames
     for _ in 0..50 {
         measure_frame(&mut h, &mut click_times, |h| h.click(point));
         assert_eq!(
-            h.stage.arbiter().decision().expanded,
-            Some(Owner::Activity(id("activity-5")))
+            h.stage.arbiter().decision().expanded(anchor),
+            Some(&Owner::Activity(id("activity-5")))
         );
         for _ in 1..180 {
             measure_frame(&mut h, &mut click_times, |_| {});
         }
         measure_frame(&mut h, &mut click_times, |h| h.input(Input::OutsideDown));
-        assert!(h.stage.arbiter().decision().expanded.is_none());
+        assert!(!h.stage.arbiter().decision().any_expanded());
         for _ in 1..180 {
             measure_frame(&mut h, &mut click_times, |_| {});
         }
@@ -1359,23 +1369,23 @@ fn outside_click_resumes_the_hovered_banner_without_skipping_to_the_next() {
     h.ticks(600);
     h.input(Input::OutsideDown);
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Alert(id("first")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("first")))
     );
     assert_eq!(h.stage.arbiter().next_deadline(), Some(h.now + remaining));
     assert!(h.stage.drain_events().next().is_none());
     h.now += remaining;
     h.stage.expire(h.now);
     assert_eq!(
-        h.stage.arbiter().decision().expanded,
-        Some(Owner::Alert(id("queued")))
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Alert(id("queued")))
     );
     assert_eq!(
         h.stage.arbiter().next_deadline(),
         Some(h.now + Duration::from_secs(3))
     );
     h.ticks(500);
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
     assert_eq!(
         h.stage.drain_events().collect::<Vec<_>>(),
         [

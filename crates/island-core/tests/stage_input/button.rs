@@ -173,7 +173,7 @@ fn cancelling_a_compact_hold_does_not_start_hover_expansion() {
     h.input(Input::Move(outside));
     assert!(!h.stage.pointer_captured());
     assert!(expire(&mut h, 500).is_empty());
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert!(!h.stage.arbiter().decision().any_expanded());
 }
 
 #[test]
@@ -237,7 +237,7 @@ fn an_inert_replacement_blocks_compact_and_lower_buttons_before_its_first_frame(
             h.click(c);
             h.tick();
             h.click(Point::new(c.x + 30., c.y));
-            assert!(h.stage.arbiter().decision().expanded.is_none());
+            assert!(!h.stage.arbiter().decision().any_expanded());
             assert!(h.stage.drain_events().next().is_none());
         }
     }

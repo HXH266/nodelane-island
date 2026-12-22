@@ -129,15 +129,12 @@ impl<M: TextMeasurer> Stage<M> {
         !self.transient_blocked() && self.arbiter.allows_transient(snapshot)
     }
 
-    fn source_anchor(&self, source: &TransientAnchor) -> Option<Anchor> {
-        Some(match source {
-            TransientAnchor::Dock => Anchor::Dock,
-            TransientAnchor::Activity(id) => match self.anchor_for(id) {
-                Some(a @ Anchor::Detached(_)) => a,
-                _ => Anchor::Dock,
-            },
-            _ => return None,
-        })
+    pub(super) fn source_anchor(&self, source: &TransientAnchor) -> Option<Anchor> {
+        match source {
+            TransientAnchor::Dock => Some(Anchor::Dock),
+            TransientAnchor::Activity(id) => Some(self.activity_anchor(id)),
+            _ => None,
+        }
     }
 
     /// 预检只读来源簇。折叠和按需单元先用整条胶囊选屏，交接后再取实际单元。
@@ -167,10 +164,13 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn reveal_transient_source(&mut self) {
-        if let Some(TransientAnchor::Activity(id)) = self.transient_anchor() {
-            self.reveal_activity(id.clone());
+        if let Some(TransientAnchor::Activity(id)) = self.transient_anchor()
+            && self.reveal_activity(id.clone()) == Anchor::Dock
+        {
             self.arbiter.dock_hover(
-                self.over_dock() || self.awaiting_pointer.is_some(),
+                self.over_dock()
+                    || self.more_open_at(Anchor::Dock)
+                    || self.awaiting_pointer.contains_key(&Anchor::Dock),
                 self.now,
             );
         }
@@ -234,7 +234,7 @@ impl<M: TextMeasurer> Stage<M> {
             child.arbiter.command(HostCommand::Upsert(content), now);
             child.arbiter.click_activity(&snapshot.id, now);
             child.sync(None);
-            child.pending_editor = child.autofocus();
+            child.pending_editor = child.autofocus(Anchor::Dock);
         } else {
             child.handle(Input::Command(HostCommand::Upsert(content)), now);
         }
@@ -263,7 +263,8 @@ impl<M: TextMeasurer> Stage<M> {
         if let Some(active) = &mut self.arbiter.transient
             && active.id == id
         {
-            // 首帧视图已移入子窗口，后续只消费更新。
+            // 首帧视图已移入子窗口；交接后即占住来源展开位，避免同批其他岛更新时提前恢复 banner。
+            active.expanded = child.arbiter.decision().expanded(Anchor::Dock).is_some();
             active.pending = None;
             return Ok(true);
         }
@@ -311,23 +312,34 @@ impl<M: TextMeasurer> Stage<M> {
         let active = self.arbiter.transient.as_mut().expect("已核对发布");
         let pin = child.pin.as_mut().expect("已锁定锚点");
         let available = pin.available(child.viewport);
+        let first = pin.reported.is_none();
         if pin.reported.replace(available) != Some(available) && pin.notify_layout {
             self.events
                 .push(StageEvent::TransientLayout(active.id.clone(), available));
         }
-        if !active.expanded && child.arbiter.decision().expanded.is_some() {
-            active.expanded = true;
+        // 直达与点按都只回执一次，首次可用尺寸始终先于展开回执。
+        if (first || !active.expanded) && child.arbiter.decision().expanded(Anchor::Dock).is_some()
+        {
             self.events
                 .push(StageEvent::TransientExpanded(active.id.clone()));
-            self.arbiter.reconcile(self.now);
-            self.sync(None);
+            if !active.expanded {
+                active.expanded = true;
+                self.arbiter.reconcile(self.now);
+                self.sync(None);
+            }
         }
         // 渠道和代次只由主窗口判定。子窗口不发布常驻呈现、停放记录或诊断。
         for mut event in child.drain_events() {
             match &mut event {
                 StageEvent::Click { serial, .. }
                 | StageEvent::ButtonHold { serial, .. }
-                | StageEvent::SliderCommit { serial, .. } => *serial = self.next_interaction(),
+                | StageEvent::SliderCommit { serial, .. } => {
+                    *serial = self.next_interaction();
+                    self.interaction_anchor = self
+                        .transient_anchor()
+                        .and_then(|source| self.source_anchor(source))
+                        .or(Some(Anchor::Dock));
+                }
                 StageEvent::PageChanged(_)
                 | StageEvent::CanvasHover(_)
                 | StageEvent::TextEditor(_) => {}
@@ -361,7 +373,7 @@ impl<M: TextMeasurer> Stage<M> {
             }
             return matches!(input, Input::Down(_, Gesture::Right | Gesture::AltLeft))
                 || matches!(input, Input::Wheel { .. })
-                    && self.arbiter.decision().expanded.is_none();
+                    && self.arbiter.decision().expanded(Anchor::Dock).is_none();
         }
         if let Input::Command(HostCommand::Transient(snapshot)) = input
             && self.transient_blocked()
@@ -370,13 +382,12 @@ impl<M: TextMeasurer> Stage<M> {
                 .push(StageEvent::TransientEnded(snapshot.id.clone()));
             return true;
         }
-        if let Some(active) = &self.arbiter.transient
+        if self.transient().is_some()
             && (dismiss || matches!(input, Input::BeginNavigation | Input::Down(..)))
         {
-            // 关闭临时展开后恢复的 banner 不能被同一次外点顺带关闭。
-            let consume = active.expanded && dismiss;
             self.dismiss_transient(self.now);
-            return consume;
+            // Esc 只结束当前临时岛；岛外按下仍要交给桌面收起其他用户展开。
+            return dismiss && !matches!(input, Input::OutsideDown);
         }
         false
     }
@@ -409,7 +420,7 @@ impl<M: TextMeasurer> Stage<M> {
             None => pin.place(self.viewport, Size::new(34., 34.)),
         };
         let (id, form, layout, rect, radius) =
-            if let Some(Owner::Activity(id)) = &self.arbiter.decision().expanded {
+            if let Some(Owner::Activity(id)) = self.arbiter.decision().expanded(Anchor::Dock) {
                 let tier = self
                     .arbiter
                     .activity(id)

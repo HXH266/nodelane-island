@@ -41,7 +41,7 @@ impl<M: TextMeasurer> Stage<M> {
             if &p.id == id
                 && p.path.same_scope(path)
                 && p.opacity > 0.
-                && self.content.current_page(p)
+                && self.content.current_page(&segment.owner, p)
                 && let Paint::Button(b) = &p.paint
             {
                 Some(b)
@@ -53,10 +53,10 @@ impl<M: TextMeasurer> Stage<M> {
 
     /// 焦点随最新布局解析，不向读屏报告退场墨迹或菜单下的按钮。
     pub fn focused_button(&self) -> Option<&Button> {
-        if self.menu_open() || self.turning_page() {
+        let nav = self.navigation.as_ref()?;
+        if self.menu_open() || self.page_drag_blob() == Some(nav.focus.blob) {
             return None;
         }
-        let nav = self.navigation.as_ref()?;
         self.button_options(&nav.focus)
             .or(nav.anchor_button.as_ref())
     }
@@ -200,7 +200,12 @@ impl<M: TextMeasurer> Stage<M> {
                 return true;
             }
             Input::Key(_) if press.key.is_some() => {}
-            Input::Wheel { .. } if self.has_pages() => {}
+            Input::Wheel { point, .. }
+                if self.has_pages(press.hit.blob)
+                    && self
+                        .frame
+                        .hit(*point)
+                        .is_some_and(|b| b.id == press.hit.blob) => {}
             Input::Reload(plugin) | Input::Unload(plugin) if matches!(&press.hit.owner, Some(Owner::Activity(id) | Owner::Alert(id)) if &id.plugin == plugin) =>
                 {}
             Input::CancelInteraction

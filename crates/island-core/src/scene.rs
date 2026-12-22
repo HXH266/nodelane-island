@@ -1,19 +1,38 @@
 //! Animated Blob contours and their bounded SDF clusters.
 use crate::{
     SpringPreset as Preset,
-    arbiter::Owner,
+    arbiter::{Decision, Owner},
     geometry::*,
     motion::{BoxMotion, translated},
     spring::{Limits, Spring},
     view::{Color, Rect, Size},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Anchor {
     Dock,
-    /// Dock 更多中的临时行，不属于 Placement。
-    More(u8),
+    /// 更多的临时行不属于 Placement。父锚点为 Dock 时组号为空。
+    More(Option<GroupId>, u8),
     Detached(GroupId),
+}
+
+impl Anchor {
+    pub const fn parent(self) -> Self {
+        match self {
+            Self::More(None, _) => Self::Dock,
+            Self::More(Some(id), _) => Self::Detached(id),
+            _ => self,
+        }
+    }
+
+    pub const fn row(self, index: u8) -> Self {
+        let group = match self {
+            Self::Dock => None,
+            Self::Detached(id) => Some(id),
+            Self::More(group, _) => group,
+        };
+        Self::More(group, index)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -114,20 +133,20 @@ impl BlobId {
             Self::Anchor(a) | Self::Expanded(a) => a,
         }
     }
-    pub(crate) fn fullscreen_visible(&self) -> bool {
-        matches!(
-            self,
-            Self::Anchor(Anchor::Dock) | Self::Expanded(Anchor::Dock)
-        )
+    pub(crate) fn fullscreen_visible(&self, decision: &Decision) -> bool {
+        // 全屏时仲裁只保留准许穿透的强提醒；同簇退场中的更多行不能借此露出。
+        let anchor = *self.anchor();
+        !matches!(anchor, Anchor::More(..))
+            && matches!(decision.expanded(anchor), Some(Owner::Alert(_)))
     }
     pub(crate) fn dock(&self) -> bool {
         matches!(self, Self::Anchor(Anchor::Dock))
     }
     pub(crate) fn more(&self) -> bool {
-        matches!(self, Self::Anchor(Anchor::More(_)))
+        matches!(self, Self::Anchor(Anchor::More(..)))
     }
     pub(crate) fn moves_with(&self, anchor: Anchor) -> bool {
-        *self.anchor() == anchor || anchor == Anchor::Dock && self.more()
+        *self.anchor() == anchor || self.anchor().parent() == anchor
     }
     pub(crate) fn detached(&self) -> bool {
         matches!(self, Self::Anchor(Anchor::Detached(_)))
@@ -854,16 +873,24 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub(crate) fn rebuild(&mut self, bodies: &[Body], reduced: bool, fullscreen_alert: bool) {
+    pub(crate) fn rebuild(
+        &mut self,
+        bodies: &[Body],
+        reduced: bool,
+        fullscreen: Option<&Decision>,
+    ) {
         self.blobs.clear();
+        // 显隐首帧可能还没有可见轮廓，按实体预留后续采样及液桥断开所需的容量。
+        self.blobs.reserve(bodies.len());
         self.blobs.extend(
             bodies
                 .iter()
-                .filter(|b| !fullscreen_alert || b.id.fullscreen_visible())
+                .filter(|b| fullscreen.is_none_or(|d| b.id.fullscreen_visible(d)))
                 .filter_map(|b| b.snapshot(reduced)),
         );
         self.blobs.sort_unstable_by_key(|b| b.z);
         self.clusters.clear();
+        self.clusters.reserve(bodies.len());
         // Reserve each attachment with its anchor before admitting transient bridges.
         // An anchor can itself be in flight when an expansion starts.
         for (i, b) in self.blobs.iter().enumerate() {
@@ -878,10 +905,11 @@ impl Frame {
         for (i, b) in self.blobs.iter().enumerate() {
             let (a, above) = match b.id {
                 BlobId::Expanded(a) => (a, a),
-                BlobId::Anchor(Anchor::More(row)) => (
-                    Anchor::Dock,
-                    row.checked_sub(1).map_or(Anchor::Dock, Anchor::More),
-                ),
+                BlobId::Anchor(row @ Anchor::More(_, index)) => {
+                    let parent = row.parent();
+                    let above = index.checked_sub(1).map_or(parent, |i| parent.row(i));
+                    (parent, above)
+                }
                 _ => continue,
             };
             if let Some(c) = self.clusters.iter_mut().find(|c| c.anchor == a) {
@@ -979,6 +1007,37 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_lists_link_only_their_own_rows_and_hit_the_top_cluster() {
+        let top = Anchor::Detached(GroupId(1));
+        let mut bodies = Vec::new();
+        // 创建顺序与绘制顺序相反；两个簇的行号和几何完全一致。
+        for (base, parent) in [(3, top), (0, Anchor::Dock)] {
+            let rows = [parent, parent.row(0), parent.row(1)];
+            for (i, a) in rows.into_iter().enumerate() {
+                let rect = Rect::new(0., 40. * i as f32, 168., 34.);
+                let mut b = Body::new(BlobId::Anchor(a), BoxMotion::new(rect, 17.), 1.);
+                b.z = (3, base + i as u64);
+                bodies.push(b);
+            }
+        }
+        let mut frame = Frame::default();
+        for reduced in [false, true] {
+            frame.rebuild(&bodies, reduced, None);
+            assert_eq!(frame.clusters.len(), 2);
+            for c in &frame.clusters {
+                assert_eq!(c.blobs().len(), 3);
+                assert_eq!(c.folds().count(), if reduced { 0 } else { 2 });
+                for &i in c.blobs() {
+                    assert!(frame.blobs[i].id.moves_with(c.anchor));
+                }
+            }
+            let hit = frame.hit(Point::new(84., 97.)).unwrap();
+            assert_eq!(hit.id, BlobId::Anchor(top.row(1)));
+            assert_eq!(frame.hit(Point::new(84., 77.)).is_some(), !reduced);
+        }
+    }
 
     #[test]
     fn retiring_top_blob_does_not_steal_or_disconnect_another_bridge() {

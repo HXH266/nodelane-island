@@ -201,6 +201,19 @@ fn digits(p: &Paint, reduced: bool) -> Digits {
 }
 
 impl Track {
+    fn is_scroll(&self) -> bool {
+        self.live && matches!(self.item.paint, Paint::ScrollText(_))
+    }
+
+    fn current_owner(&self, decision: &Decision) -> bool {
+        match self.blob {
+            BlobId::Anchor(a) => {
+                self.owner == Owner::Overflow(a) || decision.members(a).contains(&self.owner)
+            }
+            BlobId::Expanded(a) => Some(&self.owner) == decision.expanded(a),
+        }
+    }
+
     fn alert_control(&self) -> bool {
         matches!(self.owner, Owner::Alert(_)) && self.item.paint.interactive()
     }
@@ -453,7 +466,7 @@ impl ContentPlan<'_> {
     }
 }
 
-/// 展开体全局唯一，页内容和右侧指示器共用一个可打断的连续页坐标。
+/// 每个展开体的页内容和右侧指示器共用一个可打断的连续页坐标。
 pub(crate) struct Pager {
     pub blob: BlobId,
     pub owner: Owner,
@@ -490,6 +503,40 @@ impl Pager {
             .is_some_and(|i| (f32::from(i) - self.position.value).abs() >= 1.)
     }
 
+    fn owns(&self, t: &Track) -> bool {
+        self.blob == t.blob && self.owner == t.owner
+    }
+
+    // 收起、换主或可见页被拆散：只把本展开体两页的实时状态交回退场弹簧。
+    fn detach(&self, tracks: &mut Vec<Track>, reduced: bool) {
+        tracks.retain_mut(|t| {
+            if !self.owns(t) {
+                return true;
+            }
+            if let Some(page) = t.item.page.take() {
+                let distance = f32::from(page) - self.position.value;
+                if distance.abs() >= 1. {
+                    return false;
+                }
+                let (offset, opacity) = self.sample(distance, reduced, &t.item.paint);
+                t.alpha.value *= opacity;
+                if offset != 0. {
+                    let y = t.geom.y;
+                    t.geom.y = Spring::with_velocity(
+                        y.value + offset,
+                        y.target + offset,
+                        y.velocity() - self.position.velocity() * self.travel(),
+                    );
+                    t.exit_clip = Some(self.viewport);
+                }
+            }
+            if t.live && matches!(t.item.paint, Paint::PageIndicator { index: None, .. }) {
+                t.progress.snap(self.progress());
+            }
+            true
+        });
+    }
+
     // 画面采样和中途退出共用相同的位移与透明度曲线。
     fn sample(&self, distance: f32, reduced: bool, paint: &Paint) -> (f32, f32) {
         if reduced {
@@ -507,7 +554,8 @@ impl Pager {
 #[derive(Default)]
 pub(crate) struct Content {
     tracks: Vec<Track>,
-    pub pager: Option<Pager>,
+    pub pagers: Vec<Pager>,
+    pub changed_pages: Vec<BlobId>,
     timing: timing::Sampling,
     paused_scroll: HashMap<(Owner, NodeId), timing::PausedScroll>,
     phase: f64,
@@ -529,41 +577,55 @@ impl Content {
         self.timing.next.take().is_some()
     }
 
-    pub fn scroll(&mut self) -> Option<&mut Track> {
-        self.tracks
-            .iter_mut()
-            .find(|t| t.live && matches!(t.item.paint, Paint::ScrollText(_)))
+    pub fn scrolls(&self) -> impl Iterator<Item = &Track> {
+        self.tracks.iter().filter(|t| t.is_scroll())
     }
 
-    /// 返回页结构是否改变，供输入层撤销旧手势。
-    fn sync_pager(
+    pub fn scroll(&mut self, owner: &Owner) -> Option<&mut Track> {
+        self.tracks
+            .iter_mut()
+            .find(|t| t.is_scroll() && &t.owner == owner)
+    }
+
+    pub fn scroll_in(&mut self, blob: BlobId) -> Option<&mut Track> {
+        self.tracks
+            .iter_mut()
+            .find(|t| t.blob == blob && t.is_scroll())
+    }
+
+    pub fn pager(&self, blob: BlobId) -> Option<&Pager> {
+        self.pagers.iter().find(|p| p.blob == blob)
+    }
+
+    pub fn pager_mut(&mut self, blob: BlobId) -> Option<&mut Pager> {
+        self.pagers.iter_mut().find(|p| p.blob == blob)
+    }
+
+    /// 只有页结构变化的展开体才撤销旧手势，其他展开体保留实时位置、速度和捕获。
+    fn sync_pagers(
         &mut self,
         plans: &[ContentPlan<'_>],
         reduced: bool,
-        open_page: Option<u8>,
+        open_page: &HashMap<BlobId, u8>,
     ) -> bool {
-        let next = plans
-            .iter()
-            .find_map(|p| Some((p, p.layout.pager.as_ref()?)));
-        if self.pager.is_none() && next.is_none() {
-            return false;
-        }
-        let mut index = open_page.unwrap_or(0);
-        if let Some(old) = &mut self.pager {
-            if let Some((plan, layout)) = next
-                && plan.owner == &old.owner
+        self.changed_pages.clear();
+        self.pagers.retain_mut(|old| {
+            if let Some(plan) = plans
+                .iter()
+                .find(|p| p.blob == old.blob && p.owner == &old.owner)
+                && let Some(layout) = &plan.layout.pager
                 && layout.node == old.layout.node
                 && layout.path == old.layout.path
-                && old.blob == plan.blob
             {
                 if old.layout.pages == layout.pages {
                     old.layout = layout.clone();
                     old.viewport = plan.local(layout.viewport);
-                    return false;
+                    return true;
                 }
+                self.changed_pages.push(old.blob);
                 // 增删或重排时跟随原页 Key；原页消失就取就近的有效页，并撤销旧手势。
                 let current = &old.layout.pages[usize::from(old.index)];
-                index = layout
+                let index = layout
                     .pages
                     .iter()
                     .position(|id| id == current)
@@ -576,6 +638,9 @@ impl Content {
                         || layout.pages.get(i.wrapping_add_signed(shift)) == Some(key)
                 }) {
                     self.tracks.retain_mut(|t| {
+                        if !old.owns(t) {
+                            return true;
+                        }
                         if old.hidden(&t.item) {
                             return false;
                         }
@@ -586,60 +651,54 @@ impl Content {
                     });
                     old.position.value += shift as f32;
                     old.position.target = f32::from(index);
-                    old.index = index;
-                    old.drag_origin = None;
-                    old.layout = layout.clone();
-                    old.viewport = plan.local(layout.viewport);
-                    return true;
+                } else {
+                    old.detach(&mut self.tracks, reduced);
+                    old.position = Spring::new(f32::from(index));
                 }
+                old.index = index;
+                old.drag_origin = None;
+                old.layout = layout.clone();
+                old.viewport = plan.local(layout.viewport);
+                return true;
             }
-            // 收起、换主或可见页被拆散：把两页的实时状态交回各自的退场弹簧，不能取整跳页。
-            self.tracks.retain_mut(|t| {
-                if let Some(page) = t.item.page.take() {
-                    let distance = f32::from(page) - old.position.value;
-                    if distance.abs() >= 1. {
-                        return false;
-                    }
-                    let (offset, opacity) = old.sample(distance, reduced, &t.item.paint);
-                    t.alpha.value *= opacity;
-                    if offset != 0. {
-                        let y = t.geom.y;
-                        t.geom.y = Spring::with_velocity(
-                            y.value + offset,
-                            y.target + offset,
-                            y.velocity() - old.position.velocity() * old.travel(),
-                        );
-                        t.exit_clip = Some(old.viewport);
-                    }
-                }
-                if t.live && matches!(t.item.paint, Paint::PageIndicator { index: None, .. }) {
-                    t.progress.snap(old.progress());
-                }
-                true
+            self.changed_pages.push(old.blob);
+            old.detach(&mut self.tracks, reduced);
+            false
+        });
+        for plan in plans {
+            let Some(layout) = &plan.layout.pager else {
+                continue;
+            };
+            if self.pager(plan.blob).is_some() {
+                continue;
+            }
+            let index = open_page.get(&plan.blob).copied().unwrap_or(0);
+            self.changed_pages.push(plan.blob);
+            self.pagers.push(Pager {
+                blob: plan.blob,
+                owner: plan.owner.clone(),
+                layout: layout.clone(),
+                viewport: plan.local(layout.viewport),
+                index,
+                position: Spring::new(f32::from(index)),
+                drag_origin: None,
             });
         }
-        self.pager = next.map(|(plan, layout)| Pager {
-            blob: plan.blob,
-            owner: plan.owner.clone(),
-            layout: layout.clone(),
-            viewport: plan.local(layout.viewport),
-            index,
-            position: Spring::new(f32::from(index)),
-            drag_origin: None,
-        });
-        true
+        !self.changed_pages.is_empty()
     }
 
-    pub fn current_page(&self, p: &Primitive) -> bool {
-        p.page
-            .is_none_or(|i| self.pager.as_ref().is_some_and(|s| s.index == i))
+    pub fn current_page(&self, owner: &Owner, p: &Primitive) -> bool {
+        p.page.is_none_or(|i| {
+            self.pagers
+                .iter()
+                .any(|s| &s.owner == owner && s.index == i)
+        })
     }
 
-    pub fn same_visible_ink(&self, a: &Layout, b: &Layout) -> bool {
+    pub fn same_visible_ink(&self, owner: &Owner, a: &Layout, b: &Layout) -> bool {
         // 比较排版后的实际墨迹；不可见节点仍会占位，不能直接从 View 树删掉。
-        let visible = |p: &&Primitive| {
-            p.opacity > 0. && self.pager.as_ref().is_none_or(|pager| !pager.hidden(p))
-        };
+        let pager = self.pagers.iter().find(|p| &p.owner == owner);
+        let visible = |p: &&Primitive| p.opacity > 0. && pager.is_none_or(|pager| !pager.hidden(p));
         if a.size != b.size || a.radius != b.radius || a.pager != b.pager {
             return false;
         }
@@ -667,7 +726,7 @@ impl Content {
         let mut opacity = t.opacity(body, hit_test);
         let mut interactive = true;
         if let Some(index) = t.item.page {
-            let pager = self.pager.as_ref()?;
+            let pager = self.pager(t.blob).filter(|p| p.owns(t))?;
             let distance = f32::from(index) - pager.position.value;
             if distance.abs() >= 1. {
                 return None;
@@ -915,7 +974,7 @@ impl Content {
     }
 
     pub fn discard_expansion(&mut self) {
-        self.pager = None;
+        self.pagers.clear();
         self.tracks.retain(|t| {
             !matches!(t.blob, BlobId::Expanded(_))
                 && !t.blob.more()
@@ -927,6 +986,7 @@ impl Content {
 
     pub fn forget_owner(&mut self, owner: &Owner) {
         self.tracks.retain(|t| &t.owner != owner);
+        self.pagers.retain(|p| &p.owner != owner);
     }
 
     pub fn restore_sliders(&mut self, owner: &Owner) {
@@ -960,7 +1020,7 @@ impl Content {
                 && t.blob == body.id
                 && &t.owner == owner
                 && &t.item.id == node
-                && self.current_page(&t.item)
+                && self.current_page(owner, &t.item)
                 && t.item.path.same_scope(path)
                 && matches!(t.item.paint, Paint::Slider(_))
                 && t.handoff.is_none()
@@ -988,14 +1048,13 @@ impl Content {
     }
 
     pub fn fullscreen_alert(&mut self, decision: &Decision) {
-        self.tracks.retain(|t| {
-            !t.blob.fullscreen_visible()
-                || match t.blob {
-                    BlobId::Anchor(a) => {
-                        t.owner == Owner::Overflow(a) || decision.dock.contains(&t.owner)
-                    }
-                    BlobId::Expanded(_) => Some(&t.owner) == decision.expanded.as_ref(),
-                }
+        // 后台常驻锚点仍接收快照；已移除的展开体和更多行不能在下一次穿透时闪回。
+        self.tracks.retain(|t| match t.blob {
+            BlobId::Expanded(_) => t.current_owner(decision),
+            BlobId::Anchor(_) => {
+                !t.blob.more()
+                    && (!t.blob.fullscreen_visible(decision) || t.current_owner(decision))
+            }
         });
     }
 
@@ -1005,10 +1064,10 @@ impl Content {
         bodies: &[Body],
         now: Duration,
         reduced: bool,
-        blur: Option<BlobId>,
-        open_page: Option<u8>,
+        blur: &[BlobId],
+        open_page: HashMap<BlobId, u8>,
     ) -> bool {
-        let pages_changed = self.sync_pager(plans, reduced, open_page);
+        let pages_changed = self.sync_pagers(plans, reduced, &open_page);
         let owners: HashSet<_> = self
             .tracks
             .iter()
@@ -1025,6 +1084,10 @@ impl Content {
         let mut next = Vec::new();
         for plan in plans {
             let (blob, owner, layout) = (&plan.blob, plan.owner, plan.layout);
+            let pager = self
+                .pagers
+                .iter()
+                .find(|p| p.blob == *blob && &p.owner == owner);
             for p in &layout.primitives {
                 // 按单元顺序选择每个胶囊的首个提供者，保留它的所有背景层。
                 if p.path.slot == Slot::CapsuleBackground
@@ -1034,7 +1097,7 @@ impl Content {
                 }
                 let local = plan.local(p.rect);
                 // 路径包含 Slot，只能在同一 Presentation 内续接；跨呈现须有显式 Key。
-                let into_page = p.page.is_some() && self.current_page(p);
+                let into_page = pager.is_some_and(|page| p.page == Some(page.index));
                 let scroll = matches!(p.paint, Paint::ScrollText(_));
                 let same = |t: &Track| {
                     !t.seen
@@ -1058,7 +1121,7 @@ impl Content {
                             .iter()
                             .position(|t| same(t) && t.item.paint == p.paint)
                     });
-                let fx = if blur == Some(*blob) {
+                let fx = if blur.contains(blob) {
                     Effect::Blur
                 } else if matches!(blob, BlobId::Expanded(_)) {
                     Effect::Expanded
@@ -1068,7 +1131,7 @@ impl Content {
                     Effect::Activity
                 };
                 // 隐藏页和全透明节点直接落位，不触发过渡；重交同一行时保留已经读过的时间。
-                let hidden = self.pager.as_ref().is_some_and(|pager| pager.hidden(p));
+                let hidden = pager.is_some_and(|pager| pager.hidden(p));
                 if hidden
                     || p.opacity == 0.
                         && index.is_some_and(|i| {
@@ -1356,12 +1419,9 @@ impl Content {
                 next.push(Track::new(plan, p, local, fx, now, reduced));
             }
         }
-        let current = self.pager.as_ref().map(|pager| pager.index);
         self.tracks.retain(|t| {
-            if self
-                .pager
-                .as_ref()
-                .is_some_and(|pager| pager.hidden(&t.item))
+            let pager = self.pagers.iter().find(|p| p.blob == t.blob);
+            if pager.is_some_and(|p| p.owns(t) && p.hidden(&t.item))
                 || t.alpha.value == 0. && t.alpha.velocity() == 0.
             {
                 return false;
@@ -1371,7 +1431,10 @@ impl Content {
                 let r = t.geom.rect();
                 for incoming in &mut next {
                     // 换分页器时旧可见页已脱离页坐标，只让新当前页接管，隐藏页不能吞掉退场文字。
-                    let entering_page = t.item.page.is_none() && incoming.item.page == current;
+                    let entering_page = t.item.page.is_none()
+                        && pager.is_some_and(|p| {
+                            p.owns(incoming) && incoming.item.page == Some(p.index)
+                        });
                     if incoming.blob != t.blob
                         || incoming.item.page != t.item.page && !entering_page
                         || incoming.alpha.target == 0.
@@ -1396,7 +1459,7 @@ impl Content {
             if !t.live {
                 continue;
             }
-            let fx = if blur == Some(t.blob) {
+            let fx = if blur.contains(&t.blob) {
                 Effect::Blur
             } else if matches!(t.blob, BlobId::Expanded(_)) {
                 if plans
@@ -1425,6 +1488,7 @@ impl Content {
         // 续接时 swap_remove 会打乱剩余轨道；退场的多层背景须按上一帧的顺序淡出。
         self.tracks.sort_unstable_by_key(|t| t.paint_order);
         self.tracks.append(&mut next);
+        self.resume_visible_scroll(bodies);
         pages_changed
     }
 
@@ -1565,27 +1629,29 @@ impl Content {
             };
         }
     }
-    pub fn deadline(&self, fullscreen: bool) -> Option<Duration> {
+    pub fn deadline(&self, fullscreen: Option<&Decision>) -> Option<Duration> {
         self.tracks
             .iter()
-            .filter(|t| !fullscreen || t.blob.fullscreen_visible())
+            .filter(|t| fullscreen.is_none_or(|d| t.blob.fullscreen_visible(d)))
             .filter_map(|t| t.start)
             .chain(self.timing.next)
             .min()
     }
-    pub fn settled(&self, fullscreen: bool) -> bool {
+    pub fn settled(&self, fullscreen: Option<&Decision>) -> bool {
         !self.timing.cycling
-            && self.pager.as_ref().is_none_or(|p| p.position.is_settled())
+            && self
+                .pagers
+                .iter()
+                .filter(|p| fullscreen.is_none_or(|d| p.blob.fullscreen_visible(d)))
+                .all(|p| p.position.is_settled())
             && self
                 .tracks
                 .iter()
-                .filter(|t| !fullscreen || t.blob.fullscreen_visible())
+                .filter(|t| fullscreen.is_none_or(|d| t.blob.fullscreen_visible(d)))
                 .all(Track::settled)
     }
     pub fn blob_settled(&self, blob: &BlobId, now: Duration) -> bool {
-        self.pager
-            .as_ref()
-            .is_none_or(|p| p.blob != *blob || p.position.is_settled())
+        self.pager(*blob).is_none_or(|p| p.position.is_settled())
             && self
                 .tracks
                 .iter()
@@ -1597,6 +1663,7 @@ impl Content {
         // 调序时别行的墨迹也可能穿过当前行，不能把点击交给下面的新主人。
         self.tracks.iter().any(|t| {
             t.blob.more()
+                && t.blob.anchor().parent() == body.id.anchor().parent()
                 && (t.handoff.is_some()
                     || t.live && (t.geom.y.value - t.geom.y.target).abs() > 1.
                     || t.blob == body.id
@@ -1662,9 +1729,9 @@ impl Content {
         now: Duration,
         reduced: bool,
         bodies: &[Body],
-        departing: Option<(Anchor, AxisTransform)>,
+        departing: &[(Anchor, AxisTransform)],
     ) {
-        if let Some(p) = &mut self.pager {
+        for p in &mut self.pagers {
             let preset = if reduced {
                 Preset::REDUCED_CONTENT
             } else if p.drag_origin.is_some() {
@@ -1681,27 +1748,31 @@ impl Content {
             self.phase = (self.indicator_time / 1.2).fract();
             self.sweep = Preset::sweep(self.indicator_time);
         }
-        let expanded = departing.and_then(|(a, before)| {
-            bodies
-                .iter()
-                .find(|b| b.id == BlobId::Expanded(a))
-                .map(|b| (a, before, b.axes(reduced)[0]))
-        });
         for t in &mut self.tracks {
             if reduced && t.waiting_for_destination(bodies) {
                 continue;
             }
-            let departing_ink = expanded.filter(|(a, ..)| {
-                !reduced && t.live && t.migrating && t.blob == BlobId::Expanded(*a)
-            });
-            if let Some((_, before, _)) = departing_ink {
+            // 同帧可有多组墨迹离开原单元，横向冻结和坐标换算只跟随自己的锚点。
+            let departure = departing.iter().find(|(a, _)| a == t.blob.anchor());
+            let departing_ink =
+                if !reduced && t.live && t.migrating && matches!(t.blob, BlobId::Expanded(_)) {
+                    departure.and_then(|&(_, before)| {
+                        bodies
+                            .iter()
+                            .find(|b| b.id == t.blob)
+                            .map(|b| (before, b.axes(reduced)[0]))
+                    })
+                } else {
+                    None
+                };
+            if let Some((before, _)) = departing_ink {
                 before.rebase(&mut t.geom.x, AxisTransform::SCREEN);
             }
-            let waiting = departing.is_some_and(|(a, _)| t.blob == BlobId::Anchor(a))
+            let waiting = departure.is_some() && matches!(t.blob, BlobId::Anchor(_))
                 || departing_ink.is_some();
             t.geom.hold_horizontal(waiting);
             t.advance(dt, now, reduced);
-            if let Some((_, _, after)) = departing_ink {
+            if let Some((_, after)) = departing_ink {
                 AxisTransform::SCREEN.rebase(&mut t.geom.x, after);
             }
             if (t.migrating || t.fixed_center.is_some())
@@ -1958,9 +2029,10 @@ impl Content {
                     0.
                 },
                 progress: match t.item.paint {
-                    Paint::PageIndicator { index: None, .. } if t.live => {
-                        self.pager.as_ref().map(Pager::progress)
-                    }
+                    Paint::PageIndicator { index: None, .. } if t.live => self
+                        .pager(t.blob)
+                        .filter(|p| p.owns(t))
+                        .map(Pager::progress),
                     Paint::ProgressBar(b) if b.indeterminate => {
                         Some(if reduced || self.static_preview {
                             0.5
@@ -2045,5 +2117,67 @@ impl Content {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn closing_one_pager_keeps_the_other_owners_same_key_pages_and_drag() {
+    use crate::{
+        activity::{ActivityId, ActivityViews, ExpandedSize},
+        layout::{Monospace, expanded},
+        scene::GroupId,
+        view::View,
+    };
+
+    let mut views = ActivityViews::default();
+    views.expanded.bottom = Some(View::pager(vec![
+        View::symbol("Download").key("first"),
+        View::symbol("Upload").key("second"),
+    ]));
+    let layout = expanded(&views, ExpandedSize::M, 960., &Monospace);
+    let a = Owner::Activity(ActivityId::new("test", "a"));
+    let b = Owner::Activity(ActivityId::new("test", "b"));
+    let plans = [(Anchor::Dock, &a), (Anchor::Detached(GroupId(1)), &b)].map(|(anchor, owner)| {
+        ContentPlan {
+            blob: BlobId::Expanded(anchor),
+            owner,
+            layout: &layout,
+            center: Point::default(),
+            accent: Color::ACCENT_DEFAULT,
+        }
+    });
+    let blob = plans[1].blob;
+    let mut content = Content::default();
+    content.sync(
+        &plans,
+        &[],
+        Duration::ZERO,
+        false,
+        &[],
+        HashMap::from([(blob, 1)]),
+    );
+    let first = layout
+        .primitives
+        .iter()
+        .find(|p| p.page == Some(0))
+        .unwrap();
+    assert!(content.current_page(&a, first));
+    assert!(!content.current_page(&b, first));
+    let other = content.pager_mut(blob).unwrap();
+    other.drag_origin = Some((80., 1.));
+    other.position.value = 0.6;
+
+    content.sync_pagers(&plans[1..], false, &HashMap::new());
+    assert_eq!(content.changed_pages, [plans[0].blob]);
+    let other = content.pager(blob).unwrap();
+    assert_eq!(other.drag_origin, Some((80., 1.)));
+    assert_eq!(other.position.value, 0.6);
+    for page in [0, 1] {
+        assert!(
+            content
+                .tracks
+                .iter()
+                .any(|t| t.owner == b && t.item.page == Some(page))
+        );
     }
 }
