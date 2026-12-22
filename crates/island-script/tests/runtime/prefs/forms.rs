@@ -216,6 +216,7 @@ fn quota_editor_separates_credentials_and_retries_the_same_draft() {
         local f = require "island.forms"
         island.preferences { mount = f.page {tabs={{id="services", title="服务", children={
           f.entities { key="services", title="服务", searchable=true, toggleable=true,
+            add_label="手动输入", add_style="secondary",
             editor=f.form {title="添加服务", fields={
               f.text("name","名称",{required=true}), f.secret("token","凭据",{required=true}),
               f.slider("low","低额度",{min=0,max=100,default=20}),
@@ -243,8 +244,15 @@ fn quota_editor_separates_credentials_and_retries_the_same_draft() {
         Ok(draft.settings)
     });
     let (_host, s) = start(&f, router);
-    assert!(page(&s).subview.is_none());
-    assert!(send(&s, "entities:services:add", None).subview.is_some());
+    let initial = page(&s);
+    assert!(initial.subview.is_none());
+    let PrefsNode::Section { actions, .. } = initial.tabs[0].children[0].content() else {
+        panic!("缺少服务列表")
+    };
+    assert_eq!(actions[0].label, "手动输入");
+    assert_eq!(actions[0].style, ActionStyle::Secondary);
+    assert!(s.action(actions[0].on_click.clone(), None));
+    assert!(page(&s).subview.is_some());
     assert!(format!("{:?}", send(&s, "draft:1:save", None)).contains("请填写名称"));
     send(
         &s,

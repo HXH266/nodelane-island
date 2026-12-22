@@ -172,6 +172,36 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
                     session.error = Some("取消失败".into());
                 }
                 ActionId::Named(id) if id == "redraw" => session.error = None,
+                ActionId::Named(id) if id == "filter" => {
+                    use island_core::prefs::{ActionStyle, PrefsAxis, PrefsGap, SymbolId};
+                    let input = PrefsNode::Input {
+                        label: Some("名称或代码".into()),
+                        field: PrefsInput::Text {
+                            value: String::new(),
+                            placeholder: Some("输入中文名、英文名或代码".into()),
+                            validation_error: None,
+                        },
+                        on_change: ActionId::Named("name".into()),
+                    };
+                    let search = PrefsNode::Action(island_core::prefs::Action {
+                        id: None,
+                        label: "搜索".into(),
+                        icon: SymbolId::parse("Search"),
+                        style: ActionStyle::Primary,
+                        loading: false,
+                        disabled: false,
+                        on_click: ActionId::Named("search".into()),
+                    });
+                    page.tabs[0].children = vec![PrefsNode::Card {
+                        title: Some("搜索添加自选".into()),
+                        gap: PrefsGap::Md,
+                        children: vec![PrefsNode::Stack {
+                            axis: PrefsAxis::Horizontal,
+                            gap: PrefsGap::Md,
+                            children: vec![input, search],
+                        }],
+                    }];
+                }
                 ActionId::Named(id) if id == "grid" => {
                     page.tabs[0].children = vec![form_grid(&[1, 2], false)]
                 }

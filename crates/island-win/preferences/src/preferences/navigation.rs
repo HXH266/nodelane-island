@@ -370,15 +370,20 @@ impl Panel {
             && let Some(detail) = &mut self.detail
             && detail.id == *id
         {
+            // 外部再次直达设置时回到首个分段；重复点击侧栏则保留当前位置。
+            let direct = menu_focus.is_none() && matches!(target, Target::Settings(_));
             if menu_focus.is_some() {
                 detail.menu_focus = menu_focus;
                 self.plugin_focus = None;
             }
             let diagnostics = matches!(target, Target::Diagnostic(_));
-            if detail.diagnostics != diagnostics
+            if (direct || detail.diagnostics != diagnostics)
                 && self.commit_fields(w, cx)
                 && self.set_diagnostics(diagnostics, cx)
             {
+                if direct {
+                    self.detail.as_mut().unwrap().tab = None;
+                }
                 self.scroll.set_offset(Default::default());
                 cx.notify();
             }

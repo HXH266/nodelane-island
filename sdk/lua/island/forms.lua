@@ -428,6 +428,7 @@ end
 ---@field toggleable? boolean
 ---@field batch? boolean # 对当前筛选结果统一启用或停用
 ---@field add_label? string
+---@field add_style? IslandPrefsActionStyle # 默认 primary。
 ---@param spec IslandEntitySpec
 ---@return IslandFormChild
 function f.entities(spec)
@@ -460,7 +461,7 @@ function f.entities(spec)
         ui.search[key] = nil
       end)
     end
-    local add = p.action { label = spec.add_label or "添加", style = "primary",
+    local add = p.action { label = spec.add_label or "添加", style = spec.add_style or "primary",
       on_click = route(ui, scope .. ":add", function() open() end) }
     local children, items, filtered = {}, {}, {}
     local query = ui.search[key] or ""

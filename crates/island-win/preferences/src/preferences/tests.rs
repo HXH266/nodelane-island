@@ -363,6 +363,39 @@ fn pages() {
 }
 
 #[test]
+#[ignore = "私有桌面检查筛选栏直接输入、回车与同排按钮"]
+fn filter_bar_text() {
+    let (prefs, rx) = window(Target::Settings("clock".into()));
+    action(&prefs, "filter");
+    shot(&prefs, "filter-bar");
+    click(&prefs, 420., 210.);
+    type_input(&prefs, "中文");
+    keypress(&prefs, "enter");
+    // 插件仍在处理首次提交，重建后应能在原焦点继续输入。
+    action(&prefs, "redraw");
+    type_input(&prefs, "名");
+    click(&prefs, 1010., 210.);
+    action(&prefs, "done");
+    let mut events = rx.try_iter().filter_map(|cmd| match cmd {
+        Command::Action { event, .. } => Some(event),
+        _ => None,
+    });
+    let mut expect = |id: &str, text: Option<&str>| {
+        let event = events.next().unwrap();
+        assert_eq!(event.id, ActionId::Named(id.into()));
+        assert_eq!(event.payload, text.map(|s| SettingValue::String(s.into())));
+    };
+    expect("filter", None);
+    expect("name", Some("中文"));
+    expect("redraw", None);
+    expect("name", Some("中文名"));
+    expect("search", None);
+    expect("done", None);
+    assert!(events.next().is_none());
+    prefs.shutdown().unwrap();
+}
+
+#[test]
 #[ignore = "私有桌面检查系统通知接收范围"]
 fn notification_settings() {
     let (prefs, rx) = window(Target::Settings("timer".into()));
@@ -611,7 +644,16 @@ fn plugin_submenu() {
         .detail
         .as_ref()
         .is_some_and(|d| !d.diagnostics && &*d.id == "clock")));
+    // 重复点击侧栏留在当前分段，从岛上直达则回到首段，两者都不重新挂载。
+    action(&prefs, "choices");
+    click(&prefs, 405., 110.);
+    let tab = || drive(&prefs, |p, _, _| p.detail.as_ref().unwrap().tab.clone());
+    assert_eq!(tab().as_deref(), Some("休息"));
     click(&prefs, 100., 200.);
+    assert_eq!(tab().as_deref(), Some("休息"));
+    prefs.open(Target::Settings("clock".into())).unwrap();
+    settle(&prefs);
+    assert_eq!(tab().as_deref(), Some("工作"));
     assert_eq!(
         rx.try_iter()
             .filter(|c| matches!(c, Command::Select(_)))

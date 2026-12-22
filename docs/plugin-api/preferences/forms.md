@@ -11,6 +11,7 @@ local f = require "island.forms"
 island.on("settings", function() end) -- 在当前代接收撤销和外部更新
 local services = f.entities {
   key = "services", title = "额度服务", searchable = true, reorderable = true,
+  add_label = "新建服务", add_style = "secondary",
   item = function(v) return { title = v.name } end,
   editor = f.form { title = "编辑服务", fields = {
     f.text("name", "服务名称", { required = true }),
@@ -32,6 +33,8 @@ island.preferences { mount = f.page { tabs = {
 | `f.form { key, title, fields, validate?, test? }` | 独立表单编辑一个 `custom` 表。作为实体编辑器时省略 `key` |
 | `f.wizard { key, title, steps }` | 每步为 `{ title, fields }`。逐步校验，最后一次保存 |
 | `f.entities { key, title, editor, item }` | 编辑 `custom` 数组。自动生成不可变 ID，`item(values)` 返回实体行参数。新建和编辑用草稿，开关、重排、删除直接提交 |
+
+`f.entities` 的 `add_label` 和 `add_style` 指定新建按钮的文字和[动作样式](components.md#动作和列表)，默认为「添加」和 `primary`。页面已有主操作时，可用 `secondary` 显示手动新建入口。
 
 `toggleable` 管理 `enabled`，配合 `batch = true` 可批量启停筛选结果。筛选时不能重排。保存失败可重试，删除后有 5 秒撤销期。重建失败保留上一次成功显示的值和请求。
 

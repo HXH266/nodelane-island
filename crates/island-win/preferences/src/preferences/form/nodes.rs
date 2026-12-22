@@ -499,11 +499,39 @@ impl Form<'_, '_> {
         let ids = child_ids(id, &self.panel.fields.page, children);
         body.flex_shrink_0()
             .children(children.iter().zip(ids).map(|(n, id)| {
-                let item = self.node(session, id, n);
+                // 筛选栏直接显示单行输入框，嵌套设置行仍需展开。
+                let content = n.content();
+                let item = if horizontal
+                    && let Node::Input {
+                        field, on_change, ..
+                    } = content
+                    && let PrefsInput::Text {
+                        value,
+                        placeholder,
+                        validation_error,
+                    } = field
+                {
+                    let mut form = self.nested(n.disabled());
+                    let b = form.bind(session, id, on_change);
+                    let value = match form.panel.fields.pending(&b) {
+                        Some(Value::String(s)) => s,
+                        _ => value,
+                    };
+                    let c = form.panel.colors;
+                    let label = input_label(content);
+                    let hint = placeholder.as_deref().unwrap_or(label);
+                    let error = validation_error
+                        .as_ref()
+                        .map(|e| caption(c, e.clone()).text_color(c.danger));
+                    form.edit(&b, Entry::Text, label, value.clone(), hint)
+                        .children(error)
+                } else {
+                    self.node(session, id, n)
+                };
                 // 按钮、徽章按内容换行；字段与容器平分剩余空间，窄列中独占一行。
                 if horizontal
                     && !matches!(
-                        n.content(),
+                        content,
                         Node::Action(_)
                             | Node::ActionGroup(_)
                             | Node::Menu { .. }

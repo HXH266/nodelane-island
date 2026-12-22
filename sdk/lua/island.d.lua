@@ -534,6 +534,7 @@
 ---@alias IslandPrefsCallback fun(payload: any, session: IslandPrefsSession)
 ---@alias IslandActionId string|IslandPrefsCallback # Name in the mounted actions table or an inline callback.
 ---@alias IslandPrefsTone "neutral"|"accent"|"positive"|"warning"|"destructive"
+---@alias IslandPrefsActionStyle "primary"|"secondary"|"subtle"|"destructive"
 ---@alias IslandPrefsGap "xs"|"sm"|"md"|"lg"
 ---@class IslandPrefsNode
 ---@class IslandPrefsAction: IslandPrefsNode
@@ -659,7 +660,7 @@
 ---@field template_picker fun(spec: {id?: string, visible?: boolean, disabled?: boolean, items: {id: string, title: string, description?: string, icon?: IslandSymbolName}[], on_select: IslandActionId}): IslandPrefsNode
 ---@field setting fun(spec: {id?: string, visible?: boolean, disabled?: boolean, key: string}): IslandPrefsNode
 ---@field settings_section fun(spec: {id?: string, visible?: boolean, disabled?: boolean, keys?: string[], title?: string}): IslandPrefsNode
----@field action fun(spec: {id?: string, visible?: boolean, disabled?: boolean, label: string, icon?: IslandSymbolName, style?: "primary"|"secondary"|"subtle"|"destructive", loading?: boolean, on_click: IslandActionId}): IslandPrefsAction
+---@field action fun(spec: {id?: string, visible?: boolean, disabled?: boolean, label: string, icon?: IslandSymbolName, style?: IslandPrefsActionStyle, loading?: boolean, on_click: IslandActionId}): IslandPrefsAction
 ---@field secret fun(spec: {id?: string, visible?: boolean, disabled?: boolean, label: string, has_value: boolean, masked_hint?: string, placeholder?: string, on_change: IslandActionId, on_clear: IslandActionId}): IslandPrefsNode # 替换、清除只转投同名同类的凭据动作。两者失败均撤销后续排队动作，回调和同步 view 错误只显示摘要。
 ---@field range_pair fun(spec: {id?: string, visible?: boolean, disabled?: boolean, low: number, high: number, min?: number, max?: number, step?: number, unit?: string, on_change: IslandActionId, on_reset?: IslandActionId}): IslandPrefsNode
 ---@field toggle fun(spec: {id?: string, visible?: boolean, disabled?: boolean, value: boolean, label?: string, on_change: IslandActionId}): IslandPrefsNode
