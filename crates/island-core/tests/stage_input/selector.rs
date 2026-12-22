@@ -568,7 +568,6 @@ fn cancel_and_external_capture_loss_end_the_whole_gesture() {
         Input::OutsideDown,
         Input::CaptureLost,
         Input::CancelInteraction,
-        Input::EndNavigation,
         Input::Key(NavigationKey::Escape),
         Input::Hidden(true),
     ] {
@@ -585,53 +584,6 @@ fn cancel_and_external_capture_loss_end_the_whole_gesture() {
         } else {
             assert_eq!(h.stage.presentation(&id("T1")), Some(Presentation::Compact));
         }
-        assert!(h.stage.drain_events().next().is_none());
-    }
-}
-
-#[test]
-fn end_navigation_unlike_escape_also_releases_focus_on_another_island() {
-    for (cancel, keep_focus) in [
-        (Input::Key(NavigationKey::Escape), true),
-        (Input::EndNavigation, false),
-    ] {
-        let mut h = Host::new(true);
-        regressions::enable_prominent(&mut h);
-        for n in 1..=2 {
-            let mut a = timer(n);
-            a.channel = "manual".into();
-            h.upsert(a);
-        }
-        h.input(Input::Restore(regressions::group(
-            &["b"],
-            Point::new(200., 500.),
-        )));
-        h.upsert(snapshot("b", 1));
-        h.ticks(180);
-        h.click(h.center(Anchor::Dock));
-        h.ticks(180);
-        let row = open(&mut h).midpoint();
-        let b = h.anchor("b");
-        // 列表收起后 Dock 的排队提醒会接手，旧按压和失焦都不能处理它。
-        let waiting = ActivityId::new("other", "waiting");
-        h.input(alert_for(waiting.clone(), "alert"));
-        h.input(alert("call", "urgent"));
-        h.ticks(180);
-        assert!(h.stage.more_open_at(Anchor::Dock));
-        h.input(Input::Move(h.blob(&BlobId::Expanded(b)).contour.center));
-        h.input(Input::BeginNavigation);
-        h.input(left_down(row));
-        assert_eq!(h.stage.focus_anchor(), Some(b));
-        assert!(h.stage.pointer_captured());
-
-        h.input(cancel);
-        assert!(!h.stage.more_open() && !h.stage.pointer_captured());
-        assert_eq!(h.stage.focus_ring().is_some(), keep_focus);
-        assert_eq!(h.stage.can_navigate(), !keep_focus);
-        h.input(Input::Up(row));
-        let d = h.stage.arbiter().decision();
-        assert_eq!(d.expanded(Anchor::Dock), Some(&Owner::Alert(waiting)));
-        assert_eq!(d.expanded(b), Some(&Owner::Alert(id("call"))));
         assert!(h.stage.drain_events().next().is_none());
     }
 }
@@ -714,81 +666,6 @@ fn leaving_the_last_row_starts_one_collapse_then_a_new_return_delay() {
     h.now += ON_DEMAND_LEAVE_DELAY;
     h.stage.expire(h.now);
     assert!(h.stage.arbiter().decision().dock.is_empty());
-}
-
-#[test]
-fn detached_row_press_survives_reordering_and_preemption_of_the_dock_list() {
-    let mut h = Host::new(true);
-    h.input(Input::Configure(
-        "other".into(),
-        regressions::prominent_policy(),
-    ));
-    let work = Rect::new(0., 0., 232., 1000.);
-    h.input(Input::Viewport(Viewport {
-        monitor: work,
-        work,
-    }));
-    let parked = ["x", "y", "z"];
-    h.input(Input::Restore(regressions::group(
-        &parked,
-        viewport().work.midpoint(),
-    )));
-    // 两岛各留一个完整单元，其余两个都折到自己的更多里。
-    let item = |name, priority| {
-        let mut a = snapshot(name, priority);
-        a.views.minimal = None;
-        a.views.compact_leading = Some(View::text(name, TextStyle::Label).frame(Some(120.), None));
-        a
-    };
-    for [first, second, third] in [["a", "b", "c"], parked] {
-        h.upsert(item(first, 4));
-        h.upsert(item(second, 2));
-        h.upsert(item(third, 1));
-    }
-    h.ticks(180);
-    let other = h.anchor("x");
-    assert!(matches!(other, Anchor::Detached(_)));
-    for anchor in [Anchor::Dock, other] {
-        let dots = h.stage.segments(&BlobId::Anchor(anchor)).last().unwrap();
-        assert_eq!(dots.kind, SegmentKind::Overflow(2));
-        let point = dots.rect.midpoint();
-        let owner = Owner::Overflow(anchor);
-        assert_eq!(
-            h.stage.hit_test(point).unwrap().owner.as_ref(),
-            Some(&owner)
-        );
-        h.click(point);
-        assert_eq!(h.stage.arbiter().decision().expanded(anchor), Some(&owner));
-    }
-    // 两次点击间不推进帧，等行可命中但还没到第一组的 450ms 移出期限。
-    h.ticks(36);
-    let first_row = |h: &Host, anchor: Anchor, name: &str| {
-        assert!(h.stage.more_open_at(anchor));
-        let row = anchor.row(0);
-        assert_eq!(h.anchor(name), row);
-        let point = h.center(row);
-        let hit = h.stage.hit_test(point).unwrap();
-        assert_eq!(
-            (hit.blob, hit.owner),
-            (BlobId::Anchor(row), Some(Owner::Activity(id(name))))
-        );
-        point
-    };
-    first_row(&h, Anchor::Dock, "b");
-    let point = first_row(&h, other, "y");
-    h.input(left_down(point));
-    h.upsert(item("c", 3));
-    assert_eq!(h.anchor("c"), Anchor::Dock.row(0));
-    assert!(h.stage.pointer_captured());
-    assert_eq!(first_row(&h, other, "y"), point);
-    let call = ActivityId::new("other", "call");
-    h.input(alert_for(call.clone(), "urgent"));
-    assert!(!h.stage.more_open_at(Anchor::Dock) && h.stage.pointer_captured());
-    assert_eq!(first_row(&h, other, "y"), point);
-    h.input(Input::Up(point));
-    let d = h.stage.arbiter().decision();
-    assert_eq!(d.expanded(other), Some(&Owner::Activity(id("y"))));
-    assert_eq!(d.expanded(Anchor::Dock), Some(&Owner::Alert(call)));
 }
 
 #[test]

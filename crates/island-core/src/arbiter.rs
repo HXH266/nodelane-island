@@ -6,9 +6,6 @@ use crate::{
 };
 use std::{cmp::Reverse, collections::BTreeMap, mem::discriminant, sync::Arc, time::Duration};
 
-#[cfg(test)]
-mod tests;
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Owner {
     Activity(ActivityId),

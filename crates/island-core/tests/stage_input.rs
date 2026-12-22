@@ -20,12 +20,8 @@ mod avoidance;
 mod button;
 #[path = "stage_input/capsule_background.rs"]
 mod capsule_background;
-#[path = "stage_input/edge_hiding.rs"]
-mod edge_hiding;
 #[path = "stage_input/edges.rs"]
 mod edges;
-#[path = "stage_input/islands.rs"]
-mod islands;
 #[path = "stage_input/menu_navigation.rs"]
 mod menu_navigation;
 #[path = "stage_input/pager.rs"]

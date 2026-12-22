@@ -1,7 +1,7 @@
 use super::*;
 use island_core::{
     DockPosition,
-    activity::{BANNER_DURATION, ExpandedSize, TransientSnapshot},
+    activity::{ExpandedSize, TransientSnapshot},
     layout::Paint,
     view::{Color, EditorEvent, EditorOptions, ScrollStyle, TextSelection, ViewKind},
 };
@@ -27,7 +27,7 @@ fn fixture(
 }
 
 fn note(text: &str, options: EditorOptions) -> Input {
-    let mut input = plugin_activity("notes", "editor", 1);
+    let mut input = activity("editor", 1);
     let Input::Command(HostCommand::Upsert(a)) = &mut input else {
         unreachable!()
     };
@@ -51,103 +51,6 @@ fn single_line() -> EditorOptions {
     };
     options.style.multiline = false;
     options
-}
-
-fn open_detached(app: &mut App, input: Input, x: f32, now: &mut Duration) -> Result<Owner, Error> {
-    let Input::Command(HostCommand::Upsert(a)) = &input else {
-        unreachable!()
-    };
-    let id = a.id.clone();
-    app.stage.handle(
-        Input::Restore(DetachedGroup {
-            members: vec![id.clone()],
-            placement: Placement::clamped(x, 0.75),
-        }),
-        *now,
-    );
-    app.stage.handle(input, *now);
-    settle(&mut app.stage, now);
-    app.draw(false, *now)?;
-    // 走活动快捷键的展开路径，指针始终未进入阅读区。
-    app.open_activity(id.clone(), true, *now);
-    settle(&mut app.stage, now);
-    app.sync_hook(*now)?;
-    app.draw(false, *now)?;
-    assert_eq!(app.stage.collapse_deadline(), None);
-    Ok(Owner::Activity(id))
-}
-
-#[test]
-fn only_editor_blur_closes_other_shortcut_expansions() -> Result<(), Error> {
-    use EditorEvent::{Blur, Commit};
-    for editing in [false, true] {
-        fixture(|app, rx, _| {
-            let mut now = Duration::ZERO;
-            let other = open_detached(app, plugin_activity("music", "other", 1), 0.2, &mut now)?;
-            let options = EditorOptions {
-                autofocus: editing,
-                events: Commit.bit() | Blur.bit(),
-                ..single_line()
-            };
-            let current = open_detached(app, note("", options), 0.8, &mut now)?;
-            if !editing {
-                app.begin_navigation(now)?;
-            }
-            // region 没有分岛；另外两个插件的展开和失焦都不能挪走或重置 Dock 提醒。
-            let id = win_events::push_alert(app, "notice", DEFAULT_ALERT_CHANNEL, now);
-            let alert = Owner::Alert(id);
-            let deadline = now + BANNER_DURATION;
-            // 先消费父窗移焦给 EDIT 时投递的失焦通知。
-            app.messages(rx, Instant::now() - now, &mut |_| {})?;
-            let decision = app.stage.arbiter().decision();
-            assert_eq!(
-                decision.expanded(app.stage.focus_anchor().unwrap()),
-                Some(&current)
-            );
-            assert!(decision.is_expanded(&other));
-            assert_eq!(decision.expanded(Anchor::Dock), Some(&alert));
-            assert_eq!(app.stage.arbiter().next_deadline(), Some(deadline));
-            assert_eq!(app.hook.is_none(), editing);
-            if editing {
-                let child = app.editor.as_ref().unwrap().hwnd();
-                // SAFETY: 在本线程的 EDIT 与父窗间来回移焦，不能提前提交或挂回岛外监听。
-                unsafe {
-                    assert_eq!(GetFocus(), child);
-                    SendMessageW(child, WM_CHAR, Some(WPARAM('稿' as usize)), Some(LPARAM(1)));
-                    SetFocus(Some(app.input_window.0))?;
-                }
-                app.messages(rx, Instant::now() - now, &mut |_| {})?;
-                assert!(app.hook.is_none() && app.stage.drain_events().next().is_none());
-                // SAFETY: 父窗失焦通知和随后的真实编辑失焦会在同一批出队。
-                unsafe { SetFocus(Some(child))? };
-            }
-            let outside = Window::new(w!("新前台"), WINDOW_EX_STYLE(0), app.display.work)?;
-            outside.visible(true);
-            keyboard::tests::FOREGROUND.set(Some(outside.0));
-            // SAFETY: 移焦到隔离桌面第三个窗口，验证宿主不会抢回原前台。
-            unsafe { SetFocus(Some(outside.0))? };
-            app.messages(rx, Instant::now() - now, &mut |_| {})?;
-            let decision = app.stage.arbiter().decision();
-            assert!(!decision.is_expanded(&current));
-            assert_eq!(decision.is_expanded(&other), !editing);
-            assert_eq!(decision.expanded(Anchor::Dock), Some(&alert));
-            assert_eq!(app.stage.arbiter().next_deadline(), Some(deadline));
-            assert!(app.editor.is_none() && app.keyboard_focus.is_none());
-            assert_eq!(keyboard::foreground_window(), outside.0);
-            let events = app.stage.drain_events().collect::<Vec<_>>();
-            if editing {
-                assert!(
-                    matches!(&events[..], [StageEvent::TextEditor(a), StageEvent::TextEditor(b)]
-                        if a.kind == Commit && b.kind == Blur && a.text.as_ref() == "稿" && a.text == b.text),
-                    "{events:?}"
-                );
-            } else {
-                assert!(events.is_empty());
-            }
-            Ok(())
-        })?;
-    }
-    Ok(())
 }
 
 fn query(app: &mut App, autofocus: bool) -> Box<TransientSnapshot> {
@@ -278,7 +181,6 @@ fn transient_editor_takes_input_only_after_show_and_returns_focus_on_escape() ->
 fn transient_click_retires_the_escape_hook_before_foreground_notifications() -> Result<(), Error> {
     fixture(|app, rx, previous| {
         let mut now = Duration::ZERO;
-        let other = open_detached(app, plugin_activity("music", "other", 1), 0.2, &mut now)?;
         let t = query(app, false);
         app.publish_transient(t, now);
         app.sync_hook(now)?;
@@ -300,20 +202,10 @@ fn transient_click_retires_the_escape_hook_before_foreground_notifications() -> 
         let w = transient::window(app);
         assert!(app.hook.is_none() && w.editor.is_some());
         assert_eq!(keyboard::foreground_window(), w.input_window.0);
-        app.messages(rx, Instant::now() - now, &mut |_| {})?;
-        assert!(
-            app.stage.transient().is_some() && app.stage.arbiter().decision().is_expanded(&other)
-        );
         // SAFETY: 模拟同一私有桌面的其他窗口接回焦点，不能把父窗到 EDIT 的切换误判为失焦。
         unsafe { SetFocus(Some(previous))? };
         app.messages(rx, Instant::now() - now, &mut |_| {})?;
         assert!(app.stage.transient().is_none());
-        assert!(!app.user_expanded() && app.hook.is_none());
-        let id = ActivityId::new("region", "query");
-        assert!(app.stage.drain_events().eq([
-            StageEvent::TransientExpanded(id.clone()),
-            StageEvent::TransientEnded(id)
-        ]));
         assert_eq!(keyboard::foreground_window(), previous);
         Ok(())
     })

@@ -65,7 +65,7 @@
 
 ## 显示模型
 
-在 Windows 桌面将 `ISLAND_DOCK_SHOTS`、`ISLAND_EXPORT_SELECTOR_FRAMES` 分别设为截图目录，运行 `cargo test --locked -p island-win --lib -- minimal_threshold_keeps side_dock_readback auto_hide_draws selector_readback independent_islands_readback --test-threads=1`。按下列项目复核多种 DPI 下的精简显示、竖排读数、自动隐藏、更多及多胶囊同时展开。
+在 Windows 桌面将 `ISLAND_DOCK_SHOTS`、`ISLAND_EXPORT_SELECTOR_FRAMES` 分别设为截图目录，运行 `cargo test --locked -p island-win --lib -- minimal_threshold_keeps side_dock_readback auto_hide_draws selector_readback --test-threads=1`。按下列项目复核多种 DPI 下的精简显示、竖排读数、自动隐藏和更多。
 
 - [ ] 将已脱离的 Activity 渠道设为 `off`，活动隐藏且不计活跃，保留 Placement。同插件无其他可用脱离活动时，提醒归 Dock。宿主提示始终在 Dock
 - [ ] 同一插件在 Dock 和两个分组发布活动。用不同提醒 ID、渠道和「试发」核对：均跟随有效优先级最高的脱离活动，同分取首次发布较晚者，刷新不改变顺序。其他插件的同名提醒不受影响

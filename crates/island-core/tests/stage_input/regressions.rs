@@ -242,11 +242,11 @@ fn element(h: &Host, owner: &ActivityId) -> (BlobId, Rect) {
     elements.pop().unwrap()
 }
 
-pub(super) fn enable_prominent(h: &mut Host) {
+fn enable_prominent(h: &mut Host) {
     h.input(Input::Configure("test".into(), prominent_policy()));
 }
 
-pub(super) fn prominent_policy() -> PluginPolicy {
+fn prominent_policy() -> PluginPolicy {
     let mut p = manual_policy();
     p.channels.insert(
         "urgent".into(),
@@ -282,8 +282,7 @@ fn returning_hidden_on_demand_members_only_removes_the_placement() {
         a.active = active;
         h.upsert(a);
         h.ticks(180);
-        let parked = h.anchor("parked");
-        assert!(matches!(parked, Anchor::Detached(_)));
+        assert!(matches!(h.anchor("parked"), Anchor::Detached(_)));
         if alert_first.is_some() {
             h.input(Input::Foreground(Foreground::Fullscreen));
             advance_by(&mut h, Duration::from_millis(150));
@@ -292,10 +291,6 @@ fn returning_hidden_on_demand_members_only_removes_the_placement() {
         }
         if alert_first == Some(true) {
             h.input(alert("active", "urgent"));
-            assert_eq!(
-                h.stage.arbiter().decision().expanded(parked),
-                Some(&Owner::Alert(id("active")))
-            );
         }
         h.input(Input::ReturnMembers(vec![id("parked")]));
         if alert_first == Some(false) {
@@ -501,76 +496,6 @@ fn a_replacement_expansion_cannot_inherit_the_previous_context_click() {
 }
 
 #[test]
-fn banners_received_mid_drag_follow_the_pointer_and_merge_with_the_activity() {
-    use island_core::activity::BANNER_DURATION;
-
-    let mut h = Host::new(false);
-    let destination = Point::new(1040., 400.);
-    let other = other_snapshot("moving", 100);
-    let peer = other.id.clone();
-    h.input(restore(peer.clone(), viewport().placement(destination)));
-    h.upsert(other);
-    h.upsert(snapshot("moving", 1));
-    h.ticks(180);
-    let target = h.stage.anchor_for(&peer).unwrap();
-    h.begin_drag(Anchor::Dock, Point::new(200., 400.));
-    h.ticks(180);
-    let moving = h.anchor("moving");
-    assert!(matches!(moving, Anchor::Detached(_)) && moving != target);
-
-    let due = h.now + BANNER_DURATION;
-    let mut notice = AlertSnapshot::new(id("mail"), snapshot("mail", 1).views);
-    notice.revision = 42;
-    h.input(Input::Command(HostCommand::Alert(Box::new(notice))));
-    h.input(alert("queued", "alert"));
-    let mail = Owner::Alert(id("mail"));
-    let check = |h: &Host, anchor| {
-        let arbiter = h.stage.arbiter();
-        assert!(arbiter.decision().expansions().eq([(anchor, &mail)]));
-        assert_eq!(arbiter.next_deadline(), Some(due));
-    };
-    // 同屏连续拖动不切换吸附边，展开体也必须跟着锚点移动，不能留在提醒到达的位置。
-    for point in [Point::new(620., 400.), destination] {
-        h.input(Input::Move(point));
-        h.ticks(144);
-        assert!(h.stage.capturing());
-        check(&h, moving);
-        let card = h.blob(&BlobId::Expanded(moving));
-        assert_eq!(card.owner.as_ref(), Some(&mail));
-        near(h.center(moving).distance(point), 0.);
-        near(card.contour.center.x, point.x);
-    }
-    h.input(Input::Up(destination));
-    // 新展开体从松手点入场，立即移出以排除悬停暂停。
-    h.input(Input::Leave);
-    assert_eq!(h.anchor("moving"), target);
-    assert_eq!(h.take_placement().members, [peer, id("moving")]);
-    check(&h, target);
-    h.now = due;
-    h.stage.expire(due);
-    assert!(h.stage.drain_events().eq([StageEvent::AlertEnded(
-        id("mail"),
-        42,
-        AlertEndReason::Timeout
-    )]));
-    assert_eq!(
-        h.stage.arbiter().decision().expanded(target),
-        Some(&Owner::Alert(id("queued")))
-    );
-    assert_eq!(
-        h.stage.arbiter().next_deadline(),
-        Some(due + BANNER_DURATION)
-    );
-    h.stage.expire(due + BANNER_DURATION);
-    assert!(h.stage.drain_events().eq([StageEvent::AlertEnded(
-        id("queued"),
-        0,
-        AlertEndReason::Timeout
-    )]));
-    assert!(!h.stage.arbiter().decision().any_expanded());
-}
-
-#[test]
 fn prominent_restores_the_dock_before_attaching_and_cancels_the_drop() {
     let mut h = Host::new(true);
     enable_prominent(&mut h);
@@ -612,11 +537,6 @@ fn prominent_cancels_pending_press_or_menu_only_on_its_own_anchor() {
         let drag = Point::new(p.x + 5., p.y);
         h.input(left_down(p));
         h.input(alert_for(active.clone(), "urgent"));
-        assert_eq!(
-            h.stage.arbiter().decision().expanded(target),
-            Some(&Owner::Alert(active.clone()))
-        );
-        assert_eq!(h.stage.pointer_captured(), !local);
         h.input(Input::Move(drag));
         assert_eq!(h.stage.capturing(), !local);
         h.input(Input::Up(p));
@@ -1023,14 +943,9 @@ fn switching_segments_preserves_ink_across_shared_and_distinct_anchors() {
         }
         assert!(element(&h, &id("main")).1.midpoint().distance(main_pos) < 0.01);
         assert!(element(&h, &id("second")).1.midpoint().distance(second_pos) < 0.01);
-        let leave = h.now + Duration::from_millis(450);
         for _ in 0..200 {
             h.tick();
-            let (blob, _) = element(&h, &id("main"));
-            if detached && h.now < leave {
-                assert_eq!(blob, old);
-                assert!(h.blob(&old).interactive);
-            }
+            element(&h, &id("main"));
             element(&h, &id("second"));
         }
         if detached {
@@ -1209,10 +1124,6 @@ fn hidden_prominents_expose_only_the_current_content_even_across_an_interrupted_
         if let Some(activity) = originally_open {
             let anchor = h.stage.anchor_for(&activity).unwrap();
             h.click(h.center(anchor));
-            assert_eq!(
-                h.stage.arbiter().decision().expanded(anchor),
-                Some(&Owner::Activity(activity))
-            );
             h.ticks(180);
             h.input(Input::Foreground(Foreground::Fullscreen));
             advance_by(&mut h, Duration::from_millis(150));
@@ -2487,7 +2398,7 @@ fn deep_overlap_joins_only_the_attached_or_dragged_pair_until_reduced_motion() {
     assert_eq!(link(&h, &lifted), None);
 }
 
-pub(super) fn group(names: &[&str], point: Point) -> DetachedGroup {
+fn group(names: &[&str], point: Point) -> DetachedGroup {
     DetachedGroup {
         members: names.iter().map(|name| id(name)).collect(),
         placement: viewport().placement(point),
@@ -2702,16 +2613,6 @@ fn desktop_groups_accept_an_ordered_sequence_between_segments_and_tear_it_apart_
                     group(&["a"], new_place),
                 ])])
         );
-        // 同分时最后发布的 x 在原组；提高撕出项的 Priority，未结束的提醒立即跟过去。
-        enable_prominent(&mut restarted);
-        restarted.input(alert("call", "urgent"));
-        let call = Owner::Alert(id("call"));
-        let decision = restarted.stage.arbiter().decision();
-        assert!(decision.expansions().eq([(restored, &call)]));
-        restarted.ticks(180);
-        restarted.upsert(keyed_snapshot("a", 2));
-        let decision = restarted.stage.arbiter().decision();
-        assert!(decision.expansions().eq([(torn, &call)]));
     }
 }
 

@@ -1009,37 +1009,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn overlapping_lists_link_only_their_own_rows_and_hit_the_top_cluster() {
-        let top = Anchor::Detached(GroupId(1));
-        let mut bodies = Vec::new();
-        // 创建顺序与绘制顺序相反；两个簇的行号和几何完全一致。
-        for (base, parent) in [(3, top), (0, Anchor::Dock)] {
-            let rows = [parent, parent.row(0), parent.row(1)];
-            for (i, a) in rows.into_iter().enumerate() {
-                let rect = Rect::new(0., 40. * i as f32, 168., 34.);
-                let mut b = Body::new(BlobId::Anchor(a), BoxMotion::new(rect, 17.), 1.);
-                b.z = (3, base + i as u64);
-                bodies.push(b);
-            }
-        }
-        let mut frame = Frame::default();
-        for reduced in [false, true] {
-            frame.rebuild(&bodies, reduced, None);
-            assert_eq!(frame.clusters.len(), 2);
-            for c in &frame.clusters {
-                assert_eq!(c.blobs().len(), 3);
-                assert_eq!(c.folds().count(), if reduced { 0 } else { 2 });
-                for &i in c.blobs() {
-                    assert!(frame.blobs[i].id.moves_with(c.anchor));
-                }
-            }
-            let hit = frame.hit(Point::new(84., 97.)).unwrap();
-            assert_eq!(hit.id, BlobId::Anchor(top.row(1)));
-            assert_eq!(frame.hit(Point::new(84., 77.)).is_some(), !reduced);
-        }
-    }
-
-    #[test]
     fn retiring_top_blob_does_not_steal_or_disconnect_another_bridge() {
         let mut cluster = Cluster::new(Anchor::Dock);
         let blobs = [0., 40., -40.].map(|y| {

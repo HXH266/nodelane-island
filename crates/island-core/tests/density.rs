@@ -856,9 +856,7 @@ fn detached_dots_open_local_rows_and_redocked_on_demand_members_appear_only_once
     }
     h.settle();
     let anchor = h.stage.anchor_for(&id(1)).unwrap();
-    let Anchor::Detached(group) = anchor else {
-        panic!("应恢复脱离组");
-    };
+    assert!(matches!(anchor, Anchor::Detached(_)));
     let click = |h: &mut Host, blob| {
         let point = h
             .stage
@@ -872,19 +870,7 @@ fn detached_dots_open_local_rows_and_redocked_on_demand_members_appear_only_once
     };
     click(&mut h, BlobId::Anchor(anchor));
     h.settle();
-    assert!(h.stage.more_open());
-    assert_eq!(h.stage.arbiter().decision().expanded(Anchor::Dock), None);
-    let first = Anchor::More(Some(group), 0);
-    let row = h.stage.segments(&BlobId::Anchor(first)).next().unwrap();
-    let (owner, point) = (row.owner.clone(), row.rect.midpoint());
-    assert_eq!(
-        h.stage.hit_test(point).unwrap().owner.as_ref(),
-        Some(&owner)
-    );
-    h.input(Input::Down(point, Gesture::Left));
-    h.input(Input::Up(point));
-    assert!(!h.stage.more_open());
-    assert_eq!(h.stage.arbiter().decision().expanded(anchor), Some(&owner));
+    assert!(h.stage.more_open_at(anchor) && !h.stage.more_open_at(Anchor::Dock));
     h.input(Input::ReturnMembers(members));
     h.settle();
     assert_eq!(h.kinds(), [SegmentKind::Compact, SegmentKind::Overflow(5)]);

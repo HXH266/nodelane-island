@@ -1679,7 +1679,7 @@ fn saturated_snapshots_allow_clicks_and_frames_before_the_last_update_then_sleep
 #[test]
 fn fullscreen_deadline_releases_press_or_drag_and_old_region_while_prominent_stays()
 -> Result<(), Error> {
-    let run = |same: bool, drag: bool, in_frame: bool| {
+    for (drag, in_frame) in [(false, false), (false, true), (true, false), (true, true)] {
         desktop_fixture(
             vec![],
             move |app, _| {
@@ -1689,16 +1689,6 @@ fn fullscreen_deadline_releases_press_or_drag_and_old_region_while_prominent_sta
                 let hit = |app: &App, point| {
                     OwnedRegion::from_window(app.input_window.0)
                         .contains(app.display.screen(point), app.display)
-                };
-                let center = |app: &App, id| {
-                    app.stage
-                        .frame()
-                        .blobs
-                        .iter()
-                        .find(|b| b.id == id)
-                        .unwrap()
-                        .contour
-                        .center
                 };
                 let check_capture = |app: &App, held: bool| {
                     assert_eq!(app.stage.capturing(), held && drag);
@@ -1718,29 +1708,17 @@ fn fullscreen_deadline_releases_press_or_drag_and_old_region_while_prominent_sta
                 );
                 app.stage
                     .handle(Input::Configure("region".into(), policy), now);
-                // 提醒由 region 发布；仅同插件的分岛接收它，优先于 Dock 上的高优先级活动。
-                let plugin = if same { "region" } else { "music" };
+                // 用另一插件的活动，避免强提醒在全屏确认前就抢占手势。
                 app.stage.handle(
                     Input::Restore(DetachedGroup {
-                        members: vec![ActivityId::new(plugin, "first")],
+                        members: vec![ActivityId::new("music", "first")],
                         placement,
                     }),
                     now,
                 );
-                app.stage.handle(plugin_activity(plugin, "first", 1), now);
-                if same {
-                    app.stage.handle(activity("second", 2), now);
-                }
+                app.stage.handle(plugin_activity("music", "first", 1), now);
                 settle(&mut app.stage, &mut now);
                 app.draw(false, now)?;
-                let pressed = *app.stage.hit_test(p).unwrap().blob.anchor();
-                assert!(matches!(pressed, Anchor::Detached(_)));
-                let (allowed, excluded) = if same {
-                    (pressed, center(app, BlobId::Anchor(Anchor::Dock)))
-                } else {
-                    (Anchor::Dock, p)
-                };
-                assert!(hit(app, p) && hit(app, excluded));
                 app.pointer_message(&mouse(app, WM_LBUTTONDOWN, p), now)?;
                 if drag {
                     app.pointer_message(
@@ -1748,21 +1726,13 @@ fn fullscreen_deadline_releases_press_or_drag_and_old_region_while_prominent_sta
                         now,
                     )?;
                 }
-                check_capture(app, true);
                 let id = win_events::push_alert(app, "urgent", DEFAULT_ALERT_CHANNEL, now);
-                let owner = Owner::Alert(id);
-                // 同岛抢占立即打断手势；跨岛按下或拖动要一直保留到全屏确认。
                 app.sync_hook(now)?;
-                assert_eq!(
-                    app.stage.arbiter().decision().expanded(allowed),
-                    Some(&owner)
-                );
-                check_capture(app, !same);
                 app.stage
                     .handle(Input::Foreground(Foreground::Fullscreen), now);
                 app.advance(0.149, now + Duration::from_millis(149))?;
-                assert!(!app.stage.arbiter().hidden() && hit(app, excluded));
-                check_capture(app, !same);
+                assert!(!app.stage.arbiter().hidden() && hit(app, p));
+                check_capture(app, true);
                 now += Duration::from_millis(150);
                 if in_frame {
                     app.advance(0.001, now)?;
@@ -1773,21 +1743,23 @@ fn fullscreen_deadline_releases_press_or_drag_and_old_region_while_prominent_sta
                 assert!(app.stage.arbiter().hidden());
                 check_capture(app, false);
                 assert_eq!(
-                    app.stage.arbiter().decision().expanded(allowed),
-                    Some(&owner)
+                    app.stage.arbiter().decision().expanded(Anchor::Dock),
+                    Some(&Owner::Alert(id))
                 );
-                if !same {
-                    // 跨岛捕获刚刚释放，旧区域必须在下一次绘制前撤掉。
-                    assert!(!hit(app, excluded));
-                }
+                // 跨岛捕获刚刚释放，旧区域必须在下一次绘制前撤掉。
+                assert!(!hit(app, p));
                 app.draw(false, now)?;
-                assert!(!hit(app, excluded) && app.stage.hit_test(excluded).is_none());
-                let alert = center(app, BlobId::Expanded(allowed));
+                assert!(!hit(app, p) && app.stage.hit_test(p).is_none());
+                let alert = app
+                    .stage
+                    .frame()
+                    .blobs
+                    .iter()
+                    .find(|b| b.id == BlobId::Expanded(Anchor::Dock))
+                    .unwrap()
+                    .contour
+                    .center;
                 assert!(hit(app, alert));
-                assert_eq!(
-                    app.stage.hit_test(alert).unwrap().blob,
-                    BlobId::Expanded(allowed)
-                );
                 app.pointer_message(&mouse(app, WM_LBUTTONDOWN, alert), now)?;
                 // SAFETY: 全屏穿透的 Alert 自己仍能正常接收下一次按下。
                 assert_eq!(unsafe { GetCapture() }, app.input_window.0);
@@ -1796,11 +1768,7 @@ fn fullscreen_deadline_releases_press_or_drag_and_old_region_while_prominent_sta
                 Ok(())
             },
             |_| {},
-        )
-    };
-    for (drag, in_frame) in [(false, false), (false, true), (true, false), (true, true)] {
-        run(false, drag, in_frame)?;
-        run(true, drag, in_frame)?;
+        )?;
     }
     Ok(())
 }

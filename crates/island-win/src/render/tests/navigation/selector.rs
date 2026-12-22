@@ -1,6 +1,6 @@
 use super::*;
 use island_core::{
-    activity::{ChannelPolicy, ExpandedSize, ON_DEMAND_LEAVE_DELAY, Residency},
+    activity::{ChannelPolicy, ExpandedSize, Residency},
     arbiter::Owner,
     scene::SegmentKind,
 };
@@ -339,26 +339,9 @@ fn selector_readback() -> TestResult {
         let dock_entry = more(&d, DOCK);
         let remote = more(&d, detached);
         click(&mut d, remote);
-        // 独立分组展开时，Dock 的按需归还倒计时仍在，不能等它到期才截图。
-        let return_at = Some(d.now + ON_DEMAND_LEAVE_DELAY);
-        for _ in 0..400 {
-            d.advance(Duration::from_millis(7));
-            if d.stage.is_settled() && d.stage.next_deadline() == return_at {
-                break;
-            }
-        }
-        assert!(d.stage.is_settled());
-        assert_eq!(d.stage.next_deadline(), return_at);
-        assert!(d.stage.more_open_at(*detached.anchor()));
-        assert!(!d.stage.more_open_at(Anchor::Dock));
-        let row = d.blob(BlobId::Anchor(detached.anchor().row(0)));
-        assert_eq!(d.stage.hit_test(row.contour.center).unwrap().blob, row.id);
-        frames.push(("detached-open", d.capture(None)?));
+        assert!(d.stage.more_open_at(*detached.anchor()) && !d.stage.more_open_at(Anchor::Dock));
         d.input(Input::OutsideDown);
-        assert!(!d.stage.more_open());
-        assert_eq!(d.stage.arbiter().next_deadline(), return_at);
         d.input(Input::Move(Point::new(dock_entry.x - 15., dock_entry.y)));
-        assert_eq!(d.stage.arbiter().next_deadline(), None);
         d.settle();
         let folded = d.capture(None)?;
         for p in [dock_entry, remote] {

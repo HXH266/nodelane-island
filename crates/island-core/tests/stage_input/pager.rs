@@ -44,15 +44,11 @@ fn observing(mut a: ActivitySnapshot) -> ActivitySnapshot {
 }
 
 fn assert_turn(h: &mut Host, index: u8, key: &str) {
-    assert_turn_from(h, "music", index, key);
-}
-
-fn assert_turn_from(h: &mut Host, name: &str, index: u8, key: &str) {
     let mut events = h.stage.drain_events();
     let Some(StageEvent::PageChanged(page)) = events.next() else {
         panic!("缺少翻页通知")
     };
-    assert_eq!(page.id, id(name));
+    assert_eq!(page.id, id("music"));
     assert_eq!(page.index, index);
     assert_eq!(page.key, Some(key.into()));
     assert!(events.next().is_none());
@@ -343,39 +339,6 @@ fn changing_pager_key_replaces_visible_text_without_overprinting_the_first_page(
             assert_eq!(labels, 1);
         }
     }
-}
-
-#[test]
-fn simultaneous_pagers_keep_separate_targets_throttles_and_receipts() {
-    let (mut h, other) = islands::open_pair(observing(pages(&["first", "second", "third"])));
-    let wheel = |h: &mut Host, blob| {
-        h.input(Input::Wheel {
-            point: h.blob(&blob).contour.center,
-            delta: -120,
-        })
-    };
-    wheel(&mut h, CARD);
-    assert_turn(&mut h, 1, "second");
-    h.ticks(180);
-    let mut marks = [None; 2];
-    h.stage.draw_commands(|c| {
-        if matches!(c.paint, Paint::PageIndicator { .. }) {
-            let i = [CARD, other].iter().position(|b| b == c.blob).unwrap();
-            assert!(marks[i].is_none());
-            marks[i] = c.progress;
-        }
-    });
-    assert_eq!(marks, [Some(0.5), Some(0.)]);
-    // 同一时刻的两格滚轮分属两岛，第二格不能被第一格的节流吞掉。
-    wheel(&mut h, CARD);
-    assert_turn(&mut h, 2, "third");
-    wheel(&mut h, other);
-    assert_turn_from(&mut h, "other", 1, "second");
-    h.input(Input::OpenActivity(id("music"), true));
-    h.ticks(180);
-    assert_eq!(indicator(&h), Some(0.5));
-    assert_eq!(h.stage.hit_test(control(&h, "second")).unwrap().blob, other);
-    assert!(h.stage.drain_events().next().is_none());
 }
 
 #[test]

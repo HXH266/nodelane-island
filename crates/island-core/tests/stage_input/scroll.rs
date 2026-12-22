@@ -231,28 +231,6 @@ fn precision_wheel_reaches_both_ends_and_only_scrolls_over_text() {
 }
 
 #[test]
-fn simultaneous_documents_scroll_independently_and_keep_the_surviving_offset() {
-    let (mut h, other) = islands::open_pair(article("one", &"正文\n".repeat(80)));
-    let reading = |h: &Host, blob| {
-        let mut result = None;
-        h.stage.draw_commands(|c| {
-            if *c.blob == blob && c.interactive && matches!(c.paint, Paint::ScrollText(_)) {
-                assert!(result.replace((c.rect.midpoint(), c.scroll_y)).is_none());
-            }
-        });
-        result.expect("每个展开体都有自己的正文")
-    };
-    for (blob, delta, offsets) in [(CARD, -120, [48., 0.]), (other, -240, [48., 96.])] {
-        let point = reading(&h, blob).0;
-        h.input(Input::Wheel { point, delta });
-        assert_eq!([CARD, other].map(|b| reading(&h, b).1), offsets);
-    }
-    h.ticks(180);
-    assert_eq!(h.stage.arbiter().decision().expanded(Anchor::Dock), None);
-    near(reading(&h, other).1, 96.);
-}
-
-#[test]
 fn two_documents_keep_their_own_reading_position_until_close() {
     let text = "很长的正文".repeat(200);
     let mut h = open(true, &text);

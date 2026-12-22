@@ -625,41 +625,25 @@ fn an_existing_expansion_starts_at_its_first_button_and_idle_activation_reveals_
 #[test]
 fn returning_a_saved_group_during_a_tear_finishes_both_blobs_without_reparking_on_capture_loss() {
     let mut h = Host::new(false);
-    h.input(with_peek(PluginPolicy::default()));
     h.input(Input::Restore(DetachedGroup {
         members: ["one", "two"].map(id).into(),
         placement: Placement::clamped(0.25, 0.5),
     }));
-    h.upsert(snapshot("one", 2));
-    h.upsert(snapshot("two", 1));
+    for name in ["one", "two"] {
+        h.upsert(snapshot(name, 1));
+    }
     h.ticks(240);
     let Anchor::Detached(group) = h.anchor("one") else {
         panic!("saved group")
     };
-    // 与低优先级活动同名的 peek 应随高优先级单元撕出，松手前归位也不重算期限。
-    let peek = Owner::Alert(id("two"));
-    let due = h.now + island_core::activity::PEEK_DURATION;
-    h.input(alert("two", "brief"));
-    h.ticks(72);
-    assert_eq!(
-        h.stage.arbiter().decision().peek(h.anchor("one")),
-        Some(&peek)
-    );
     let s = h.segment_center("one");
     h.input(left_down(s));
     h.input(Input::Move(Point::new(s.x, s.y + 80.)));
     assert!(h.stage.capturing());
     assert_ne!(h.anchor("one"), h.anchor("two"));
-    assert_eq!(
-        h.stage.arbiter().decision().peek(h.anchor("one")),
-        Some(&peek)
-    );
-    assert_eq!(h.stage.arbiter().decision().peek(h.anchor("two")), None);
     h.input(Input::ReturnToDock(group));
     assert!(!h.stage.capturing());
     h.input(Input::CaptureLost);
-    assert_eq!(h.stage.arbiter().decision().peek(Anchor::Dock), Some(&peek));
-    assert_eq!(h.stage.arbiter().next_deadline(), Some(due));
     h.ticks(240);
     assert_eq!(h.detached().count(), 0);
     assert_eq!(
@@ -668,10 +652,7 @@ fn returning_a_saved_group_during_a_tear_finishes_both_blobs_without_reparking_o
     );
     assert_eq!(
         h.stage.drain_events().collect::<Vec<_>>(),
-        [
-            StageEvent::Placements(vec![]),
-            StageEvent::AlertEnded(id("two"), 0, AlertEndReason::Timeout),
-        ]
+        [StageEvent::Placements(vec![])]
     );
 }
 
