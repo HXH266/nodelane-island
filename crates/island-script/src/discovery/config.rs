@@ -4,7 +4,7 @@ use super::{
     setting_from_toml, setting_to_toml,
 };
 use island_core::{
-    DockPosition, HotkeyConfig, IslandScale, MinimalThreshold, MonitorPolicy,
+    AutoHideDelay, DockPosition, HotkeyConfig, IslandScale, MinimalThreshold, MonitorPolicy,
     activity::{ChannelPolicy, HOST_ALERT_CHANNEL, InterruptionLevel, Residency},
     arbiter::ChannelOverride,
     hotkey::Bindings,
@@ -21,6 +21,12 @@ use tracing::warn;
 pub(super) struct Config {
     #[serde(default)]
     pub auto_hide_dock: bool,
+    #[serde(
+        default,
+        rename = "auto_hide_delay_seconds",
+        deserialize_with = "auto_hide_delay"
+    )]
+    pub auto_hide_delay: AutoHideDelay,
     pub avoid_close_buttons: Option<bool>,
     #[serde(default)]
     pub expand_on_hover: bool,
@@ -131,6 +137,11 @@ fn dock_position<'de, D: serde::Deserializer<'de>>(input: D) -> Result<DockPosit
             (offset <= 10000).then_some(DockPosition::Custom { edge, offset })
         })
         .ok_or_else(|| serde::de::Error::custom(format!("invalid dock_position: {value}")))
+}
+
+fn auto_hide_delay<'de, D: serde::Deserializer<'de>>(input: D) -> Result<AutoHideDelay, D::Error> {
+    AutoHideDelay::from_secs(u8::deserialize(input)?)
+        .ok_or_else(|| serde::de::Error::custom("auto_hide_delay_seconds 应为 0 到 10 之间的整数"))
 }
 
 fn fixed_scale<'de, D: serde::Deserializer<'de>>(input: D) -> Result<IslandScale, D::Error> {

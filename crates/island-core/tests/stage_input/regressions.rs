@@ -1,5 +1,5 @@
 use super::*;
-use island_core::stage::HidePolicy;
+use island_core::{AutoHideDelay, stage::HidePolicy};
 
 fn fullscreen_hide(fullscreen: bool) -> Input {
     Input::HidePolicy(
@@ -667,6 +667,7 @@ fn disabling_fullscreen_hide_cancels_edges_and_reenabling_uses_the_latest_observ
 #[test]
 fn maximized_windows_outside_the_allowlist_fold_only_the_dock_and_keep_auto_hide_unchanged() {
     let mut h = Host::new(false);
+    h.input(Input::AutoHideDelay(AutoHideDelay::from_secs(10).unwrap()));
     h.input(restore(id("parked"), Placement::clamped(0.25, 0.5)));
     h.upsert(snapshot("parked", 1));
     h.upsert(snapshot("live", 1));
@@ -1671,6 +1672,7 @@ fn reaching_the_drag_threshold_on_an_ineligible_target_cancels_the_click() {
 
 #[test]
 fn auto_hide_waits_for_continuous_leave_and_hover_and_keeps_detached_content() {
+    let delay = |seconds| Input::AutoHideDelay(AutoHideDelay::from_secs(seconds).unwrap());
     for reduced in [false, true] {
         let mut h = Host::new(reduced);
         h.input(restore(id("parked"), Placement::clamped(0.25, 0.5)));
@@ -1689,6 +1691,9 @@ fn auto_hide_waits_for_continuous_leave_and_hover_and_keeps_detached_content() {
         h.ticks(180);
         h.upsert(snapshot("live", 3));
         assert_eq!(h.stage.next_deadline(), Some(due));
+        h.input(delay(10));
+        let due = h.now + Duration::from_secs(10);
+        assert_eq!(h.stage.next_deadline(), Some(due));
         h.now = due - Duration::from_millis(1);
         h.stage.expire(h.now);
         assert!(h.stage.presentation(&id("live")).is_some());
@@ -1706,6 +1711,7 @@ fn auto_hide_waits_for_continuous_leave_and_hover_and_keeps_detached_content() {
         assert_eq!(h.ticks(144), 0);
         assert_eq!(h.stage.next_deadline(), None);
 
+        h.input(delay(0));
         h.input(Input::ExpandOnHover(true));
         let p = bar.midpoint();
         h.input(Input::Move(p));
@@ -1722,7 +1728,8 @@ fn auto_hide_waits_for_continuous_leave_and_hover_and_keeps_detached_content() {
         h.input(Input::Move(Point::new(p.x + 6., p.y)));
         advance_by(&mut h, Duration::from_millis(150));
         assert!(owners(&h, Anchor::Dock).is_empty());
-        h.input(Input::Move(Point::new(p.x + 8., p.y)));
+        let edge = Point::new(p.x + 8., p.y);
+        h.input(Input::Move(edge));
         advance_by(&mut h, Duration::from_millis(50));
         assert_eq!(
             owners(&h, Anchor::Dock),
@@ -1730,11 +1737,17 @@ fn auto_hide_waits_for_continuous_leave_and_hover_and_keeps_detached_content() {
         );
         h.ticks(180);
         assert!(h.stage.arbiter().decision().expanded.is_none());
-        // 恢复后指针仍停在边缘，已在普通 Dock 外，重新计时收起。
+        // 恢复边距后系统补发同坐标移动，仍能移入胶囊；真正移出才立即隐藏。
         near(dock_rect(&h).y, dock.y);
         assert!(h.stage.hit_test(p).is_none());
-        assert!(h.stage.next_deadline().is_some());
+        let deadline = h.stage.next_deadline().unwrap();
         h.input(Input::Leave);
+        h.input(Input::Move(edge));
+        assert_eq!(h.stage.next_deadline(), Some(deadline));
+        h.input(Input::Move(dock.midpoint()));
+        h.input(Input::Leave);
+        h.stage.expire(h.now);
+        assert!(owners(&h, Anchor::Dock).is_empty());
         h.ticks(900);
         assert_eq!(dock_rect(&h), bar);
         assert_eq!(h.stage.next_deadline(), None);

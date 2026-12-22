@@ -5,7 +5,7 @@ use crate::plugins::{
     tests::{isolated_installation, start_runtime},
 };
 use island_core::{
-    DockPosition, IslandScale, MinimalThreshold, MonitorPolicy, ReducedMotionPolicy,
+    AutoHideDelay, DockPosition, IslandScale, MinimalThreshold, MonitorPolicy, ReducedMotionPolicy,
     activity::{ActivityId, ChannelId, ChannelPolicy, InterruptionLevel, Residency},
     prefs::{
         ActionId, PluginHealth, PrefsActionEvent, PrefsNode, PreviewUnavailable, SettingValue,
@@ -522,6 +522,7 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
         ChannelEdit::Resident(Residency::OnDemand),
     ))?;
     services.dispatch(Request::Menu(MenuAction::AutoHideDock(true)))?;
+    window.dispatch(Command::AutoHideDelay(AutoHideDelay::from_secs(0).unwrap()))?;
     window.dispatch(Command::Channel(
         notice.clone(),
         ChannelEdit::Level(InterruptionLevel::Prominent),
@@ -572,6 +573,7 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
             && s.environment.expand_on_hover
             && s.environment.reduced_motion == ReducedMotionPolicy::Reduced
             && s.environment.auto_hide_dock
+            && s.environment.auto_hide_delay.seconds() == 0
             && !s.environment.hide_policy.fullscreen
             && s.environment.hide_policy.maximized
             && s.environment.hide_policy.screenshot
@@ -647,6 +649,7 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     assert!(reset.avoid_close_buttons);
     assert!(!reset.expand_on_hover);
     assert!(!reset.auto_hide_dock);
+    assert_eq!(reset.auto_hide_delay.seconds(), 0);
     let probe = saved.plugins.iter().find(|p| p.id == "probe").unwrap();
     for name in ["live", "second"] {
         assert_eq!(

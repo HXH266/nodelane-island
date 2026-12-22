@@ -10,7 +10,7 @@ use crate::{
     watch::{Change, Changes, Notifications, Wake, WatchSet},
 };
 use island_core::{
-    DockPosition, IslandScale, MinimalThreshold, MonitorPolicy,
+    AutoHideDelay, DockPosition, IslandScale, MinimalThreshold, MonitorPolicy,
     hotkey::Bindings,
     stage::{HidePolicy, Input, ReducedMotionPolicy},
 };
@@ -324,6 +324,7 @@ fn supervise(
         reload_plugins: BTreeSet::new(),
         generation: 0,
         auto_hide_dock: None,
+        auto_hide_delay: None,
         avoid_close_buttons: None,
         expand_on_hover: None,
         monitor_policy: None,
@@ -355,6 +356,7 @@ struct Coordinator {
     reload_plugins: BTreeSet<Arc<str>>,
     generation: u64,
     auto_hide_dock: Option<bool>,
+    auto_hide_delay: Option<AutoHideDelay>,
     avoid_close_buttons: Option<bool>,
     expand_on_hover: Option<bool>,
     monitor_policy: Option<MonitorPolicy>,
@@ -554,6 +556,9 @@ impl Coordinator {
         let out = &self.host.out;
         if self.auto_hide_dock.replace(found.auto_hide_dock) != Some(found.auto_hide_dock) {
             out.control(Input::AutoHideDock(found.auto_hide_dock));
+        }
+        if self.auto_hide_delay.replace(found.auto_hide_delay) != Some(found.auto_hide_delay) {
+            out.control(Input::AutoHideDelay(found.auto_hide_delay));
         }
         if self.expand_on_hover.replace(found.expand_on_hover) != Some(found.expand_on_hover) {
             out.control(Input::ExpandOnHover(found.expand_on_hover));

@@ -56,7 +56,6 @@ use std::{
 const WHEEL_INTERVAL: Duration = Duration::from_millis(140);
 const IDLE_SIZE: Size = Size::new(96., 24.);
 const DOCK_BAR_SIZE: Size = Size::new(64., 8.);
-const DOCK_HIDE_DELAY: Duration = Duration::from_secs(3);
 const DOCK_REVEAL_DELAY: Duration = Duration::from_millis(200);
 const DWELL_DELAY: Duration = Duration::from_millis(300);
 const SWITCH_DELAY: Duration = Duration::from_millis(150);
@@ -118,6 +117,32 @@ impl MinimalThreshold {
     }
 }
 
+/// 自动隐藏的移出延迟，0 秒表示立即收起，开关单独保存。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoHideDelay(u8);
+
+impl Default for AutoHideDelay {
+    fn default() -> Self {
+        Self(3)
+    }
+}
+
+impl AutoHideDelay {
+    const MAX_SECONDS: u8 = 10;
+
+    pub fn options() -> impl Iterator<Item = Self> {
+        (0..=Self::MAX_SECONDS).map(Self)
+    }
+
+    pub fn from_secs(seconds: u8) -> Option<Self> {
+        (seconds <= Self::MAX_SECONDS).then_some(Self(seconds))
+    }
+
+    pub fn seconds(self) -> u8 {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReducedMotionPolicy {
     #[default]
@@ -175,6 +200,7 @@ pub enum Input {
     /// 平台在转发配置时补入按新名单重新判定的前台状态。
     HidePolicy(HidePolicy, Option<Foreground>),
     AutoHideDock(bool),
+    AutoHideDelay(AutoHideDelay),
     AvoidCloseButtons(bool),
     ExpandOnHover(bool),
     BeginNavigation,
@@ -456,8 +482,10 @@ pub struct Stage<M> {
     system_reduced: bool,
     reduced: bool,
     auto_hide_dock: bool,
+    auto_hide_delay: AutoHideDelay,
     dock_bar: bool,
     dock_hide_at: Option<Duration>,
+    dock_reveal_pending: bool,
     dock_exit_point: Option<Point>,
     /// 偏好窗口指定静态预览；桌面单元仍按可用长度决定呈现。
     preview: Option<Presentation>,
@@ -538,8 +566,10 @@ impl<M: TextMeasurer> Stage<M> {
             system_reduced: reduced_motion,
             reduced: reduced_motion,
             auto_hide_dock: false,
+            auto_hide_delay: AutoHideDelay::default(),
             dock_bar: false,
             dock_hide_at: None,
+            dock_reveal_pending: false,
             dock_exit_point: None,
             preview: None,
             pin: None,
@@ -929,9 +959,16 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Input::AutoHideDock(enabled) => {
                 self.auto_hide_dock = enabled;
+                self.dock_hide_at = None;
                 self.dock_exit_point = None;
                 if self.dock_bar || self.menu_open() {
                     self.sync(None);
+                }
+            }
+            Input::AutoHideDelay(delay) => {
+                self.auto_hide_delay = delay;
+                if self.auto_hide_dock {
+                    self.dock_hide_at = None;
                 }
             }
             Input::ExpandOnHover(enabled) => {

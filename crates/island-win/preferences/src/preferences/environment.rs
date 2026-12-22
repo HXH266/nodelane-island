@@ -6,7 +6,7 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 use island_core::{
-    DockPosition, IslandScale, MinimalThreshold, MonitorPolicy, ReducedMotionPolicy,
+    AutoHideDelay, DockPosition, IslandScale, MinimalThreshold, MonitorPolicy, ReducedMotionPolicy,
     prefs::{
         PluginHealth,
         window::{AppUpdate, Open, UpdateStage},
@@ -15,8 +15,7 @@ use island_core::{
 };
 use std::sync::{Arc, LazyLock};
 
-pub(super) const AUTO_HIDE_HINT: &str =
-    "鼠标移出 3 秒后缩成小黑条，在黑条上停稳 0.2 秒即可恢复。显示提醒时不会隐藏。";
+pub(super) const AUTO_HIDE_HINT: &str = "在黑条上停稳 0.2 秒即可恢复。提醒时不隐藏。";
 
 // 选中项和写回共用同一张表，不依赖策略枚举的声明顺序。
 fn selected_index<T: Eq, L>(options: &[(T, L)], value: T) -> usize {
@@ -577,19 +576,17 @@ impl Panel {
         let env = &self.snapshot.environment;
         let locked = self.snapshot.config_error.is_some();
         let position = dock_position(c, env.dock_position, locked, w, cx);
-        let switch = |label: &'static str, description, checked, command: fn(bool) -> Command| {
-            setting(
-                c,
+        let control = |label: &'static str, checked, command: fn(bool) -> Command| {
+            toggle(
                 label,
-                description,
-                toggle(
-                    label,
-                    label,
-                    checked,
-                    locked,
-                    cx.listener(move |p, &value, _, cx| p.send(command(value), cx)),
-                ),
+                label,
+                checked,
+                locked,
+                cx.listener(move |p, &value, _, cx| p.send(command(value), cx)),
             )
+        };
+        let switch = |label, description, checked, command| {
+            setting(c, label, description, control(label, checked, command))
         };
         let monitor = policy(
             "目标显示器",
@@ -694,12 +691,28 @@ impl Panel {
                     .child(motion),
             ));
 
+        let delay = policy(
+            "自动隐藏延迟",
+            env.auto_hide_delay,
+            AutoHideDelay::options().map(|delay| match delay.seconds() {
+                0 => (delay, "移出即隐藏".into()),
+                seconds => (delay, format!("移出 {seconds} 秒后隐藏")),
+            }),
+            Command::AutoHideDelay,
+            locked || !env.auto_hide_dock,
+            cx,
+        );
+        let auto_hide = "自动隐藏停靠区";
         let hiding = group(c)
-            .child(switch(
-                "自动隐藏停靠区",
+            .child(setting(
+                c,
+                auto_hide,
                 Some(AUTO_HIDE_HINT),
-                env.auto_hide_dock,
-                Command::AutoHideDock,
+                row().gap(space::LG).child(delay).child(control(
+                    auto_hide,
+                    env.auto_hide_dock,
+                    Command::AutoHideDock,
+                )),
             ))
             .child(divider(c))
             .child(self.window_hide(WindowMode::Fullscreen, cx))

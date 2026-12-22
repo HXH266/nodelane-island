@@ -5,7 +5,7 @@ use crate::{
     mailbox::{event, signal},
 };
 use island_core::{
-    DockPosition, IslandScale, MinimalThreshold, MonitorPolicy, ReducedMotionPolicy,
+    AutoHideDelay, DockPosition, IslandScale, MinimalThreshold, MonitorPolicy, ReducedMotionPolicy,
     activity::{DetachedGroup, HostCommand, Residency},
     hotkey::{Bindings, CommandTarget, CommandTargets},
     prefs::{PluginHealth, window::Activity},
@@ -78,6 +78,7 @@ impl From<&crate::DiscoveryError> for ConfigDiagnostic {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlobalPreferences {
     pub auto_hide_dock: bool,
+    pub auto_hide_delay: AutoHideDelay,
     pub avoid_close_buttons: bool,
     pub expand_on_hover: bool,
     pub monitor_policy: MonitorPolicy,
@@ -96,6 +97,7 @@ impl Default for GlobalPreferences {
     fn default() -> Self {
         Self {
             auto_hide_dock: false,
+            auto_hide_delay: AutoHideDelay::default(),
             avoid_close_buttons: true,
             expand_on_hover: false,
             monitor_policy: MonitorPolicy::default(),
@@ -388,6 +390,7 @@ impl Diagnostics {
         let mut catalog = self.catalog.write().expect("plugin catalog");
         catalog.globals = GlobalPreferences {
             auto_hide_dock: found.auto_hide_dock,
+            auto_hide_delay: found.auto_hide_delay,
             avoid_close_buttons: found.avoid_close_buttons,
             expand_on_hover: found.expand_on_hover,
             monitor_policy: found.monitor_policy,

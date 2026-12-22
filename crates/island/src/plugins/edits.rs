@@ -3,7 +3,8 @@ use super::Runtime;
 use crate::config_writer::ConfigEdit;
 use anyhow::{Context, Result, bail, ensure};
 use island_core::{
-    DockPosition, HotkeyConfig, IslandScale, MinimalThreshold, MonitorPolicy, ReducedMotionPolicy,
+    AutoHideDelay, DockPosition, HotkeyConfig, IslandScale, MinimalThreshold, MonitorPolicy,
+    ReducedMotionPolicy,
     activity::{ChannelId, ChannelPolicy, InterruptionLevel, Residency},
     hotkey::Bindings,
     prefs::{
@@ -334,6 +335,14 @@ impl Runtime {
 
     pub(super) fn auto_hide_dock(&self, enabled: bool) -> Result<()> {
         self.submit(vec![edit(&["auto_hide_dock"], false, enabled)])
+    }
+
+    pub(super) fn auto_hide_delay(&self, delay: AutoHideDelay) -> Result<()> {
+        self.submit(vec![edit(
+            &["auto_hide_delay_seconds"],
+            AutoHideDelay::default().seconds(),
+            delay.seconds(),
+        )])
     }
 
     pub(super) fn avoid_close_buttons(&self, enabled: bool) -> Result<()> {

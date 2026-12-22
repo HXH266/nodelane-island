@@ -415,6 +415,8 @@ fn malformed_global_configuration_reports_its_path() {
     let path = f.dir.join("config.toml");
     for invalid in [
         "auto_hide_dock = 'true'",
+        "auto_hide_delay_seconds = -1",
+        "auto_hide_delay_seconds = 11",
         "expand_on_hover = 'true'",
         "avoid_close_buttons = 'true'",
         "monitor_policy = 1",

@@ -8,7 +8,7 @@ use config::Config;
 pub(crate) use config::validate_edits;
 pub use config::{bindings_from_overrides, dock_position_to_toml, monitor_policy_to_toml};
 use island_core::{
-    DockPosition, IslandScale, MinimalThreshold, MonitorPolicy,
+    AutoHideDelay, DockPosition, IslandScale, MinimalThreshold, MonitorPolicy,
     arbiter::PluginPolicy,
     hotkey::Bindings,
     prefs::{PluginIcon, SettingValue, SettingsSchema},
@@ -87,6 +87,7 @@ pub struct Discovery {
     /// Includes disabled plugins so their Settings and Channel policies remain available.
     pub plugins: Vec<PluginSpec>,
     pub auto_hide_dock: bool,
+    pub auto_hide_delay: AutoHideDelay,
     pub avoid_close_buttons: bool,
     pub expand_on_hover: bool,
     pub monitor_policy: MonitorPolicy,
@@ -299,6 +300,7 @@ pub(crate) fn discover_watching(
     let found = Discovery {
         plugins: plugins.into_values().collect(),
         auto_hide_dock: config.auto_hide_dock,
+        auto_hide_delay: config.auto_hide_delay,
         avoid_close_buttons: config.avoid_close_buttons.unwrap_or(true),
         expand_on_hover: config.expand_on_hover,
         monitor_policy: config.monitor_policy,

@@ -56,11 +56,19 @@ impl<M: TextMeasurer> Stage<M> {
         self.review_avoidance(false);
         if !can_hide || over_dock || !self.dock_can_switch() {
             self.dock_hide_at = None;
+            self.dock_reveal_pending &= can_hide && over_dock;
             return;
         }
-        // 只在移出 Dock 时设一次收起期限，岛外移动和插件刷新不延后。
+        // 恢复边距使胶囊离开静止指针时，给「移出即隐藏」留一次移入机会。
+        // 只在首次移出时定下期限，后续补发的移动和插件刷新不改期。
+        let reveal = std::mem::take(&mut self.dock_reveal_pending);
+        let delay = if !self.auto_hide_dock || reveal && self.auto_hide_delay.0 == 0 {
+            AutoHideDelay::default()
+        } else {
+            self.auto_hide_delay
+        };
         self.dock_hide_at
-            .get_or_insert(self.now.saturating_add(DOCK_HIDE_DELAY));
+            .get_or_insert(self.now.saturating_add(Duration::from_secs(delay.0.into())));
     }
 
     pub(super) fn allows_input(&self, blob: BlobId) -> bool {
@@ -441,6 +449,7 @@ impl<M: TextMeasurer> Stage<M> {
         match self.dwell_action() {
             Some(DwellAction::Reveal) => {
                 self.dock_bar = false;
+                self.dock_reveal_pending = true;
                 self.avoidance.reveal_hold = true;
                 self.sync(None);
             }
@@ -530,6 +539,7 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn leave(&mut self) {
+        self.dock_reveal_pending = false;
         if self.hover.is_some() {
             self.dock_exit_point = None;
             self.avoidance.reveal_hold = false;
@@ -671,6 +681,7 @@ impl<M: TextMeasurer> Stage<M> {
             }
         }
         self.track_pointer();
+        self.dock_reveal_pending &= self.over_dock();
         self.feedback();
         // 相对本轮起点测量，慢速横穿也会累积到半径之外。恰好 4 DIP 仍算停稳。
         if let Some((origin, _)) = self.dwell {

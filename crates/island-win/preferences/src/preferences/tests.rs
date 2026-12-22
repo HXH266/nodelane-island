@@ -1591,6 +1591,12 @@ fn environment() {
     settle(&prefs);
     click(&prefs, 1030., 391.);
     assert!(matches!(next(), Ok(Command::AutoHideDock(true))));
+    click(&prefs, 900., 391.);
+    for _ in 0..3 {
+        keypress(&prefs, "up");
+    }
+    keypress(&prefs, "enter");
+    assert!(matches!(next(), Ok(Command::AutoHideDelay(delay)) if delay.seconds() == 0));
     click(&prefs, 1030., 521.);
     assert!(matches!(
         next(),

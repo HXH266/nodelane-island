@@ -23,7 +23,9 @@ pub use geometry::{Blob, DockEdge, DockPosition, TOP_MARGIN};
 pub use hotkey::{Hotkey, HotkeyConfig};
 pub use layout::TextMeasurer;
 pub use spring::{Limits as SpringLimits, Spring, SpringPreset};
-pub use stage::{IslandScale, MinimalThreshold, MonitorPolicy, ReducedMotionPolicy, Stage};
+pub use stage::{
+    AutoHideDelay, IslandScale, MinimalThreshold, MonitorPolicy, ReducedMotionPolicy, Stage,
+};
 
 use std::time::Duration;
 

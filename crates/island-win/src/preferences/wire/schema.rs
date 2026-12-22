@@ -1,7 +1,7 @@
 use super::{Down, Input, Output, Up, Wire, put_bytes};
 use island_core::{
-    DockPosition, Hotkey, HotkeyConfig, IslandScale, MinimalThreshold, MonitorPolicy,
-    ReducedMotionPolicy,
+    AutoHideDelay, DockPosition, Hotkey, HotkeyConfig, IslandScale, MinimalThreshold,
+    MonitorPolicy, ReducedMotionPolicy,
     activity::*,
     arbiter::{ChannelOverride, PluginPolicy},
     clock::ProgressBinding,
@@ -127,7 +127,8 @@ variants!(
     InstallUpdate(installer),
     MinimalThreshold(threshold),
     AllowApp(mode, name, enabled),
-    AvoidCloseButtons(value)
+    AvoidCloseButtons(value),
+    AutoHideDelay(delay)
 );
 variants!(Open, Config, Logs, State, Source(path));
 variants!(
@@ -168,6 +169,7 @@ record!(
     scale,
     minimal_threshold,
     auto_hide_dock,
+    auto_hide_delay,
     avoid_close_buttons,
     expand_on_hover,
     reduced_motion,
@@ -968,6 +970,15 @@ impl Wire for MinimalThreshold {
     }
     fn get(input: &mut Input<'_>) -> Option<Self> {
         Option::<u8>::get(input)?.map_or(Some(Self::default()), Self::fixed)
+    }
+}
+
+impl Wire for AutoHideDelay {
+    fn put(&self, out: &mut Output) {
+        self.seconds().put(out);
+    }
+    fn get(input: &mut Input<'_>) -> Option<Self> {
+        Self::from_secs(u8::get(input)?)
     }
 }
 
