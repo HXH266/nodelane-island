@@ -17,7 +17,6 @@ use island_core::{
 use island_script::package;
 use island_win::{InputSender, launch_and_wait_ready, named_objects::Event};
 use std::{
-    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     thread,
@@ -308,9 +307,7 @@ impl Service {
         let mut state = self.lock();
         let id = state.begin_download(&installer)?;
         self.start(&mut state, move |service| {
-            public_download(&service.kind.url(&installer.version), installer.size)
-                .and_then(|reader| service.receive(id, &installer, reader))
-                .context("无法下载更新")?;
+            service.receive(id, &installer).context("无法下载更新")?;
             // 关窗后仍能从岛上直达「关于」。提醒被压制不影响已下载状态。
             let _ = ui.send(Input::Command(ready_alert(&installer)));
             Ok(())
@@ -318,36 +315,40 @@ impl Service {
         Ok(())
     }
 
-    fn receive(&self, id: u64, installer: &Installer, mut reader: impl Read) -> Result<()> {
-        let mut bytes = Vec::new();
-        let mut chunk = [0; 64 * 1024];
+    fn receive(&self, id: u64, installer: &Installer) -> Result<()> {
         let mut sample = Instant::now();
         let mut previous = 0;
-        loop {
-            ensure!(self.lock().epoch == id, "下载已取消");
-            let n = reader.read(&mut chunk)?;
-            if n == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&chunk[..n]);
-            // 按数据到达节流，不为进度安排轮询或额外的定时唤醒。
-            let elapsed = sample.elapsed();
-            if elapsed >= Duration::from_millis(250) {
-                let received = bytes.len() as u64;
-                *self.lock().downloading(id).context("下载已取消")? = UpdateStage::Downloading {
-                    id,
-                    received,
-                    bytes_per_second: ((received - previous) as f64 / elapsed.as_secs_f64()) as u64,
-                };
-                previous = received;
-                sample = Instant::now();
-                self.changed.signal()?;
-            }
-        }
+        let bytes = public_download(
+            &self.kind.url(&installer.version),
+            installer.size,
+            |received| {
+                let mut state = self.lock();
+                let stage = state.downloading(id).context("下载已取消")?;
+                // libcurl 空闲时也会检查取消，只有数据增加时才更新界面。
+                let elapsed = sample.elapsed();
+                if received > previous && elapsed >= Duration::from_millis(250) {
+                    *stage = UpdateStage::Downloading {
+                        id,
+                        received,
+                        bytes_per_second: ((received - previous) as f64 / elapsed.as_secs_f64())
+                            as u64,
+                    };
+                    drop(state);
+                    previous = received;
+                    sample = Instant::now();
+                    self.changed.signal()?;
+                }
+                Ok(())
+            },
+        )?;
+        self.finish_download(id, installer, &bytes)
+    }
+
+    fn finish_download(&self, id: u64, installer: &Installer, bytes: &[u8]) -> Result<()> {
         // 和取消共用同一把锁；只有先到达文件末尾的本次下载才能发布安装包。
         *self.lock().downloading(id).context("下载已取消")? = UpdateStage::Verifying;
         self.changed.signal()?;
-        save(self.kind, &folder(true)?.0, installer, &bytes)?;
+        save(self.kind, &folder(true)?.0, installer, bytes)?;
         *self.lock().stage(installer)? = UpdateStage::Ready;
         Ok(())
     }

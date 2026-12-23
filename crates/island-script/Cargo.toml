@@ -10,7 +10,7 @@ dev-tools = []
 
 [dependencies]
 base64 = "0.22"
-curl = { version = "0.4.51", default-features = false, features = ["ssl", "static-curl", "poll_7_68_0"] }
+island-http = { path = "../island-http" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 island-core = { path = "../island-core" }
 # 在插件线程用与 GPUI 相同的解析器限制 Markdown 树深，避免偏好进程递归排版时栈溢出。
@@ -32,7 +32,6 @@ zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate
 windows = { version = "=0.62.2", features = [
     "ApplicationModel",
     "Data_Xml_Dom",
-    "Networking_Connectivity",
     "UI_Notifications_Management",
     "Win32_Foundation",
     "Win32_Globalization",

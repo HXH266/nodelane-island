@@ -1,16 +1,19 @@
 use super::MIB;
 use anyhow::{Result, ensure};
-use island_script::package;
-use std::time::Duration;
-use ureq::{
-    Agent, Body, BodyWithConfig,
-    config::Config,
-    http::{Response, StatusCode, Uri},
-    tls::{RootCerts, TlsConfig, TlsProvider},
-    unversioned::{
-        resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
-        transport::{DefaultConnector, NextTimeout},
+use island_http::{
+    Error, Response, Transfer,
+    curl::{
+        easy::{Easy, Easy2, Handler, List, ReadError},
+        multi::Multi,
     },
+};
+use island_script::package;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io::Read,
+    ops::ControlFlow,
+    sync::mpsc,
+    time::{Duration, Instant},
 };
 use url::{Host, Url};
 
@@ -27,120 +30,246 @@ pub(super) fn address(input: &str) -> Result<Url> {
             && url.fragment().is_none(),
         "请使用无凭据、查询参数和片段的绝对地址"
     );
-    let loopback = match url.host() {
-        Some(Host::Domain("localhost")) => true,
-        Some(Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(Host::Ipv6(ip)) => ip.to_canonical().is_loopback(),
-        _ => false,
-    };
     ensure!(
-        url.scheme() == "https" || (url.scheme() == "http" && loopback),
+        url.scheme() == "https"
+            || (url.scheme() == "http" && matches!(Network::feed(&url), Network::Direct)),
         "仅支持 HTTPS，回环开发地址可用 HTTP"
     );
     Ok(url)
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Network {
-    Feed,
-    Public,
+    System,
+    Direct,
 }
 
 impl Network {
-    pub(super) fn agent(self) -> Agent {
-        // 不跟随跳转。总时限从 DNS 覆盖到读完响应体。
-        let config = Agent::config_builder()
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_resolve(Some(Duration::from_secs(5)))
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_global(Some(Duration::from_secs(60)))
-            .tls_config(
-                TlsConfig::builder()
-                    .provider(TlsProvider::NativeTls)
-                    .root_certs(RootCerts::PlatformVerifier)
-                    .build(),
-            );
-        match self {
-            // 匿名下载沿用 ureq 的环境代理和 NO_PROXY，代理地址不受开发源回环限制。
-            Self::Public => Agent::new_with_config(config.build()),
-            // 插件源可能携带发布凭据，始终直连。
-            Self::Feed => Agent::with_parts(
-                config.proxy(None).build(),
-                DefaultConnector::default(),
-                FeedResolver,
-            ),
-        }
+    pub fn feed(url: &Url) -> Self {
+        // 与 libcurl 内置回环解析一致。明文开发源的准入范围仍由 address 限定。
+        let local = match url.host() {
+            Some(Host::Domain("localhost")) => true,
+            Some(Host::Domain(name)) if url.scheme() == "https" => {
+                let name = name.trim_end_matches('.');
+                name == "localhost" || name.ends_with(".localhost")
+            }
+            Some(Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(Host::Ipv6(ip)) => ip.to_canonical().is_loopback(),
+            _ => false,
+        };
+        if local { Self::Direct } else { Self::System }
+    }
+
+    pub fn bytes(self, url: &str, limit: u64) -> Result<Vec<u8>> {
+        Ok(self.get(url, limit)?.bytes()?)
+    }
+
+    pub fn get(self, url: &str, limit: u64) -> Result<Response> {
+        self.prepare(url, limit)?.send(None)
+    }
+
+    pub fn prepare(self, url: &str, limit: u64) -> Result<Request> {
+        let mut easy = island_http::request(url, "")?;
+        easy.connect_timeout(Duration::from_secs(10))?;
+        // 锁定版 libcurl 对 Content-Length 和分块传输均按实际接收上限中止。
+        easy.max_filesize(limit)?;
+        Ok(Request {
+            easy,
+            network: self,
+        })
     }
 }
 
-#[derive(Debug)]
-struct FeedResolver;
+pub(super) struct Request {
+    easy: Easy2<Response>,
+    network: Network,
+}
 
-impl Resolver for FeedResolver {
-    fn resolve(
-        &self,
-        uri: &Uri,
-        config: &Config,
-        timeout: NextTimeout,
-    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
-        // HTTPS 由系统按原主机名验证证书，不能因代理的 Fake-IP 或混合 DNS 结果拒绝整站。
-        // 仅明文开发源须在连接前确认所有地址都是回环，防止凭据外发。
-        let addrs = DefaultResolver::default().resolve(uri, config, timeout)?;
-        if uri.scheme_str() == Some("https")
-            || addrs.iter().all(|a| a.ip().to_canonical().is_loopback())
-        {
-            Ok(addrs)
+impl Request {
+    pub fn if_none_match(mut self, etag: &str) -> Result<Self> {
+        let mut headers = List::new();
+        headers.append(&format!("If-None-Match: {etag}"))?;
+        self.easy.http_headers(headers)?;
+        Ok(self)
+    }
+
+    pub fn send(self, progress: Option<&mut dyn FnMut(u64) -> Result<()>>) -> Result<Response> {
+        batch([Ok(self)], progress)?.pop().expect("单次请求")
+    }
+}
+
+// 每个后台线程复用 Multi 的 DNS、连接和 TLS 会话缓存；Easy 只持有单次请求的选项。
+thread_local! { static POOL: Multi = Multi::new(); }
+
+pub(super) fn batch(
+    requests: impl IntoIterator<Item = Result<Request>>,
+    mut progress: Option<&mut dyn FnMut(u64) -> Result<()>>,
+) -> Result<Vec<Result<Response>>> {
+    // 整批共用截止时间，包含并行的 PAC 查询和备用代理切换。
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(if progress.is_some() { 600 } else { 60 });
+    POOL.with(|multi| {
+        let (tx, routes) = mpsc::channel();
+        let mut pending = BTreeMap::new();
+        let mut active = BTreeMap::new();
+        let mut results = Vec::new();
+        for (id, request) in requests.into_iter().enumerate() {
+            let result = request.and_then(|r| {
+                match r.network {
+                    Network::Direct => {
+                        active.insert(
+                            id,
+                            Transfer::start(multi, id, r.easy, VecDeque::from([String::new()]))?,
+                        );
+                    }
+                    Network::System => {
+                        // PAC 返回即唤醒 Multi，单个慢查询不阻塞同页其他请求。
+                        let tx = tx.clone();
+                        let wake = multi.waker();
+                        let url = r.easy.effective_url()?.expect("请求已设置 URL");
+                        let cancel = island_http::resolve_proxy(url, move |addresses| {
+                            let _ = tx.send((id, addresses));
+                            let _ = wake.wakeup();
+                        })?;
+                        pending.insert(id, (r.easy, cancel));
+                    }
+                }
+                Ok(())
+            });
+            results.push(result.err().map(Err));
+        }
+        let mut last = 0;
+        let mut status = Ok(());
+        let mut wake = if progress.is_some() {
+            start + Duration::from_secs(15)
         } else {
-            Err(ureq::Error::Other("HTTP 插件源仅支持回环地址".into()))
+            deadline
+        };
+        while (!pending.is_empty() || !active.is_empty()) && Instant::now() < wake {
+            for (id, addresses) in routes.try_iter() {
+                let (easy, _) = pending.remove(&id).expect("代理查询在途");
+                match Transfer::start(multi, id, easy, addresses) {
+                    Ok(transfer) => {
+                        active.insert(id, transfer);
+                    }
+                    Err(e) => results[id] = Some(Err(e.into())),
+                }
+            }
+            multi.perform()?;
+            if let Some(callback) = &mut progress {
+                // 仅单个宿主安装包报告进度；无数据时最多等待原有的 15 秒读取时限。
+                let received = active.get(&0).map_or(0, Transfer::received);
+                status = callback(received);
+                if status.is_err() {
+                    break;
+                }
+                if received != last {
+                    last = received;
+                    wake = deadline.min(Instant::now() + Duration::from_secs(15));
+                }
+            }
+            multi.messages(|msg| {
+                let Some(result) = msg.result() else { return };
+                let id = msg.token().expect("已设置请求号");
+                let transfer = active.remove(&id).expect("请求在途");
+                results[id] = match transfer.finish(multi, id, result) {
+                    Ok(ControlFlow::Continue(next)) => {
+                        active.insert(id, next);
+                        None
+                    }
+                    Ok(ControlFlow::Break(response)) => Some(Ok(response)),
+                    Err(e) => Some(Err(e.into())),
+                };
+            });
+            if !pending.is_empty() || !active.is_empty() {
+                multi.poll(&mut [], wake.saturating_duration_since(Instant::now()))?;
+            }
         }
+        for (_, cancel) in pending.into_values() {
+            cancel();
+        }
+        status?;
+        Ok(results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(Error::Timeout.into())))
+            .collect())
+    })
+}
+
+/// 凭据请求独占直连句柄，不进入匿名连接池。
+pub(super) fn authorized(
+    url: &str,
+    method: &str,
+    authorization: &str,
+    payload: Option<(&str, &[u8])>,
+    limit: u64,
+) -> Result<Response> {
+    let mut easy = Easy::new();
+    easy.url(url)?;
+    easy.proxy("")?;
+    easy.connect_timeout(Duration::from_secs(10))?;
+    easy.timeout(Duration::from_secs(60))?;
+    easy.max_filesize(limit)?;
+    let mut headers = List::new();
+    headers.append(authorization)?;
+    if let Some((mime, data)) = payload {
+        // 禁止大文件上传收到 417 后由 libcurl 自动重发投稿。
+        headers.append("Expect:")?;
+        headers.append(&format!("Content-Type: {mime}"))?;
+        easy.post(true)?;
+        easy.post_field_size(data.len() as u64)?;
     }
+    easy.http_headers(headers)?;
+    easy.custom_request(method)?;
+    let mut response = Response::default();
+    let mut headers_complete = false;
+    let result = {
+        let mut transfer = easy.transfer();
+        // 直接借用包数据，不为 libcurl 再复制一份最多 64 MiB 的上传体。
+        if let Some((_, mut data)) = payload {
+            transfer.read_function(move |buf| data.read(buf).map_err(|_| ReadError::Abort))?;
+        }
+        transfer.header_function(|line| {
+            // 只有完整的最终响应头能确认发布结果，不能只凭状态行忽略连接中断。
+            if line.starts_with(b"HTTP/") {
+                headers_complete = false;
+            } else if line.trim_ascii().is_empty() {
+                headers_complete = true;
+            }
+            true
+        })?;
+        transfer.write_function(|chunk| response.write(chunk))?;
+        transfer.perform()
+    };
+    response.status = easy.response_code()?;
+    // 发布和下架以状态码为准。错误正文只作辅助诊断，不能用被截断的内容判定冲突可重试。
+    if headers_complete
+        && (matches!(method, "PUT" | "DELETE") || response.status >= 400)
+        && result.is_err()
+    {
+        response.body.clear();
+    } else {
+        result?;
+        ensure!(headers_complete, "响应头不完整");
+    }
+    Ok(response)
 }
 
-fn limited(response: Response<Body>, limit: u64) -> Result<BodyWithConfig<'static>> {
-    let status = response.status();
-    ensure!(status == StatusCode::OK, "请求失败：HTTP {status}");
-    let body = response.into_body();
-    ensure!(
-        body.content_length().is_none_or(|size| size <= limit),
-        "响应超过 {limit} 字节"
-    );
-    // 分块传输或没有 Content-Length 时仍以读到的字节数为准。
-    Ok(body.into_with_config().limit(limit))
-}
-
-pub(super) fn bytes(response: Response<Body>, limit: u64) -> Result<Vec<u8>> {
-    Ok(limited(response, limit)?.read_to_vec()?)
-}
-
-/// 截图和更新清单只走匿名公开 HTTPS 直链，与插件源隔离连接池。
 pub fn public_file(url: &str, limit: u64) -> Result<Vec<u8>> {
     let url = package::public_https_url(url)?;
-    bytes(Network::Public.agent().get(url.as_str()).call()?, limit)
+    Network::System.bytes(url.as_str(), limit)
 }
 
-/// 安装包允许慢速下载；单次读取另设上限，取消后不必等完整的下载时限。
-pub fn public_download(url: &str, limit: u64) -> Result<impl std::io::Read> {
+pub fn public_download(
+    url: &str,
+    limit: u64,
+    mut progress: impl FnMut(u64) -> Result<()>,
+) -> Result<Vec<u8>> {
     let url = package::public_https_url(url)?;
-    let response = Network::Public
-        .agent()
-        .get(url.as_str())
-        .config()
-        .timeout_per_read(Some(Duration::from_secs(15)))
-        .timeout_global(Some(Duration::from_secs(600)))
-        .build()
-        .call()?;
-    Ok(limited(response, limit)?.reader())
+    let request = Network::System.prepare(url.as_str(), limit)?;
+    Ok(request.send(Some(&mut progress))?.bytes()?)
 }
 
 pub fn screenshot(url: &str) -> Result<Vec<u8>> {
     public_file(url, 8 * MIB)
-}
-
-#[test]
-fn only_plain_http_restricts_resolved_addresses() -> Result<()> {
-    // 用字面量固定解析结果，只走解析器，不发起网络连接。
-    let resolve = |uri: Uri| FeedResolver.resolve(&uri, &Config::default(), NextTimeout::default());
-    assert!(resolve("https://198.18.0.1".parse()?).is_ok());
-    assert!(resolve("http://198.18.0.1".parse()?).is_err());
-    Ok(())
 }

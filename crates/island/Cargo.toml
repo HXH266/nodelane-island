@@ -18,9 +18,7 @@ tracing = "0.1"
 anyhow = "1"
 island-win = { path = "../island-win" }
 island-script = { path = "../island-script" }
-# 标准库不提供 HTTPS；ureq 在调用线程完成有总时限的传输，无需为每个源常驻异步运行时。
-# 固定自定义 DNS 解析器接口，使用 Windows 自带的 Schannel 和根证书。
-ureq = { version = "=3.6.0", default-features = false, features = ["native-tls-no-default", "socks-proxy"] }
+island-http = { path = "../island-http" }
 url = "2"
 serde_json = "1"
 # 复用插件验签已锁定的 Ed25519 实现，宿主更新只信任内置应用公钥。
