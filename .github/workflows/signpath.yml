@@ -1,0 +1,108 @@
+name: SignPath test signing
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/signpath]
+    tags: ['v*']
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Build Windows x64 payload
+        id: build
+        shell: powershell
+        run: |
+          # notices.ps1 从固定工具链读取许可，并离线检查依赖图。
+          rustup component add rust-docs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\scripts\package.ps1 -Unsigned
+          Expand-Archive dist\*-UNSIGNED.zip payload
+          $version = (Get-Content payload\manifest.json -Raw | ConvertFrom-Json).version
+          "version=$version" | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: unsigned-payload
+          path: payload/
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Sign host, preferences and updater
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        id: binaries
+        with:
+          api-token: ${{ secrets.SIGNPATH_TEST_API_TOKEN }}
+          organization-id: 2b95553a-8738-4198-a2da-372d5ce11620
+          project-slug: nodelane-island
+          signing-policy-slug: test-signing
+          artifact-configuration-slug: github-binaries
+          github-artifact-id: ${{ needs.build.outputs.artifact }}
+          parameters: |
+            version: ${{ toJSON(env.VERSION) }}
+          output-artifact-directory: payload
+      - name: Install Inno Setup 6 and Chinese messages
+        run: |
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile inno.exe
+          if ((Get-FileHash inno.exe).Hash -ne 'A549929319F9120716677C685535CA4671E4B937B5FDC87E2585F32D8EB30E8C') { throw 'Inno Setup SHA-256' }
+          $install = Start-Process .\inno.exe -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /DIR=$PWD\inno" -Wait -PassThru
+          if ($install.ExitCode) { throw "Inno Setup: $($install.ExitCode)" }
+          Invoke-WebRequest 'https://raw.githubusercontent.com/jrsoftware/issrc/6ef32198ef1f7b7b375cd4b6b90896c2a58eb4c2/Files/Languages/ChineseSimplified.isl' -OutFile ChineseSimplified.isl
+          if ((Get-FileHash ChineseSimplified.isl).Hash -ne 'E0B0B350E2245F3C5E65586DFE43D574F6E7F06F2261149ABA284954B3FC9A8D') { throw 'ChineseSimplified.isl SHA-256' }
+      - name: Verify binaries and build test ZIP and installer
+        run: .\.github\scripts\signpath.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: setup
+        with:
+          name: unsigned-installer
+          path: staging/*-setup.exe
+          if-no-files-found: error
+          retention-days: 1
+      - name: Sign installer
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        id: installer
+        with:
+          api-token: ${{ secrets.SIGNPATH_TEST_API_TOKEN }}
+          organization-id: 2b95553a-8738-4198-a2da-372d5ce11620
+          project-slug: nodelane-island
+          signing-policy-slug: test-signing
+          artifact-configuration-slug: github-installer
+          github-artifact-id: ${{ steps.setup.outputs.artifact-id }}
+          parameters: |
+            version: ${{ toJSON(env.VERSION) }}
+          output-artifact-directory: signed
+      - name: Verify installer and write final checksums
+        run: |
+          .\.github\scripts\signpath.ps1 -Installer
+          'Test certificate only. [Binaries](${{ steps.binaries.outputs.signing-request-web-url }}) · [Installer](${{ steps.installer.outputs.signing-request-web-url }})' >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Island-${{ env.VERSION }}-windows-x64-TEST
+          path: signed/
+          if-no-files-found: error
+          retention-days: 7
