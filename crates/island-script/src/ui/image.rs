@@ -70,6 +70,13 @@ pub fn decode_image(
     bytes: &[u8],
     size: Option<Size>,
 ) -> std::result::Result<Arc<DecodedImage>, String> {
+    decode_fitted(bytes, (size, ImageFit::Stretch))
+}
+
+pub(crate) fn decode_fitted(
+    bytes: &[u8],
+    target: Target,
+) -> std::result::Result<Arc<DecodedImage>, String> {
     let _com = match crate::pump::Apartment::new() {
         Ok(apartment) => Some(apartment),
         // 文件选择等后台服务可能已初始化 STA；复用其 COM，不配对释放调用者的引用。
@@ -77,7 +84,7 @@ pub fn decode_image(
         Err(e) => return Err(e.to_string()),
     };
     Decoder::new(None)
-        .and_then(|mut decoder| decoder.encoded(bytes, (size, ImageFit::Stretch)))
+        .and_then(|mut decoder| decoder.encoded(bytes, target))
         .map_err(|e| e.to_string())
 }
 
@@ -96,7 +103,7 @@ fn image_size(opts: &Options) -> Result<Option<Size>> {
     Ok(Some(size))
 }
 
-fn pixel_size((size, fit): Target, natural: Pixels) -> Pixels {
+pub(crate) fn pixel_size((size, fit): Target, natural: Pixels) -> Pixels {
     let Some(size) = size else { return natural };
     // 覆盖最高 250% DPI，不放大原图。只有旧的拉伸模式允许两轴独立预缩放。
     let w = (size.width * 2.5).ceil();

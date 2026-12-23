@@ -1,25 +1,20 @@
+use crate::ui::image::{decode_fitted, pixel_size};
 use island_core::{
     prefs::PrefsImage,
-    view::{DecodedImage, Size},
+    view::{DecodedImage, ImageFit, Size},
 };
 use mlua::{Error, LuaString, Result, Table, Value};
 use qrcodegen::{QrCode, QrCodeEcc, QrSegment};
 use std::{
     collections::{HashMap, hash_map::Entry},
     hash::{DefaultHasher, Hash, Hasher},
-    io::Cursor,
     sync::Arc,
 };
-
-// 标签和子视图共用一份预算。按去重后的原图计费，避免大量不同的大图靠缩成头像绕过解码上限。
-const MAX_PIXELS: u64 = 16 * 1024 * 1024;
-const MAX_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct Cache {
     images: HashMap<LuaString, Variants>,
     codes: HashMap<LuaString, Arc<DecodedImage>>,
-    pixels: u64,
 }
 
 #[derive(Default)]
@@ -28,105 +23,70 @@ struct Variants {
     thumb: Option<Arc<DecodedImage>>,
 }
 
-fn budget(used: u64, (w, h): (u32, u32)) -> Result<u64> {
-    let pixels = u64::from(w) * u64::from(h);
-    if pixels > MAX_PIXELS - used {
-        return Err(Error::runtime(format!(
-            "preference media exceeds {MAX_PIXELS} pixels"
-        )));
-    }
-    Ok(used + pixels)
-}
-
-// 预读尺寸以便在分配像素前检查预算；系统独有格式仍可交给 WIC。
-fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    let mut reader =
-        image::ImageReader::with_format(Cursor::new(bytes), image::guess_format(bytes).ok()?);
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_BYTES as u64);
-    reader.limits(limits);
-    reader.into_dimensions().ok()
-}
-
-fn avatar_size((w, h): (u32, u32)) -> Option<Size> {
-    // 头像为 48 DIP，decode_image 预留 250% DPI 且按两轴缩放。短边铺满，长边由窗口居中裁剪。
-    const SIDE: f32 = 48.;
-    let short = w.min(h) as f32;
-    (short > SIDE * 2.5).then(|| Size::new(SIDE * w as f32 / short, SIDE * h as f32 / short))
-}
-
-// 先检查 Lua 原始类型和字节数，避免数字隐式转字符串或复制超大输入。
-fn field(t: &Table, key: &str, limit: usize) -> Result<LuaString> {
+// Lua 的字符串转换也接受数字，不能把数字误当成图像字节或扫码内容。
+fn field(t: &Table, key: &str) -> Result<LuaString> {
     match t.raw_get::<Value>(key)? {
-        Value::String(s) if (1..=limit).contains(&s.as_bytes().len()) => Ok(s),
-        _ => Err(Error::runtime(format!(
-            "{key} must be a nonempty string of at most {limit} bytes"
-        ))),
+        Value::String(s) if !s.as_bytes().is_empty() => Ok(s),
+        _ => Err(Error::runtime(format!("{key} must be a nonempty string"))),
     }
 }
 
-fn alt(t: &Table) -> Result<String> {
-    let text = field(t, "alt", 1024)?.to_str()?;
-    if text.trim().is_empty() || text.chars().any(char::is_control) {
-        return Err(Error::runtime("alt must be readable text"));
+fn alt(t: &Table, fallback: &str) -> Result<String> {
+    // 缺省时用媒体类型作读屏名称，不能把二维码载荷当作替代文本。
+    match t.raw_get("alt")? {
+        Value::Nil => Ok(fallback.into()),
+        Value::String(s) => {
+            let text = s.to_str()?;
+            Ok(if text.trim().is_empty() {
+                fallback
+            } else {
+                &text
+            }
+            .into())
+        }
+        _ => Err(Error::runtime("alt must be a string")),
     }
-    Ok(text.trim().to_owned())
 }
 
 impl Cache {
     pub(super) fn image(&mut self, t: &Table, avatar: bool) -> Result<PrefsImage> {
-        let alt = alt(t)?;
-        let input = field(t, "bytes", MAX_BYTES)?;
+        let alt = alt(t, if avatar { "头像" } else { "图片" })?;
+        let input = field(t, "bytes")?;
         let Variants { full, thumb } = self.images.entry(input.clone()).or_default();
-        let cached = if avatar {
-            thumb.as_ref()
+        // 与偏好窗口的 48 DIP 头像、240 DIP 图片限高对齐；WIC 留出 250% DPI，
+        // 宽度按 D3D11 纹理边长兜底。保留原始尺寸供窗口排版，不跨进程传整幅大图。
+        let (slot, other, target) = if avatar {
+            (thumb, full, (Some(Size::new(48., 48.)), ImageFit::Cover))
         } else {
-            full.as_ref()
+            (
+                full,
+                thumb,
+                (Some(Size::new(16_384. / 2.5, 240.)), ImageFit::Contain),
+            )
         };
-        if let Some(source) = cached {
-            return Ok(PrefsImage {
-                source: source.clone(),
-                alt,
-            });
-        }
-
-        let bytes = input.as_bytes();
-        let known = full.as_ref().or(thumb.as_ref()).map(|s| s.natural);
-        let size = known.or_else(|| dimensions(&bytes));
-        if known.is_none()
-            && let Some(size) = size
-        {
-            budget(self.pixels, size)?;
-        }
-        let target = size.filter(|_| avatar).and_then(avatar_size);
-        let decode = |size| {
-            crate::ui::decode_image(&bytes, size)
-                .map_err(|_| Error::runtime("invalid or oversized image bytes"))
+        let source = match slot {
+            Some(image) => image,
+            // 小图在两种布局下可能使用相同的像素，复用同一份解码和管道引用。
+            None => slot.insert(match other.as_ref() {
+                Some(image) if pixel_size(target, image.natural) == (image.width, image.height) => {
+                    image.clone()
+                }
+                _ => decode_fitted(&input.as_bytes(), target)
+                    .map_err(|_| Error::runtime("invalid or oversized image bytes"))?,
+            }),
         };
-        let mut source = decode(target)?;
-        if known.is_none() {
-            self.pixels = budget(self.pixels, source.natural)?;
-        }
-        // 文件头可能缺失或与 WIC 首帧不同，不能把错误比例的缩略图交给窗口。
-        let actual = avatar_size(source.natural);
-        if avatar && actual != target {
-            source = decode(actual)?;
-        }
-        if !avatar || actual.is_none() {
-            *full = Some(source.clone());
-        }
-        if avatar || actual.is_none() {
-            *thumb = Some(source.clone());
-        }
-        Ok(PrefsImage { source, alt })
+        Ok(PrefsImage {
+            source: source.clone(),
+            alt,
+        })
     }
 
     pub(super) fn qrcode(&mut self, t: &Table) -> Result<PrefsImage> {
-        let alt = alt(t)?;
-        let source = match self.codes.entry(field(t, "value", 512)?) {
+        let alt = alt(t, "二维码")?;
+        let source = match self.codes.entry(field(t, "value")?) {
             Entry::Occupied(entry) => entry.get().clone(),
             Entry::Vacant(entry) => {
-                let source = qrcode(entry.key(), &mut self.pixels)?;
+                let source = qrcode(entry.key())?;
                 entry.insert(source).clone()
             }
         };
@@ -134,11 +94,8 @@ impl Cache {
     }
 }
 
-fn qrcode(input: &LuaString, used: &mut u64) -> Result<Arc<DecodedImage>> {
+fn qrcode(input: &LuaString) -> Result<Arc<DecodedImage>> {
     let value = input.to_str()?;
-    if value.trim().is_empty() {
-        return Err(Error::runtime("qrcode value must be nonempty text"));
-    }
     // 非 ASCII 内容显式声明 UTF-8，避免扫码器按本地编码解释；保留原文两端的空格。
     let mut segments = QrSegment::make_segments(&value);
     if !value.is_ascii() {
@@ -151,7 +108,6 @@ fn qrcode(input: &LuaString, used: &mut u64) -> Result<Arc<DecodedImage>> {
     const BORDER: i32 = 4;
     const SCALE: usize = 8;
     let side = (code.size() + 2 * BORDER) as usize * SCALE;
-    *used = budget(*used, (side as u32, side as u32))?;
     let mut pixels = vec![[255; 4]; side * side];
     for (y, row) in pixels.chunks_exact_mut(side).enumerate() {
         for (x, module) in row.as_chunks_mut::<SCALE>().0.iter_mut().enumerate() {
@@ -232,18 +188,14 @@ mod tests {
         assert_eq!(image.source.natural, (2, 1));
         assert_eq!(&image.source.bgra[..4], &[0, 0, 128, 128]);
         assert!(Arc::ptr_eq(&avatar.source, &image.source));
-        assert!(
-            nodes(
-                &lua,
-                "p.image{bytes=png,alt='图'},p.avatar{bytes=png,alt=' '}"
-            )
-            .is_err()
-        );
+        let unnamed = nodes(&lua, "p.image{bytes=png},p.avatar{bytes=png,alt=' '}")?;
+        assert!(matches!(&unnamed[..], [Node::Image(i), Node::Avatar(a)]
+            if i.alt == "图片" && a.alt == "头像"));
         Ok(())
     }
 
     #[test]
-    fn repeated_maximum_avatars_share_one_thumbnail_and_one_page_budget() -> Result<()> {
+    fn avatars_share_a_thumbnail_without_charging_other_tabs_for_source_pixels() -> Result<()> {
         let lua = Lua::new();
         png(&lua, "large", image::GrayImage::new(4096, 4096))?;
         png(&lua, "small", image::GrayImage::new(1, 1))?;
@@ -262,31 +214,23 @@ mod tests {
         drop(items);
         assert!(weak.upgrade().is_none());
 
-        // 跨标签也按原图累计，超限时不泄露输入；失败后下一份快照有独立预算。
+        // 单个头像的原图已经占满旧的整页额度，其他子页仍可显示图片和二维码。
         let root = lua
             .load(
                 r#"
                 local p = ...
                 return p.page{tabs={
-                    {id='a',title='A',children={p.image{bytes=small,alt='图'}}},
-                    {id='b',title='B',children={p.avatar{bytes=large,alt='private'}}}
+                    {id='a',title='A',children={p.image{bytes=small},p.qrcode{value='a'},p.image{bytes=large}}},
+                    {id='b',title='B',children={p.avatar{bytes=large}}}
                 }}
                 "#,
             )
             .call(constructors(&lua)?)?;
-        let error = snapshot(root, None, &Default::default())
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(error.contains("16777216") && !error.contains("private"));
-        assert!(
-            nodes(
-                &lua,
-                "p.qrcode{value='a',alt='码'},p.image{bytes=large,alt='图'}"
-            )
-            .is_err()
-        );
-        assert!(nodes(&lua, "p.image{bytes=small,alt='图'}").is_ok());
+        let page = snapshot(root, None, &Default::default())?.0;
+        assert_eq!(page.tabs.len(), 2);
+        assert!(matches!(&page.tabs[0].children[1], Node::QrCode(qr) if qr.alt == "二维码"));
+        assert!(matches!(&page.tabs[0].children[2], Node::Image(image)
+            if image.source.natural == (4096, 4096) && (image.source.width, image.source.height) == (600, 600)));
         Ok(())
     }
 
@@ -371,21 +315,27 @@ mod tests {
     }
 
     #[test]
+    fn qr_payload_and_description_are_not_truncated() -> Result<()> {
+        let lua = Lua::new();
+        let items = nodes(
+            &lua,
+            "p.qrcode{value=string.rep('中',200),alt=string.rep('用途\\n',200)}",
+        )?;
+        assert!(matches!(&items[0], Node::QrCode(qr) if qr.alt == "用途\n".repeat(200)));
+        Ok(())
+    }
+
+    #[test]
     fn malformed_or_oversized_media_never_echo_inputs() {
         let lua = Lua::new();
         for spec in [
             "p.image{bytes='private',alt='图'}",
-            "p.avatar{bytes=string.rep('x',8388609),alt='private'}",
             "p.avatar{bytes=123,alt='private'}",
-            "p.qrcode{value='private'}",
-            "p.qrcode{value='private',alt=' '}",
-            "p.qrcode{value='private',alt='x\\0y'}",
             "p.qrcode{value='private',alt=1}",
-            "p.qrcode{value='private',alt=string.rep('a',1025)}",
             "p.qrcode{value=123,alt='private'}",
-            "p.qrcode{value='  ',alt='private'}",
+            "p.qrcode{value='',alt='private'}",
             "p.qrcode{value='private\\255',alt='码'}",
-            "p.qrcode{value=string.rep('中',171),alt='private'}",
+            "p.qrcode{value=string.rep('中',1000),alt='private'}",
         ] {
             let err = nodes(&lua, spec).unwrap_err();
             assert!(!err.to_string().contains("private"));

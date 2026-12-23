@@ -133,6 +133,20 @@ pub fn setting(
     description: Option<&str>,
     control: impl IntoElement,
 ) -> Div {
+    setting_row(
+        label.into(),
+        description
+            .filter(|d| !d.is_empty())
+            .map(|d| caption(c, d.to_owned())),
+        control,
+    )
+}
+
+pub fn setting_row(
+    label: impl IntoElement,
+    description: Option<impl IntoElement>,
+    control: impl IntoElement,
+) -> Div {
     row()
         .w_full()
         .min_h(field::ROW_MIN_HEIGHT)
@@ -146,10 +160,8 @@ pub fn setting(
                 .gap(space::XXS)
                 .flex_1()
                 .min_w(field::LABEL_MIN)
-                .child(label.into())
-                .when_some(description.filter(|d| !d.is_empty()), |el, d| {
-                    el.child(caption(c, d.to_owned()))
-                }),
+                .child(label)
+                .children(description),
         )
         .child(control)
 }

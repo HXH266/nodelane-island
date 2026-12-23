@@ -7,8 +7,8 @@ use island_core::{
     arbiter::PluginPolicy,
     prefs::{
         ActionId, ChannelMeta, Number, NumericConstraints, PluginHealth, PluginIcon, PrefsInput,
-        PrefsNode, PrefsPage, PrefsTone, PreviewResponse, SettingSpec, SettingType, SettingValue,
-        SettingsSchema, Subpage, Subview, SummaryMetric,
+        PrefsNode, PrefsPage, PrefsTextStyle, PrefsTone, PreviewResponse, SettingSpec, SettingType,
+        SettingValue, SettingsSchema, Subpage, Subview, SummaryMetric,
         store::{Action, Item, Screenshot, Source, Status},
         window::{
             Activity, AppUpdate, ChannelEdit, Installer, MonitorInfo, Plugin, Session, Shortcut,
@@ -43,6 +43,7 @@ fn form_grid(values: &[u8], disabled: bool) -> PrefsNode {
     let children = values
         .iter()
         .map(|&value| PrefsNode::With {
+            style: Default::default(),
             id: Some(value.to_string()),
             disabled: false,
             node: Box::new(PrefsNode::Input {
@@ -74,6 +75,7 @@ fn form_grid(values: &[u8], disabled: bool) -> PrefsNode {
         };
     }
     PrefsNode::With {
+        style: Default::default(),
         id: Some("group".into()),
         disabled,
         node: Box::new(node),
@@ -112,6 +114,7 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
                             actions: vec![],
                             children: vec![
                                 PrefsNode::SummaryStrip(vec![SummaryMetric {
+                                    style: Default::default(),
                                     label: "今日专注".into(),
                                     value: "75 分钟".into(),
                                     sub: Some("已完成 3 轮".into()),
@@ -172,6 +175,54 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
                     session.error = Some("取消失败".into());
                 }
                 ActionId::Named(id) if id == "redraw" => session.error = None,
+                ActionId::Named(id) if id == "markdown" => {
+                    page.tabs[0].children.truncate(3);
+                    page.tabs[0].children[1] = PrefsNode::Card {
+                        title: None,
+                        gap: island_core::prefs::PrefsGap::Md,
+                        children: vec![
+                            PrefsNode::With {
+                                id: None, disabled: false,
+                                style: PrefsTextStyle {
+                                    font: Some("Microsoft YaHei UI".into()),
+                                    font_size: Some(16.),
+                                    selectable: None,
+                                },
+                                node: Box::new(PrefsNode::Markdown("### 开始专注\n\n每轮专注 **25 分钟**，结束后休息 *5 分钟*。\n\n- 按 `Ctrl + Alt + F` 开始计时\n- 点击计时器可以暂停或继续".into())),
+                            },
+                            PrefsNode::Markdown("> 修改计划名称后，新名称会在下一轮生效。".into()),
+                        ],
+                    };
+                    page.tabs[0].children.push(PrefsNode::Input {
+                        label: Some("提示音".into()),
+                        field: PrefsInput::FilePicker {
+                            value: r"C:\Users\Island\Music\Focus\Sounds\专注计划\轻柔钢琴\结束提示音.wav".into(),
+                            placeholder: None,
+                        },
+                        on_change: ActionId::Named("sound".into()),
+                    });
+                }
+                ActionId::Named(id) if id == "code" => {
+                    page.tabs[0].children = vec![PrefsNode::With {
+                        id: None, disabled: false,
+                        style: PrefsTextStyle {selectable: Some(false), ..Default::default()},
+                        node: Box::new(PrefsNode::Card {
+                            title: Some("专注计划配置".into()),
+                            gap: island_core::prefs::PrefsGap::Md,
+                            children: vec![
+                                PrefsNode::With {
+                                    id: None, disabled: false,
+                                    style: PrefsTextStyle {font: Some("monospace".into()), font_size: Some(16.), selectable: Some(true)},
+                                    node: Box::new(PrefsNode::Table {
+                                        columns: vec!["Key".into(), "Value".into()],
+                                        rows: vec![vec!["focus_minutes".into(), "25".into()], vec!["break_minutes".into(), "05".into()]],
+                                    }),
+                                },
+                                PrefsNode::Markdown("示例：修改 `focus_minutes` 后保存。\n\n```lua\nlocal plan = {\n    focus_minutes = 25,\n    break_minutes = 5,\n}\n```".into()),
+                            ],
+                        }),
+                    }];
+                }
                 ActionId::Named(id) if id == "filter" => {
                     use island_core::prefs::{ActionStyle, PrefsAxis, PrefsGap, SymbolId};
                     let input = PrefsNode::Input {
@@ -242,6 +293,7 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
                     page.tabs[0].children.clear();
                     let input = page.tabs[1].children.pop().unwrap();
                     page.tabs[1].children.push(PrefsNode::With {
+                        style: Default::default(),
                         id: None,
                         disabled: true,
                         node: Box::new(input),
@@ -253,6 +305,7 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
                         title: "编辑".into(),
                         on_close: ActionId::Inline(1),
                         children: vec![PrefsNode::With {
+                            style: Default::default(),
                             id: Some("notes".into()),
                             disabled: false,
                             node: Box::new(PrefsNode::Input {

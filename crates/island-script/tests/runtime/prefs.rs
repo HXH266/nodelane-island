@@ -1119,9 +1119,9 @@ fn invalid_trees_report_inline_errors_and_recover_on_the_same_vm() {
     };
     assert!(bounds.min.is_none() && bounds.max.is_none());
     for (name, reason) in [
-        ("tabs", "1 to 3"),
+        ("tabs", "at least one tab"),
         ("duplicate", "duplicate id"),
-        ("summary", "2 to 4"),
+        ("summary", "at least one metric"),
         ("range", "low <= high"),
         ("cycle", "cyclic"),
         ("nested", "nested"),
@@ -1142,7 +1142,7 @@ fn invalid_trees_report_inline_errors_and_recover_on_the_same_vm() {
     let HostCommand::Alert(banner) = next(&host) else {
         panic!()
     };
-    assert!(text(&banner.views.expanded.center).contains("1 to 3"));
+    assert!(text(&banner.views.expanded.center).contains("at least one tab"));
     host.unload(PLUGIN);
 }
 

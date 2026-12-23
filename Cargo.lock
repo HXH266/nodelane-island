@@ -2662,6 +2662,7 @@ dependencies = [
  "curl",
  "image",
  "island-core",
+ "markdown",
  "mlua",
  "qrcodegen",
  "regex",

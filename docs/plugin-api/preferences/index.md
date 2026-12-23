@@ -4,7 +4,7 @@
 
 - [表单 SDK](forms.md) — 草稿、向导、账号、授权、规则和设备。
 - [自定义页面](session.md) — 挂载、动作、刷新和关闭。
-- [构件速查](components.md) — 布局、输入、图表、列表和对话框。
+- [构件速查](components.md) — 布局、[Markdown 和文本复制](components.md#markdown-和文本复制)、输入、图表、列表和对话框。
 - [保存与凭据](storage.md) — 多项提交、删除撤销、秘密值的读写。
 
 ## 从岛上打开设置

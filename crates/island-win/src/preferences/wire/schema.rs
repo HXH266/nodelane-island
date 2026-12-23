@@ -477,12 +477,22 @@ record!(PrefsActionEvent, id, payload);
 variants!(PrefsTone, Neutral, Accent, Positive, Warning, Destructive);
 variants!(ActionStyle, Primary, Secondary, Subtle, Destructive);
 record!(Action, id, label, icon, style, loading, disabled, on_click);
-record!(Badge, text, tone, icon);
-record!(SummaryMetric, label, value, sub, tone, icon);
-record!(Meter, value, max, text, sub, tone, markers);
-record!(Empty, icon, title, description, primary_action, quick_picks);
+record!(PrefsTextStyle, font, font_size, selectable);
+record!(Badge, text, tone, icon, style);
+record!(SummaryMetric, label, value, sub, tone, icon, style);
+record!(Meter, value, max, text, sub, tone, markers, style);
+record!(
+    Empty,
+    icon,
+    title,
+    description,
+    primary_action,
+    quick_picks,
+    style
+);
 record!(
     EntityItem,
+    style,
     id,
     disabled,
     icon,
@@ -497,7 +507,7 @@ record!(
     on_delete,
     quick_actions
 );
-record!(PrefsTemplate, id, title, description, icon);
+record!(PrefsTemplate, id, title, description, icon, style);
 variants!(PrefsAxis, Vertical, Horizontal);
 variants!(PrefsGap, Xs, Sm, Md, Lg);
 record!(PrefsImage, source, alt);
@@ -505,7 +515,12 @@ variants!(PrefsChartKind, Sparkline, Line, Bar);
 record!(PrefsChart, kind, label, values, labels, unit, tone);
 variants!(
     PrefsNode,
-    With { id, disabled, node },
+    With {
+        id,
+        disabled,
+        style,
+        node
+    },
     Stack {
         axis,
         gap,
@@ -594,7 +609,9 @@ variants!(
         label,
         field,
         on_change
-    }
+    },
+    Markdown(text),
+    Text(text)
 );
 record!(NumberBounds, min, max, step, unit);
 variants!(PrefsTag, String(v), Integer(v), Float(v));

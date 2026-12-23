@@ -194,7 +194,24 @@ fn symbol(id: SymbolId) -> Div {
     icon(id.glyph().to_string())
 }
 
-fn badge(c: Colors, badge: &Badge) -> Div {
+fn markdown(id: u64, text: Arc<str>, display: &DisplayText) -> Div {
+    // 只排版文档。外链和媒体仍走 p.link、p.image 的验证与加载路径。
+    let document = gpui_base::TextView::markdown(("markdown", id), text)
+        .markdown_raw_html(false)
+        .link(|_, _| None)
+        .image_source(|_| {
+            ImageSource::from(|_: &mut Window, _: &mut App| {
+                Some(Err(ImageCacheError::Asset("请使用 p.image".into())))
+            })
+        })
+        .selectable(display.selectable)
+        .text_size(typography::BODY)
+        .line_height(relative(typography::BODY_LINE / typography::BODY))
+        .map(|view| display.apply(view));
+    column().flex_shrink_0().child(document)
+}
+
+fn badge(c: Colors, id: u64, badge: &Badge, display: &DisplayText) -> Div {
     let ink = c.tone(badge.tone);
     row()
         .max_w_full()
@@ -205,10 +222,16 @@ fn badge(c: Colors, badge: &Badge) -> Div {
         .bg(tint(ink))
         .text_color(ink)
         .children(badge.icon.map(symbol))
-        .child(caption(c, badge.text.clone()).text_color(ink))
+        .child(
+            display
+                .with(&badge.style)
+                .caption(c, ("badge", id), badge.text.clone())
+                .text_color(ink),
+        )
 }
 
-fn meter(c: Colors, id: u64, m: &Meter) -> Div {
+fn meter(c: Colors, id: u64, m: &Meter, display: &DisplayText) -> Div {
+    let display = display.with(&m.style);
     let ink = c.tone(m.tone);
     let text = m
         .text
@@ -224,8 +247,12 @@ fn meter(c: Colors, id: u64, m: &Meter) -> Div {
             row()
                 .flex_wrap()
                 .justify_between()
-                .child(caption(c, text).text_color(ink))
-                .children(m.sub.clone().map(|s| caption(c, s))),
+                .child(display.caption(c, ("meter", id), text).text_color(ink))
+                .children(
+                    m.sub
+                        .clone()
+                        .map(|s| display.caption(c, ("meter-sub", id), s)),
+                ),
         )
         .child(
             div()
@@ -285,11 +312,19 @@ impl Panel {
         let c = self.colors;
         let mut body = column().gap(space::LG).whitespace_normal();
         if let Some(draft) = draft {
-            body = body.child(row().child(heading(draft.title.clone()).flex_1()).child(
-                button(key((scope, "cancel")), "取消").on_click(cx.listener(|p, _, w, cx| {
-                    p.cancel_draft(w, cx);
-                })),
-            ));
+            body = body.child(
+                row()
+                    .child(
+                        DisplayText::default()
+                            .heading(("draft", scope), draft.title.clone())
+                            .flex_1(),
+                    )
+                    .child(button(key((scope, "cancel")), "取消").on_click(cx.listener(
+                        |p, _, w, cx| {
+                            p.cancel_draft(w, cx);
+                        },
+                    ))),
+            );
         }
         if self.fields.confirm {
             body = body.child(info_bar(
@@ -304,6 +339,7 @@ impl Panel {
             window,
             cx,
             disabled: false,
+            display: DisplayText::default(),
             in_card: false,
             width,
         };
@@ -487,7 +523,7 @@ impl Form<'_, '_> {
                 let body = self
                     .surface()
                     .gap(spacing(*gap))
-                    .children(title.clone().map(heading));
+                    .children(title.clone().map(|s| self.display.heading(("card", id), s)));
                 if !self.in_card {
                     self.width -= (space::CARD_X + stroke::LINE) * 2.;
                     self.in_card = true;
@@ -511,7 +547,7 @@ impl Form<'_, '_> {
                         validation_error,
                     } = field
                 {
-                    let mut form = self.nested(n.disabled());
+                    let mut form = self.child(n);
                     let b = form.bind(session, id, on_change);
                     let value = match form.panel.fields.pending(&b) {
                         Some(Value::String(s)) => s,
@@ -520,9 +556,11 @@ impl Form<'_, '_> {
                     let c = form.panel.colors;
                     let label = input_label(content);
                     let hint = placeholder.as_deref().unwrap_or(label);
-                    let error = validation_error
-                        .as_ref()
-                        .map(|e| caption(c, e.clone()).text_color(c.danger));
+                    let error = validation_error.as_ref().map(|e| {
+                        form.display
+                            .caption(c, ("validation", id), e.clone())
+                            .text_color(c.danger)
+                    });
                     form.edit(&b, Entry::Text, label, value.clone(), hint)
                         .children(error)
                 } else {
@@ -552,7 +590,7 @@ impl Form<'_, '_> {
         let c = self.panel.colors;
         let in_card = self.in_card;
         // 子树独占排版上下文；剥离元数据不增加递归深度，叶子控件的临时值也不占用祖先栈帧。
-        let mut form = self.nested(node.disabled());
+        let mut form = self.child(node);
         let node = node.content();
         match node {
             Node::Stack { .. } | Node::Grid { .. } | Node::Card { .. } => {
@@ -561,8 +599,11 @@ impl Form<'_, '_> {
             Node::Divider => divider(c),
             Node::Tree { title, children } => {
                 let (open, button) = form.disclosure(id, title, true);
-                let branch =
-                    column().child(row().child(button).child(heading(title.clone()).flex_1()));
+                let branch = column().child(
+                    row()
+                        .child(button)
+                        .child(form.display.heading(("tree", id), title.clone()).flex_1()),
+                );
                 if !open {
                     return branch;
                 }
@@ -587,9 +628,12 @@ impl Form<'_, '_> {
                 actions,
                 children,
             } => {
-                let mut head = row()
-                    .flex_wrap()
-                    .child(heading(title.clone()).flex_1().min_w(field::HEADING_MIN));
+                let mut head = row().flex_wrap().child(
+                    form.display
+                        .heading(("heading", id), title.clone())
+                        .flex_1()
+                        .min_w(field::HEADING_MIN),
+                );
                 if *collapsible {
                     let (open, button) = form.disclosure(id, title, true);
                     head = head.child(button);
@@ -602,7 +646,11 @@ impl Form<'_, '_> {
                 }
                 column()
                     .child(head)
-                    .children(description.clone().map(|s| caption(c, s)))
+                    .children(
+                        description
+                            .clone()
+                            .map(|s| form.display.caption(c, ("section", id), s)),
+                    )
                     .child(form.compose(session, id, children))
             }
             Node::Row {
@@ -621,8 +669,8 @@ impl Form<'_, '_> {
                     form.width -= space::CARD_X * 2.;
                     form.in_card = true;
                 }
-                let mut control = match tail.map(Node::content) {
-                    Some(n) => form.trailing(session, child, n, title),
+                let mut control = match tail {
+                    Some(n) => form.child(n).trailing(session, child, n.content(), title),
                     None => Control::inline(row()),
                 };
                 control.trailing = row()
@@ -630,9 +678,13 @@ impl Form<'_, '_> {
                     .flex_wrap()
                     .justify_end()
                     .when(*modified, |el| {
-                        el.child(caption(c, "已修改").text_color(c.accent))
+                        el.child(
+                            form.display
+                                .caption(c, ("modified", id), "已修改")
+                                .text_color(c.accent),
+                        )
                     })
-                    .children(mark.as_ref().map(|b| badge(c, b)))
+                    .children(mark.as_ref().map(|b| badge(c, id, b, &form.display)))
                     .child(control.trailing);
                 let reset = on_reset
                     .as_ref()
@@ -641,7 +693,7 @@ impl Form<'_, '_> {
                         let b = form.bind(session, child, a);
                         form.reset(b, title)
                     });
-                let field = control.row(c, title, description.as_deref(), reset, in_card);
+                let field = control.row(&form, id, title, description.as_deref(), reset, in_card);
                 if let Some(icon) = icon {
                     row()
                         .when(!in_card, |r| r.gap_0().pl(space::CARD_X))
@@ -667,6 +719,10 @@ impl Form<'_, '_> {
             | Node::Section { .. }
             | Node::Row { .. }
             | Node::Tree { .. } => unreachable!("已在上层排版"),
+            Node::Markdown(text) => markdown(id, text.clone(), &self.display),
+            Node::Text(text) => column()
+                .flex_shrink_0()
+                .child(self.display.body(("text", id), text.clone())),
             Node::Link { label, url } => self.link(id, label, url),
             Node::ActionGroup(actions) => self.actions(session, id, actions),
             Node::Menu { label, actions } => self.popup(session, id, label, actions, None),
@@ -683,7 +739,7 @@ impl Form<'_, '_> {
                     self.reset(b, label)
                 });
                 self.trailing(session, id, node, label)
-                    .row(c, label, None, reset, in_card)
+                    .row(self, id, label, None, reset, in_card)
             }
             // 草稿里的所有更改都须经过显式保存，包括嵌套行中的字段。
             Node::ManagedSetting { .. } | Node::ManagedSettingsSection { .. }
@@ -716,11 +772,17 @@ impl Form<'_, '_> {
                         plugin.schema.iter().map(|(name, _)| self.managed(id, name)),
                     )
                 };
-                column().children(title.clone().map(heading)).child(block)
+                column()
+                    .children(
+                        title
+                            .clone()
+                            .map(|s| self.display.heading(("settings", id), s)),
+                    )
+                    .child(block)
             }
             Node::Action(a) => row().child(self.action(session, id, a)),
-            Node::Badge(b) => row().child(badge(c, b)),
-            Node::Meter(m) => self.surface().child(meter(c, id, m)),
+            Node::Badge(b) => row().child(badge(c, id, b, &self.display)),
+            Node::Meter(m) => self.surface().child(meter(c, id, m, &self.display)),
             Node::Chart(chart) => self.chart(id, chart),
             Node::Table { columns, rows } => {
                 // 窄列按记录堆叠，保留每个值的列名，避免横向滚动隐藏操作。
@@ -730,34 +792,43 @@ impl Form<'_, '_> {
                     self.width - (space::CARD_X + stroke::LINE) * 2.
                 };
                 let compact = width < (field::METRIC_MIN + space::SM) * columns.len();
-                let line = |cells: &[String], header: bool| {
+                let line = |cells: &[String], index: usize| {
+                    let header = index == 0;
                     let body = if compact {
                         column().gap(space::XS)
                     } else {
                         row().items_start()
                     };
-                    body.children(columns.iter().zip(cells).map(|(label, text)| {
-                        column()
-                            .when(!compact, |el| el.flex_1())
-                            .gap_0()
-                            .when(compact && !header, |el| el.child(caption(c, label.clone())))
-                            .child(
-                                div()
-                                    .whitespace_normal()
-                                    .when(header, |d| d.font_weight(typography::EMPHASIS))
-                                    .child(text.clone()),
-                            )
-                    }))
+                    body.children(columns.iter().zip(cells).enumerate().map(
+                        |(col, (label, text))| {
+                            column()
+                                .when(!compact, |el| el.flex_1())
+                                .gap_0()
+                                .when(compact && !header, |el| {
+                                    el.child(self.display.caption(
+                                        c,
+                                        key(("column", id, index, col)),
+                                        label.clone(),
+                                    ))
+                                })
+                                .child(
+                                    self.display
+                                        .body(key((id, index, col)), text.clone())
+                                        .whitespace_normal()
+                                        .when(header, |d| d.font_weight(typography::EMPHASIS)),
+                                )
+                        },
+                    ))
                 };
                 let mut table = self.surface();
                 if !compact || rows.is_empty() {
-                    table = table.child(line(columns, true));
+                    table = table.child(line(columns, 0));
                 }
                 for (i, cells) in rows.iter().enumerate() {
                     if !compact || i > 0 {
                         table = table.child(divider(c));
                     }
-                    table = table.child(line(cells, false));
+                    table = table.child(line(cells, i + 1));
                 }
                 table
             }
@@ -766,18 +837,24 @@ impl Form<'_, '_> {
                 .flex_row()
                 .flex_wrap()
                 .items_start()
-                .children(metrics.iter().map(|m| {
+                .children(metrics.iter().enumerate().map(|(i, m)| {
+                    let display = self.display.with(&m.style);
+                    let id = key((id, i));
                     column()
                         .flex_1()
                         .min_w(field::METRIC_MIN)
                         .gap(field::METRIC_GAP)
+                        .child(row().children(m.icon.map(symbol)).child(display.caption(
+                            c,
+                            ("metric", id),
+                            m.label.clone(),
+                        )))
                         .child(
-                            row()
-                                .children(m.icon.map(symbol))
-                                .child(caption(c, m.label.clone())),
+                            display
+                                .heading(("value", id), m.value.clone())
+                                .text_color(c.tone(m.tone)),
                         )
-                        .child(heading(m.value.clone()).text_color(c.tone(m.tone)))
-                        .children(m.sub.clone().map(|s| caption(c, s)))
+                        .children(m.sub.clone().map(|s| display.caption(c, ("sub", id), s)))
                 })),
             Node::Callout {
                 tone,
@@ -795,9 +872,17 @@ impl Form<'_, '_> {
                     Some(s) => format!("{title}\n{s}"),
                     None => title.clone(),
                 };
-                // InfoBar 按调用点标识播报节点；同页多条反馈各自需要独立的父级。
+                let text = SharedString::from(text);
+                let content = self.display.selectable.then(|| {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(gpui_base::SelectableText::new("message", text.clone()))
+                });
+                // InfoBar 为自绘文字提供读屏播报；同页多条反馈各自需要独立的父级。
                 div().child(
-                    info_bar(c, severity, text)
+                    self.display
+                        .apply(info_bar_content(c, severity, text, content))
                         .id(id)
                         .flex_wrap()
                         .children(action.as_ref().map(|a| self.action(session, id, a))),
@@ -809,7 +894,7 @@ impl Form<'_, '_> {
             }
             Node::Image(item) | Node::Avatar(item) | Node::QrCode(item) => {
                 let Some(frame) = self.panel.images.get(&item.source) else {
-                    return caption(c, item.alt.clone());
+                    return div().child(self.display.caption(c, ("alt", id), item.alt.clone()));
                 };
                 let image = img(frame.clone()).object_fit(ObjectFit::Contain);
                 let image = match node {
@@ -905,15 +990,22 @@ impl Form<'_, '_> {
                         Some(Value::String(item.id.clone())),
                         None,
                     );
+                    let display = self.display.with(&item.style);
                     row()
                         .gap_0()
                         .when_some(item.icon, |el, s| {
                             el.when(!in_card, |r| r.pl(space::CARD_X)).child(symbol(s))
                         })
                         .child(
-                            setting(c, item.title.clone(), item.description.as_deref(), select)
-                                .when(in_card, |r| r.p_0().min_h(control::HEIGHT))
-                                .flex_1(),
+                            setting_row(
+                                display.body(("template", id), item.title.clone()),
+                                item.description
+                                    .clone()
+                                    .map(|s| display.caption(c, ("template-sub", id), s)),
+                                select,
+                            )
+                            .when(in_card, |r| r.p_0().min_h(control::HEIGHT))
+                            .flex_1(),
                         )
                 }),
             ),
@@ -974,9 +1066,11 @@ impl Form<'_, '_> {
                     true,
                 )
             }
-            Node::Meter(m) => {
-                Control::inline(meter(self.panel.colors, id, m).w(field::METER).max_w_full())
-            }
+            Node::Meter(m) => Control::inline(
+                meter(self.panel.colors, id, m, &self.display)
+                    .w(field::METER)
+                    .max_w_full(),
+            ),
             Node::Action(_) | Node::Badge(_) => Control::inline(self.node(session, id, node)),
             _ => Control {
                 trailing: row(),
@@ -987,6 +1081,7 @@ impl Form<'_, '_> {
 
     fn empty_state(&mut self, session: &Session, id: u64, empty: &EmptyState) -> Div {
         let c = self.panel.colors;
+        let display = self.display.with(&empty.style);
         let mut buttons = row().flex_wrap().justify_center();
         if let Some(a) = &empty.primary_action {
             buttons = buttons.child(self.action(session, key((id, "primary")), a));
@@ -1002,8 +1097,12 @@ impl Form<'_, '_> {
                     .map(typography::card_empty_icon)
                     .text_color(c.secondary),
             )
-            .child(heading(empty.title.clone()))
-            .child(caption(c, empty.description.clone()).text_center())
+            .child(display.heading(("empty", id), empty.title.clone()))
+            .child(
+                display
+                    .caption(c, ("empty-sub", id), empty.description.clone())
+                    .text_center(),
+            )
             .child(buttons)
     }
 
@@ -1016,6 +1115,7 @@ impl Form<'_, '_> {
     ) -> Div {
         let c = self.panel.colors;
         let title = &item.title;
+        let display = self.display.with(&item.style);
         let mut actions = self.actions(session, id, &item.quick_actions);
         if let Some(a) = &item.on_edit {
             let b = self.bind(session, key((id, "edit")), a);
@@ -1047,18 +1147,26 @@ impl Form<'_, '_> {
         let title = row()
             .flex_wrap()
             .child(
-                div()
-                    .min_w_0()
-                    .child(title.clone())
+                display
+                    .body(("entity", id), title.clone())
                     .text_color(c.tone(item.status_tone)),
             )
-            .children(item.badges.iter().map(|b| badge(c, b)));
+            .children(
+                item.badges
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| badge(c, key((id, i)), b, &display)),
+            );
         let label = column()
             .gap(space::XXS)
             .flex_1()
             .min_w(field::LABEL_MIN)
             .child(title)
-            .children(item.subtitle.clone().map(|s| caption(c, s)));
+            .children(
+                item.subtitle
+                    .clone()
+                    .map(|s| display.caption(c, ("subtitle", id), s)),
+            );
         column()
             .when(!self.in_card, |r| r.px(space::CARD_X).py(space::CARD_Y))
             .flex_shrink_0()
@@ -1072,7 +1180,11 @@ impl Form<'_, '_> {
                     .child(label)
                     .child(actions),
             )
-            .children(item.meter.as_ref().map(|m| meter(c, key((id, "meter")), m)))
+            .children(
+                item.meter
+                    .as_ref()
+                    .map(|m| meter(c, key((id, "meter")), m, &display)),
+            )
     }
 }
 
@@ -1110,11 +1222,81 @@ fn input_label(node: &Node) -> &str {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActionId, Arc, Edit, Entry, Fields, InputEvent, Node, PrefsInput, PrefsPage, Scale,
-        Session, Snapshot, Source, Value, child_ids, grid_columns, layout, space,
+        ActionId, Arc, DisplayText, Edit, Entry, Fields, InputEvent, Node, PrefsInput, PrefsPage,
+        PrefsTextStyle, Scale, Session, Snapshot, Source, Value, child_ids, grid_columns, layout,
+        space,
     };
     use gpui::{AppContext as _, Empty, Subscription, TestAppContext};
     use island_core::prefs::NumberBounds;
+
+    #[gpui::test]
+    fn copy_uses_rendered_text_only(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton, Window, point, prelude::*, px};
+
+        struct Guide(gpui::FocusHandle);
+        impl Render for Guide {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let display = DisplayText::default();
+                let locked = display.with(&PrefsTextStyle {
+                    font: Some("monospace".into()),
+                    font_size: Some(16.),
+                    selectable: Some(false),
+                });
+                let enabled = locked.with(&PrefsTextStyle {
+                    selectable: Some(true),
+                    ..Default::default()
+                });
+                assert_eq!(enabled.font.as_deref(), Some(super::typography::FONTS.mono));
+                assert_eq!(enabled.size, Some(px(16.)));
+                super::column()
+                    // 与 Panel 一样，普通文字由页面持有键盘焦点。
+                    .track_focus(&self.0)
+                    .capture_action(super::copy_selection)
+                    .gap_0()
+                    .child(display.body("value", "  计划 A  ").line_height(px(32.)))
+                    .child(locked.body("locked", "不可选").line_height(px(32.)))
+                    .child(enabled.body("code", "  x = 42").line_height(px(32.)))
+                    .child(super::div().h(px(32.)).child(super::markdown(
+                        2,
+                        "**不可选**".into(),
+                        &locked,
+                    )))
+                    .child(super::markdown(
+                        1,
+                        "**专注** `25` [分钟](file:///local)".into(),
+                        &enabled,
+                    ))
+            }
+        }
+
+        // 只操作 GPUI 测试平台的剪贴板，私有桌面仍与用户共享系统剪贴板。
+        cx.update(gpui_component::init);
+        let (_, cx) = cx.add_window_view(|w, cx| {
+            gpui_component::Root::new(cx.new(|cx| Guide(cx.focus_handle())), w, cx)
+        });
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+        // 禁用选区后拖选、复制都不能改变剪贴板。
+        for (y, expected) in [
+            (12., "  计划 A  "),
+            (44., "  计划 A  "),
+            (76., "  x = 42"),
+            (108., "  x = 42"),
+            (140., "专注 25 分钟"),
+        ] {
+            let start = point(px(1.), px(y));
+            let end = point(px(240.), px(y));
+            cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+            cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+            cx.simulate_keystrokes("ctrl-c");
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+    }
 
     fn page() -> Arc<PrefsPage> {
         Arc::new(PrefsPage {
@@ -1148,6 +1330,7 @@ mod tests {
     fn named_fields_survive_reordering_and_conditional_siblings_without_sharing_edits() {
         let (a, b) = (page(), page());
         let text = |id: &str, label: &str, action: &str| Node::With {
+            style: Default::default(),
             id: Some(id.into()),
             disabled: false,
             node: Box::new(Node::Input {
@@ -1448,6 +1631,7 @@ mod tests {
         assert!(!duplicates.contains(&keys(&b, 1)[0]));
         assert_ne!(keys(&a, 1), keys(&b, 1));
         let keyed = Node::With {
+            style: Default::default(),
             id: Some("token".into()),
             disabled: false,
             node: Box::new(secret()),

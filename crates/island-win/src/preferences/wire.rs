@@ -45,6 +45,7 @@ const CURRENT: u32 = 1 << 31;
 #[derive(Default)]
 pub(super) struct Output {
     data: Vec<u8>,
+    overflow: bool,
     previous: Sent,
     next: Sent,
     preview_bytes: usize,
@@ -52,6 +53,17 @@ pub(super) struct Output {
 }
 
 impl Output {
+    fn encode(&mut self, value: &impl Wire) {
+        self.data.clear();
+        self.overflow = false;
+        self.preview_bytes = 0;
+        // 整份预览共用一个时刻，图片编码耗时不会让同一时钟的多个读数错开。
+        self.sample_time = island_core::clock::epoch().elapsed();
+        self.next.ids.clear();
+        self.next.entries.clear();
+        value.put(self);
+    }
+
     fn send(
         &mut self,
         pipe: &mut impl Write,
@@ -59,14 +71,12 @@ impl Output {
         limit: usize,
         keep: bool,
     ) -> io::Result<()> {
-        self.data.clear();
-        self.preview_bytes = 0;
-        // 整份预览共用一个时刻，图片编码耗时不会让同一时钟的多个读数错开。
-        self.sample_time = island_core::clock::epoch().elapsed();
-        self.next.ids.clear();
-        self.next.entries.clear();
-        value.put(self);
-        if self.data.len() > limit {
+        self.encode(value);
+        self.write(pipe, limit, keep)
+    }
+
+    fn write(&mut self, pipe: &mut impl Write, limit: usize, keep: bool) -> io::Result<()> {
+        if self.overflow || self.data.len() > limit {
             return Err(INVALID.into());
         }
         pipe.write_all(&(self.data.len() as u32).to_le_bytes())?;
@@ -84,7 +94,28 @@ impl Output {
     }
 
     pub(super) fn down(&mut self, pipe: &mut impl Write, value: &Down) -> io::Result<()> {
-        self.send(pipe, value, MAX_SNAPSHOT, matches!(value, Down::Data(_)))
+        self.down_limited(pipe, value, MAX_SNAPSHOT)
+    }
+
+    fn down_limited(
+        &mut self,
+        pipe: &mut impl Write,
+        value: &Down,
+        limit: usize,
+    ) -> io::Result<()> {
+        self.encode(value);
+        // 写入管道前才允许回退。重编整帧以丢弃未发送的对象索引，保留回执和其他设置。
+        if (self.overflow || self.data.len() > limit)
+            && let Down::Data(data) = value
+            && data.1.session.as_ref().is_some_and(|s| s.page.is_some())
+        {
+            let mut data = data.clone();
+            let session = data.1.session.as_mut().expect("快照包含插件页面");
+            session.page = None;
+            session.error = Some("插件设置页过大，请减少单页内容或图片。".into());
+            self.encode(&Down::Data(data));
+        }
+        self.write(pipe, limit, matches!(value, Down::Data(_)))
     }
 
     fn shared<T: ?Sized + 'static>(&mut self, value: &Arc<T>, write: impl FnOnce(&mut Self)) {
@@ -384,6 +415,11 @@ impl<T: Wire + Ord> Wire for BTreeSet<T> {
 }
 
 fn put_bytes(out: &mut Output, bytes: &[u8]) {
+    // 不为超出管道容量的帧追加大块像素或正文。
+    if out.overflow || bytes.len() > MAX_SNAPSHOT.saturating_sub(out.data.len()) {
+        out.overflow = true;
+        return;
+    }
     (bytes.len() as u32).put(out);
     out.data.extend_from_slice(bytes);
 }
@@ -575,6 +611,61 @@ mod tests {
     }
 
     #[test]
+    fn oversized_page_reports_inline_and_the_next_snapshot_recovers() -> io::Result<()> {
+        use island_core::prefs::{PrefsImage, PrefsNode, Subpage};
+        use island_core::view::DecodedImage;
+        let mut out = Output::default();
+        let mut inbox = Inbox::default();
+        let mut snapshot = Snapshot::default();
+        let page = Arc::new(PrefsPage {
+            tabs: vec![Subpage {
+                id: "test".into(),
+                title: "图".into(),
+                actions: vec![],
+                children: vec![PrefsNode::Image(PrefsImage {
+                    alt: "图".into(),
+                    source: Arc::new(DecodedImage {
+                        natural: (64, 64),
+                        width: 64,
+                        height: 64,
+                        source_hash: 1,
+                        opaque: true,
+                        bgra: vec![255; 64 * 64 * 4].into_boxed_slice(),
+                    }),
+                })],
+            }],
+            subview: None,
+        });
+        snapshot.session = Some(Session {
+            id: 1,
+            plugin: "test".into(),
+            page: Some(page.clone()),
+            error: None,
+        });
+        // 缩小测试管道模拟超限，再发送同一页面，不能复用被丢弃帧中的图片序号。
+        for (seq, limit) in [(1, 4096), (2, MAX_SNAPSHOT), (3, MAX_SNAPSHOT)] {
+            let mut bytes = Vec::new();
+            out.down_limited(
+                &mut bytes,
+                &Down::Data(Box::new((seq, snapshot.clone()))),
+                limit,
+            )?;
+            let Down::Data(data) = inbox.down(&mut bytes.as_slice())? else {
+                panic!()
+            };
+            assert_eq!(data.0, seq);
+            let session = data.1.session.unwrap();
+            if seq == 1 {
+                assert!(session.page.is_none() && session.error.is_some());
+            } else {
+                assert_eq!(session.page.as_ref(), Some(&page));
+                assert!(session.error.is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn large_preview_keeps_its_aspect_and_shares_one_thumbnail() {
         use island_core::view::{DecodedImage, Image, ImageFit};
         let image = Image {
@@ -630,7 +721,7 @@ mod tests {
     fn refresh_keeps_page_and_preview_but_delivers_new_errors() {
         use island_core::{
             activity::ChannelId,
-            prefs::PreviewResponse,
+            prefs::{PrefsNode, PreviewResponse, Subpage},
             view::{CanvasOp, Color, Rect, TextStyle, View, ViewKind},
         };
         let mut preview = PreviewResponse {
@@ -660,7 +751,24 @@ mod tests {
                 plugin: "fixture".into(),
                 error: None,
                 page: Some(Arc::new(PrefsPage {
-                    tabs: vec![],
+                    tabs: vec![Subpage {
+                        id: "guide".into(),
+                        title: "说明".into(),
+                        actions: vec![],
+                        children: vec![
+                            PrefsNode::With {
+                                id: None,
+                                disabled: false,
+                                style: island_core::prefs::PrefsTextStyle {
+                                    font: Some("Microsoft YaHei UI".into()),
+                                    font_size: Some(15.5),
+                                    selectable: Some(false),
+                                },
+                                node: Box::new(PrefsNode::Markdown("**专注**\n\n计划".into())),
+                            },
+                            PrefsNode::Text("x = 1".into()),
+                        ],
+                    }],
                     subview: None,
                 })),
             }),
@@ -678,6 +786,10 @@ mod tests {
             (data.1.session.unwrap().page.unwrap(), data.1.error.unwrap())
         };
         let (page, error) = transfer(snapshot.clone());
+        assert_eq!(
+            Some(&page),
+            snapshot.session.as_ref().unwrap().page.as_ref()
+        );
         let (same, old) = transfer(snapshot.clone());
         assert!(Arc::ptr_eq(&page, &same) && Arc::ptr_eq(&error, &old));
         snapshot.error = Some("写入失败".into());

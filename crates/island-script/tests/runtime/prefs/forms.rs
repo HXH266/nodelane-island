@@ -26,9 +26,10 @@ fn dependent_fields_bind_only_while_visible() {
         local values = {mode = false}
         island.preferences { mount = f.page { tabs = {{ id="a",title="服务",children={
           f.bind { id="server", values=function() return values end,
-            fields={ f.toggle("mode","自定义"), f.text("url","地址",{visible_when={mode=true},required=true}) },
+            fields={ f.toggle("mode","自定义"), f.text("url","地址",{visible_when={mode=true},required=true,
+              font="monospace",font_size=16,selectable=false}) },
             on_change=function(k,v) values[k]=v end },
-          function() return p.row { title=values.url or "无" } end,
+          function() return p.markdown { text="**当前值**："..(values.url or "无") } end,
         }}}}}
     "#,
     );
@@ -53,7 +54,14 @@ fn dependent_fields_bind_only_while_visible() {
         "bind:server:text:url",
         Some(SettingValue::String("abc".into())),
     );
-    assert!(snapshot(edited).contains("abc"));
+    let PrefsNode::Stack { children, .. } = edited.tabs[0].children[0].content() else {
+        panic!()
+    };
+    assert!(children.iter().any(|node|
+        matches!(node, PrefsNode::With { style, .. } if style.font.as_deref() == Some("monospace")
+            && style.font_size == Some(16.) && style.selectable == Some(false))));
+    assert!(matches!(edited.tabs[0].children.last(),
+        Some(PrefsNode::Markdown(text)) if &**text == "**当前值**：abc"));
     assert!(!mode(false).contains("地址"));
     assert!(s.action(
         ActionId::Named("bind:server:text:url".into()),
@@ -123,7 +131,8 @@ fn chained_sources_wait_for_verified_parents_and_clear_invalid_descendants() {
         island.on("resolve", function() complete({{value=4,label="新账号"}}) end)
         island.preferences{mount=f.page{tabs={{id="a",title="编辑",children={
           f.form{key="info",title="设备",fields={
-            f.select("account","账号",{source=function(_,done) complete=done; return function() end end}),
+            f.select("account","账号",{font="monospace",font_size=15,selectable=false,
+              source=function(_,done) complete=done; return function() end end}),
             f.select("room","房间",{depends_on={"account"},required=true,source=function()
               return {{value=5,label="房间一"}}
             end}),
@@ -147,7 +156,14 @@ fn chained_sources_wait_for_verified_parents_and_clear_invalid_descendants() {
     });
     let (host, s) = start(&f, router);
     page(&s);
-    assert!(!format!("{:?}", send(&s, "edit:info", None)).contains("新设备"));
+    let loading = send(&s, "edit:info", None);
+    assert!(!format!("{loading:?}").contains("新设备"));
+    let notice = &loading.subview.as_ref().unwrap().children[0];
+    assert!(matches!(notice.content(), PrefsNode::Callout { .. }));
+    assert!(
+        matches!(notice, PrefsNode::With { style, .. } if style.selectable == Some(false)
+        && style.font.as_deref() == Some("monospace") && style.font_size == Some(15.))
+    );
     custom(&host, "resolve", None);
     assert!(format!("{:?}", page(&s)).contains("原选项已失效"));
     let blocked = send(&s, "draft:1:save", None);

@@ -379,6 +379,57 @@ fn pages() {
 }
 
 #[test]
+#[ignore = "私有桌面检查插件设置页的 Markdown 字体和文本选区"]
+fn markdown() {
+    let (prefs, _rx) = window(Target::Settings("clock".into()));
+    let select = |x, y, end_x, end_y| {
+        mouse(
+            &prefs,
+            [
+                down(x, y),
+                PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position: point(px(end_x), px(end_y)),
+                    pressed_button: Some(MouseButton::Left),
+                    ..Default::default()
+                }),
+                up(end_x, end_y),
+            ],
+        );
+        drive(&prefs, |_, w, cx| {
+            gpui_base::TextSelection::selected_text(w, cx)
+        })
+    };
+    assert_eq!(select(990., 500., 1015., 500.), "专注");
+    shot(&prefs, "text-selection");
+    click(&prefs, 600., 500.);
+    action(&prefs, "markdown");
+    shot(&prefs, "markdown");
+    assert!(select(244., 310., 540., 310.).contains("25 分钟"));
+    shot(&prefs, "markdown-selection");
+    // 软换行只影响布局，复制路径时不能插入换行或省略号。
+    assert_eq!(
+        select(737., 523., 935., 541.),
+        r"C:\Users\Island\Music\Focus\Sounds\专注计划\轻柔钢琴\结束提示音.wav"
+    );
+    click(&prefs, 600., 500.);
+    drive(&prefs, |p, w, cx| {
+        w.resize(layout::MIN);
+        p.colors = Colors::new(true, None);
+        p.colors.apply(cx);
+        cx.notify();
+    });
+    shot(&prefs, "markdown-compact");
+    action(&prefs, "code");
+    shot(&prefs, "monospace");
+    // 卡片关闭选择，表格显式开启，后面的 Markdown 仍继承卡片设置。
+    assert!(select(93., 165., 227., 165.).is_empty());
+    assert_eq!(select(93., 237., 240., 237.), "focus_minutes");
+    assert!(select(93., 311., 260., 311.).is_empty());
+    idle(&prefs);
+    prefs.shutdown().unwrap();
+}
+
+#[test]
 #[ignore = "私有桌面检查筛选栏直接输入、回车与同排按钮"]
 fn filter_bar_text() {
     let (prefs, rx) = window(Target::Settings("clock".into()));

@@ -164,6 +164,23 @@ fn invalid_layouts_recover_and_trailing_shares_the_depth_limit() {
                 if name=="missing" then return tab(name, {p.card{}}) end
                 if name=="visible" then return tab(name, {p.divider{visible=0}}) end
                 if name=="disabled" then return tab(name, {p.stack{disabled=1,children={}}}) end
+                local invalid = {
+                    content={text=42}, nul={text="a\0b"}, selectable={text="x",selectable=1},
+                    quotes={text=("> "):rep(64).."x"}, lists={text=("- "):rep(32).."x"},
+                    fences={text="$$\n```\n$$\n"..("> "):rep(64).."x"},
+                    inline={text="$"..("*"):rep(40).."x"..("*"):rep(40).."$"},
+                    font={text="x",font=("😀"):rep(16)}, blank_font={text="x",font=" "},
+                    size={text="x",font_size=0/0}, small={text="x",font_size=7.9},
+                    big={text="x",font_size=49}
+                }
+                if invalid[name] then return tab(name,{p.markdown(invalid[name])}) end
+                if name=="recovered" then return tab(name,{
+                    p.markdown{text="**说明**\n\n正文", font="Microsoft YaHei UI", font_size=15.5},
+                    p.markdown{text=("a"):rep(65537)}, p.markdown{visible=false},
+                    p.markdown{text=("- 项\n"):rep(40), font_size=8},
+                    p.markdown{text="```\n"..("> "):rep(64).."\n```", font="Consolas"},
+                    p.row{title="指令", selectable=false, trailing=p.text{value="  echo ok",font="monospace",selectable=true}}
+                }) end
                 if name=="cycle" then
                     local t = {}
                     local stack = p.stack{children=t}
@@ -193,6 +210,18 @@ fn invalid_layouts_recover_and_trailing_shares_the_depth_limit() {
         ("missing", "children"),
         ("visible", "boolean"),
         ("disabled", "boolean"),
+        ("content", "text"),
+        ("nul", "NUL"),
+        ("selectable", "boolean"),
+        ("quotes", "depth"),
+        ("lists", "depth"),
+        ("fences", "depth"),
+        ("inline", "depth"),
+        ("font", "font"),
+        ("blank_font", "font"),
+        ("size", "font_size"),
+        ("small", "font_size"),
+        ("big", "font_size"),
         ("cycle", "cyclic"),
         ("depth", "depth"),
     ] {
@@ -204,6 +233,33 @@ fn invalid_layouts_recover_and_trailing_shares_the_depth_limit() {
         );
     }
     custom(&host, "case", Some("recovered"));
-    assert_eq!(page(&s).tabs[0].title, "recovered");
+    let recovered = page(&s);
+    assert_eq!(recovered.tabs[0].title, "recovered");
+    let [guide, long, list, code, row] = recovered.tabs[0].children.as_slice() else {
+        panic!()
+    };
+    assert!(matches!(guide.content(), PrefsNode::Markdown(text) if &**text == "**说明**\n\n正文"));
+    assert!(
+        matches!(guide, PrefsNode::With{style,..} if style.font.as_deref() == Some("Microsoft YaHei UI") && style.font_size == Some(15.5))
+    );
+    assert!(matches!(long, PrefsNode::Markdown(text) if text.len() == 65537));
+    assert!(
+        matches!(list, PrefsNode::With{style,..} if style.font.is_none() && style.font_size == Some(8.))
+    );
+    assert!(
+        matches!(code, PrefsNode::With{style,..} if style.font.as_deref() == Some("Consolas") && style.font_size.is_none())
+    );
+    assert!(matches!(row, PrefsNode::With{style,..} if style.selectable == Some(false)));
+    let PrefsNode::Row {
+        trailing: Some(tail),
+        ..
+    } = row.content()
+    else {
+        panic!()
+    };
+    assert!(
+        matches!(&**tail, PrefsNode::With{style,..} if style.selectable == Some(true) && style.font.as_deref() == Some("monospace"))
+    );
+    assert!(matches!(tail.content(), PrefsNode::Text(text) if &**text == "  echo ok"));
     host.unload(PLUGIN);
 }

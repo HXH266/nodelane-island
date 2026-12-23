@@ -88,9 +88,11 @@ impl Form<'_, '_> {
         };
         let c = self.panel.colors;
         let count = pending.as_ref().map_or(value.len(), Vec::len);
-        let preview = caption(c, format!("已选 {count} 项"));
+        let preview = self
+            .display
+            .caption(c, ("selected", b.id), format!("已选 {count} 项"));
         if options.is_empty() || self.locked() {
-            return Control::inline(preview);
+            return Control::inline(div().child(preview));
         }
         self.expander(b, label, preview, |form| {
             // 只有页面或在途值变化才重建勾选表；搜索和方向键导航沿用原始下标。
@@ -160,7 +162,11 @@ impl Form<'_, '_> {
                 .flex_wrap()
                 .child(batch("全选结果", true))
                 .child(batch("取消选择结果", false))
-                .child(caption(c, format!("{} 项", rows.matches.len())));
+                .child(form.display.caption(
+                    c,
+                    ("matches", b.id),
+                    format!("{} 项", rows.matches.len()),
+                ));
             column().child(buttons).child(
                 choice_target(div(), searchable)
                     .id(id)

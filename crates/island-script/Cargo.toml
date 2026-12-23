@@ -13,6 +13,8 @@ base64 = "0.22"
 curl = { version = "0.4.51", default-features = false, features = ["ssl", "static-curl", "poll_7_68_0"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 island-core = { path = "../island-core" }
+# 在插件线程用与 GPUI 相同的解析器限制 Markdown 树深，避免偏好进程递归排版时栈溢出。
+markdown = "1"
 mlua = { version = "0.12.3", default-features = false, features = ["luajit"] }
 qrcodegen = "1.8"
 regex = "1"

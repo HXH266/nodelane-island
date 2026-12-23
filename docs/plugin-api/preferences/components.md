@@ -8,7 +8,7 @@
 
 | 构件 | 参数 |
 | --- | --- |
-| `page` | `tabs, subview?`。1–3 个 `{ id, title, children, actions? }` 子页 |
+| `page` | `tabs, subview?`。至少一个 `{ id, title, children, actions? }` 子页 |
 | `subview` | `title, on_close, children, footer_actions?`。用于[编辑草稿](storage.md) |
 | `stack`, `grid`, `columns`, `card`, `filter_bar` | `children, gap?`。栈的 `axis` 为 `vertical` 或 `horizontal`，筛选栏默认横排。分栏和网格的 `columns` 默认 2，窄列回落。卡片可加 `title` |
 | `section` | `title, description?, children, actions?, collapsible?` |
@@ -17,6 +17,45 @@
 | `divider`, `empty` | `p.divider {}` 分隔内容；空态用 `icon, title, description, primary_action?, quick_picks?` |
 
 `gap` 取 `xs`、`sm`、`md`（默认）或 `lg`。`icon` 与 [ui.symbol](../views/content.md) 共用符号名或单个字形。
+
+## Markdown 和文本复制
+
+偏好页和 [`island.forms`](forms.md) 的展示文字默认可拖选，按 `Ctrl+C` 复制显示的纯文本。设置行、分节与卡片标题、说明、表格、指标、徽章、反馈条、实体列表、文件路径和收起的文本值都支持以下选项：
+
+| 选项 | 用法 |
+| --- | --- |
+| `selectable` | 默认 `true`。设为 `false` 关闭展示文字的选择和复制 |
+| `font` | 使用 `"monospace"` 选择系统等宽字体，或传本机字族名，如 `"Consolas"`。字族名最多 31 个 UTF-16 单元 |
+| `font_size` | 字号 8–48 DIP，默认沿用构件字号 |
+
+这三项可分别在容器上设置，子项只覆盖自己指定的选项。按钮、链接和选项保留点击行为，编辑中的输入框自行处理选区，凭据不能复制或剪切。
+
+```lua
+local f, p = require "island.forms", island.prefs
+local guide = p.markdown {
+  text = [[### 开始专注
+
+每轮专注 **25 分钟**，然后休息 *5 分钟*。
+
+- 按 `Ctrl + Alt + F` 开始计时
+- 点击计时器可以暂停或继续]],
+  font = "Microsoft YaHei UI",
+  font_size = 16,
+}
+island.preferences { mount = f.page { tabs = {
+  { id = "guide", title = "使用说明", children = {
+    guide,
+    p.card { title = "配置示例", selectable = false, children = {
+      p.text { value = "focus_minutes = 25", font = "monospace", selectable = true },
+    } },
+    p.key_value { label = "计划 ID", value = "focus-001", font = "Consolas" },
+  } },
+} } }
+```
+
+`p.text { value = "…" }` 省略 `on_change` 时只显示原文，可选 `label`。`p.markdown { text = "…" }` 显示排版后的文字，正文默认 14 DIP，标题随正文缩放，行内代码和代码块自动使用等宽字体。两者接收不含 NUL 的 UTF-8 字符串，Markdown 语法树深度最多 16 层。
+
+支持标题、强调、列表、引用、代码块和表格。HTML 按文字显示，链接只显示文字，图片不加载。可点击的外链和图片分别用 `p.link` 和 `p.image`。
 
 ## 输入
 
@@ -57,14 +96,16 @@
 | 构件 | 参数 |
 | --- | --- |
 | `key_value`, `table` | 键值行传 `label, value, icon?`。表格用 `columns` 字符串数组和 `rows` 二维字符串数组，每行须与列数一致 |
-| `metric`, `summary_strip` | 单项传 `label, value, sub?, tone?, icon?`。指标带用 `items` 放 2–4 项 |
+| `metric`, `summary_strip` | 单项传 `label, value, sub?, tone?, icon?`。指标带用 `items` 放一项或多项 |
 | `meter`, `progress` | `value, max?, text?, sub?, tone?, markers?` |
 | `badge`, `status` | `text, tone?, icon?` |
 | `callout`, `loading`, `error` | `title, message?, action?`。反馈条可设 `tone`；加载可省标题；错误使用危险色 |
 | `sparkline`, `line_chart`, `bar_chart` | `label, values, labels?, unit?, tone?`。读数为有限数字，可为负；横轴标签数与取样数相等，柱形从零开始 |
 | `island_preview` | `view, accent?`，展示[真实业务预览](../publication.md) |
-| `image`, `avatar`, `qrcode` | 前两者传 `bytes`（每张最多 8 MiB），二维码传 `value`（非空 UTF-8，最多 512 字节） |
+| `image`, `avatar`, `qrcode` | 图片和头像传 `bytes`，二维码传 `value`（非空 UTF-8，容量取决于编码内容）。均可附 `alt` |
 
-图片、头像和二维码必须提供描述用途的 `alt`，非空、无控制字符、最多 1024 字节。所有子页和草稿合计上限为 16,777,216 像素。相同 `bytes` 按原图面积计一次，相同二维码 `value` 按生成面积计一次。
+`alt` 是可选的读屏名称，建议描述用途，如“扫码登录”。省略或留空时分别读作“图片”“头像”“二维码”。
+
+图片沿用[共享解码器的单图限制](../views/content.md)，按显示尺寸等比缩小，各子页和草稿不共用像素配额。整份快照仍需装入进程间管道；若内容过大，窗口会显示提示，下一次提交较小的页面即可恢复。
 
 [插件偏好](index.md) · [自定义页面](session.md)

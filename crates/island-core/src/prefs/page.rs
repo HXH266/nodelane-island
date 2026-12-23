@@ -151,8 +151,17 @@ pub struct Action {
     pub on_click: ActionId,
 }
 
+// None 沿用容器设置；显式 true 可在不可选的容器内单独开启复制。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PrefsTextStyle {
+    pub font: Option<Arc<str>>,
+    pub font_size: Option<f32>,
+    pub selectable: Option<bool>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Badge {
+    pub style: PrefsTextStyle,
     pub text: String,
     pub tone: PrefsTone,
     pub icon: Option<SymbolId>,
@@ -160,6 +169,7 @@ pub struct Badge {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SummaryMetric {
+    pub style: PrefsTextStyle,
     pub label: String,
     pub value: String,
     pub sub: Option<String>,
@@ -169,6 +179,7 @@ pub struct SummaryMetric {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Meter {
+    pub style: PrefsTextStyle,
     pub value: f64,
     pub max: f64,
     pub text: Option<String>,
@@ -179,6 +190,7 @@ pub struct Meter {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Empty {
+    pub style: PrefsTextStyle,
     pub icon: SymbolId,
     pub title: String,
     pub description: String,
@@ -188,6 +200,7 @@ pub struct Empty {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct EntityItem {
+    pub style: PrefsTextStyle,
     pub id: String,
     pub disabled: bool,
     pub icon: Option<SymbolId>,
@@ -203,8 +216,9 @@ pub struct EntityItem {
     pub quick_actions: Vec<Action>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PrefsTemplate {
+    pub style: PrefsTextStyle,
     pub id: String,
     pub title: String,
     pub description: Option<String>,
@@ -264,6 +278,7 @@ pub enum PrefsNode {
     With {
         id: Option<String>,
         disabled: bool,
+        style: PrefsTextStyle,
         node: Box<Self>,
     },
     Stack {
@@ -375,6 +390,8 @@ pub enum PrefsNode {
         field: PrefsInput,
         on_change: ActionId,
     },
+    Markdown(Arc<str>),
+    Text(Arc<str>),
 }
 
 impl PrefsNode {

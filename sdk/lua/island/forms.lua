@@ -29,7 +29,7 @@ local function matches(condition, values, fallback)
 end
 
 ---@alias IslandFieldCondition table<string,any>|fun(values: table):boolean
----@class IslandFieldOptions
+---@class IslandFieldOptions: IslandPrefsTextStyle
 ---@field default? any
 ---@field required? boolean
 ---@field visible_when? IslandFieldCondition
@@ -153,7 +153,7 @@ local function inputs(ui, model, change)
         return route(ui, model.id .. ":term:" .. suffix, fn)
       end, change)
       local problem = model.errors and model.errors[spec.key]
-      if problem then children[#children + 1] = p.error { title = problem } end
+      if problem then children[#children + 1] = p.error(data.styled(spec, { title = problem })) end
     elseif visible then
       local key = spec.key
       -- 能力类型或选项批次变更后，即使键和值相同，也不能转投旧控件的输入。
@@ -178,15 +178,15 @@ local function inputs(ui, model, change)
       local kind = source and spec.kind == "select" and "search_select" or spec.kind
       if kind == "range_pair" then
         input.low, input.high = input.value.low, input.value.high
-        children[#children + 1] = p.row { id = id, title = spec.label, trailing = p.range_pair(input) }
+        children[#children + 1] = p.row(data.styled(spec, { id = id, title = spec.label, trailing = p.range_pair(input) }))
       else
-        children[#children + 1] = p[kind](input)
+        children[#children + 1] = p[kind](data.styled(spec, input))
       end
       if source and source.removed then
-        children[#children + 1] = p.callout { title = "原选项已失效，请检查" .. spec.label, tone = "warning" }
+        children[#children + 1] = p.callout(data.styled(spec, { title = "原选项已失效，请检查" .. spec.label, tone = "warning" }))
       end
       if problem and spec.kind ~= "text" then
-        children[#children + 1] = p.callout { title = problem, tone = "destructive" }
+        children[#children + 1] = p.callout(data.styled(spec, { title = problem, tone = "destructive" }))
       end
     end
   end
@@ -578,7 +578,7 @@ function f.bind(spec)
   end
 end
 
----@class IslandTreeItem
+---@class IslandTreeItem: IslandPrefsTextStyle
 ---@field id string
 ---@field title string
 ---@field children? IslandTreeItem[]
@@ -598,11 +598,11 @@ local function tree(spec, leaf)
         assert(not seen[id], "duplicate tree item: " .. id)
         seen[id] = true
         if item.children then
-          nodes[i] = p.tree { id = id, title = item.title, disabled = item.disabled,
-            children = branch(item.children) }
+          nodes[i] = p.tree(data.styled(item, { id = id, title = item.title, disabled = item.disabled,
+            children = branch(item.children) }))
         else
-          nodes[i] = p.card { id = id, title = item.title, disabled = item.disabled,
-            children = leaf(item, ctx, ui, scope .. ":" .. id) }
+          nodes[i] = p.card(data.styled(item, { id = id, title = item.title, disabled = item.disabled,
+            children = leaf(item, ctx, ui, scope .. ":" .. id) }))
         end
       end
       return nodes

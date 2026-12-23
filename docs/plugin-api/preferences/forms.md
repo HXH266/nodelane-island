@@ -42,6 +42,8 @@ island.preferences { mount = f.page { tabs = {
 
 统一使用 `f.类型(key, label, options?)`。字段键由字母、数字、`_` 和 `-` 组成。字段键、实体键和组件 ID 在各自作用域唯一。
 
+字段选项支持[展示文字设置](components.md#markdown-和文本复制)，例如 `f.text("script", "代码", { font = "monospace", font_size = 16 })`。标签和预览默认可复制，`selectable = false` 可关闭它们的选择。
+
 - 文本与选择：`text`、`textarea`、`select`、`search_select`、`multiselect`、`tags`、`color`。
 - 数值与状态：`number`、`slider`、`range_pair`、`toggle`。
 - 其他：`time_picker`、`file_picker`、`secret`（仅草稿）。

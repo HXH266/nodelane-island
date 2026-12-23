@@ -25,6 +25,7 @@ pub(super) fn constructors(lua: &Lua) -> Result<Table> {
         "card",
         "tree",
         "divider",
+        "markdown",
         "link",
         "action_group",
         "menu",
@@ -113,6 +114,67 @@ fn visible(t: &Table) -> Result<bool> {
     Ok(flag(t, "visible")? != Some(false))
 }
 
+fn text_style(t: &Table) -> Result<PrefsTextStyle> {
+    Ok(PrefsTextStyle {
+        font: crate::ui::font_name(t)?,
+        font_size: crate::ui::font_size(t.raw_get("font_size")?)?,
+        selectable: flag(t, "selectable")?,
+    })
+}
+
+fn display_text(t: &Table, key: &str) -> Result<mlua::LuaString> {
+    let Value::String(text) = t.raw_get(key)? else {
+        return Err(Error::runtime(format!(
+            "{key} requires a UTF-8 text string"
+        )));
+    };
+    // Windows 剪贴板以 NUL 结尾，避免显示内容和复制结果不一致。
+    if text.as_bytes().contains(&0) {
+        return Err(Error::runtime("display text cannot contain NUL"));
+    }
+    Ok(text)
+}
+
+fn markdown(t: &Table) -> Result<PrefsNode> {
+    let text = display_text(t, "text")?;
+    let text = text.to_str()?;
+    let text = text.as_ref();
+    // 与 GPUI 的 MarkdownExtensions 对齐围栏规则；解析器遇到异常输入可能 panic。
+    let parse = |source: &str, math| {
+        std::panic::catch_unwind(|| {
+            let mut options = markdown::ParseOptions::gfm();
+            options.constructs.html_flow = false;
+            options.constructs.html_text = false;
+            options.constructs.math_flow = math;
+            options.constructs.math_text = math;
+            markdown::to_mdast(source, &options)
+        })
+    };
+    let Ok(Ok(root)) = parse(text, true) else {
+        return Err(Error::runtime("invalid p.markdown text"));
+    };
+    // 即使已超限也要逐层拆开，直接丢弃深树同样会递归析构。
+    let mut stack = vec![(root, 0usize)];
+    let mut deepest = 0;
+    while let Some((mut node, depth)) = stack.pop() {
+        deepest = deepest.max(depth);
+        if let Some(children) = node.children_mut() {
+            stack.extend(children.drain(..).map(|child| (child, depth + 1)));
+        } else if let markdown::mdast::Node::InlineMath(formula) = node
+            && let Some(pos) = formula.position
+            && let Some(span) = text.get(pos.start.offset..pos.end.offset)
+            && let Ok(Ok(prose)) = parse(span, false)
+        {
+            // GPUI 把行内 $…$ 当正文重解析，拼回时去掉临时根节点和段落两层。
+            stack.push((prose, depth.saturating_sub(2)));
+        }
+    }
+    if deepest > 16 {
+        return Err(Error::runtime("p.markdown depth exceeds 16"));
+    }
+    Ok(PrefsNode::Markdown(text.into()))
+}
+
 fn elements<R>(
     t: &Table,
     key: &str,
@@ -195,6 +257,7 @@ fn icon(t: &Table) -> Result<Option<SymbolId>> {
 
 fn metric(t: Table) -> Result<SummaryMetric> {
     Ok(SummaryMetric {
+        style: text_style(&t)?,
         label: t.raw_get("label")?,
         value: t.raw_get("value")?,
         sub: t.raw_get("sub")?,
@@ -205,6 +268,7 @@ fn metric(t: Table) -> Result<SummaryMetric> {
 
 fn badge(t: Table) -> Result<Badge> {
     Ok(Badge {
+        style: text_style(&t)?,
         text: t.raw_get("text")?,
         tone: tone(&t, "tone")?,
         icon: icon(&t)?,
@@ -228,6 +292,7 @@ fn meter(t: Table) -> Result<Meter> {
         ));
     }
     Ok(Meter {
+        style: text_style(&t)?,
         value,
         max,
         markers,
@@ -316,8 +381,8 @@ pub(super) fn snapshot(
             id: decoder.tab.take().expect("解码期间持有子页 ID"),
         })
     })?;
-    if !(1..=3).contains(&tabs.len()) {
-        return Err(Error::runtime("p.page requires 1 to 3 business tabs"));
+    if tabs.is_empty() {
+        return Err(Error::runtime("p.page requires at least one tab"));
     }
     distinct(tabs.iter().map(|t| t.id.as_str()))?;
     let subview = t
@@ -516,6 +581,7 @@ impl Decoder<'_> {
         let parent = self.disabled;
         self.disabled |= flag(&t, "disabled")?.unwrap_or(false);
         let empty = Empty {
+            style: text_style(&t)?,
             title: t.raw_get("title")?,
             description: t.raw_get("description")?,
             icon: crate::ui::symbol(&t.raw_get::<String>("icon")?)?,
@@ -530,6 +596,7 @@ impl Decoder<'_> {
         let parent = self.disabled;
         self.disabled |= flag(&t, "disabled")?.unwrap_or(false);
         let item = EntityItem {
+            style: text_style(&t)?,
             id: node_id(&t)?.ok_or_else(|| Error::runtime("missing entity id"))?,
             disabled: self.disabled,
             title: t.raw_get("title")?,
@@ -577,14 +644,20 @@ impl Decoder<'_> {
             "action" | "entity_item" => (None, false),
             _ => (node_id(&t)?, flag(&t, "disabled")?.unwrap_or(false)),
         };
+        // 专用插槽的构件由自身携带文字选项，避免重复包装丢失实体身份。
+        let style = match kind {
+            "action" | "entity_item" | "badge" | "meter" | "empty" | "metric" => Default::default(),
+            _ => text_style(&t)?,
+        };
         self.disabled |= disabled;
         let mut node = self.content(kind, t)?;
         self.disabled = parent;
         self.ancestors.pop();
-        if id.is_some() || disabled {
+        if id.is_some() || disabled || style != PrefsTextStyle::default() {
             node = PrefsNode::With {
                 id,
                 disabled,
+                style,
                 node: Box::new(node),
             };
         }
@@ -633,6 +706,7 @@ impl Decoder<'_> {
                 children: self.children(&t)?,
             },
             "divider" => PrefsNode::Divider,
+            "markdown" => markdown(&t)?,
             "link" => {
                 // URL 解析器会修复缺斜杠、控制字符等错误；拒绝修复和内嵌凭据，只传规范化地址。
                 let invalid = std::cell::Cell::new(false);
@@ -723,20 +797,36 @@ impl Decoder<'_> {
             }
             "empty" => PrefsNode::Empty(self.empty(t)?),
             // 等价的语义构件共用同一种快照和宿主渲染，插件无需手写几层容器。
-            "key_value" => PrefsNode::Row {
-                title: t.raw_get("label")?,
-                description: Some(t.raw_get("value")?),
-                icon: icon(&t)?,
-                badge: None,
-                modified: false,
-                on_reset: None,
-                trailing: None,
-            },
+            "key_value" | "text"
+                if kind == "key_value" || t.raw_get::<Value>("on_change")?.is_nil() =>
+            {
+                // 带标签的只读文本沿用键值行，不建编辑器或登记动作。
+                let value = if kind == "text" {
+                    let text = display_text(&t, "value")?.to_str()?;
+                    if t.raw_get::<Value>("label")?.is_nil() {
+                        return Ok(PrefsNode::Text(text.as_ref().into()));
+                    }
+                    text.to_owned()
+                } else {
+                    t.raw_get("value")?
+                };
+                PrefsNode::Row {
+                    title: t.raw_get("label")?,
+                    description: Some(value),
+                    icon: icon(&t)?,
+                    badge: None,
+                    modified: false,
+                    on_reset: None,
+                    trailing: None,
+                }
+            }
             "metric" => PrefsNode::SummaryStrip(vec![metric(t)?]),
             "summary_strip" => {
                 let items = list(&t, "items", metric)?;
-                if !(2..=4).contains(&items.len()) {
-                    return Err(Error::runtime("p.summary_strip requires 2 to 4 metrics"));
+                if items.is_empty() {
+                    return Err(Error::runtime(
+                        "p.summary_strip requires at least one metric",
+                    ));
                 }
                 PrefsNode::SummaryStrip(items)
             }
@@ -797,6 +887,7 @@ impl Decoder<'_> {
             "template_picker" => {
                 let items = list(&t, "items", |item: Table| {
                     Ok(PrefsTemplate {
+                        style: text_style(&item)?,
                         id: id(&item, "id")?,
                         title: item.raw_get("title")?,
                         description: item.raw_get("description")?,
@@ -879,6 +970,31 @@ impl Decoder<'_> {
 #[cfg(test)]
 mod navigation_tests {
     use super::*;
+
+    #[test]
+    fn scrollable_tabs_and_wrapping_metrics_keep_all_items() -> Result<()> {
+        let lua = Lua::new();
+        let root = lua
+            .load(
+                r#"
+            local p, tabs = ..., {}
+            for i = 1, 5 do
+                local items = {}
+                for j = 1, i do items[j] = {label="值", value=j, font="monospace"} end
+                tabs[i] = {id=tostring(i), title="页", children={p.summary_strip{items=items}}}
+            end
+            return p.page{tabs=tabs}
+        "#,
+            )
+            .call(constructors(&lua)?)?;
+        let (page, _) = snapshot(root, None, &Default::default())?;
+        assert_eq!(page.tabs.len(), 5);
+        for (i, tab) in page.tabs.iter().enumerate() {
+            assert!(matches!(&tab.children[0], PrefsNode::SummaryStrip(items)
+                if items.len() == i + 1 && items[i].style.font.as_deref() == Some("monospace")));
+        }
+        Ok(())
+    }
 
     #[test]
     fn draft_identity_follows_the_close_name_or_function_until_closed() -> Result<()> {

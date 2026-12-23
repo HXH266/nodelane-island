@@ -67,10 +67,11 @@ impl Form<'_, '_> {
         } else {
             c.tone(data.tone)
         };
-        let header = row()
-            .flex_wrap()
-            .justify_between()
-            .child(heading(&data.label).max_w_full().truncate());
+        let header = row().flex_wrap().justify_between().child(
+            self.display
+                .heading(("chart", id), &data.label)
+                .max_w_full(),
+        );
         let Some(&last) = data.values.last() else {
             // 空序列没有 GPUI 图表节点，改由空态提供可访问名称。
             return self.surface().child(
@@ -78,7 +79,7 @@ impl Form<'_, '_> {
                     .id(("prefs-chart", id))
                     .role(Role::Group)
                     .aria_label(format!("{}，暂无数据", data.label))
-                    .child(caption(c, "暂无数据")),
+                    .child(self.display.caption(c, ("no-data", id), "暂无数据")),
             );
         };
         let (min, max) = data
@@ -100,9 +101,14 @@ impl Form<'_, '_> {
             header
                 .when(!spark && min != max, |el| {
                     let range = format!("最低 {} · 最高 {}", reading(min), reading(max));
-                    el.child(caption(c, range).max_w_full().truncate())
+                    el.child(self.display.caption(c, ("range", id), range).max_w_full())
                 })
-                .child(heading(value).text_color(ink).max_w_full().truncate()),
+                .child(
+                    self.display
+                        .heading(("reading", id), value)
+                        .text_color(ink)
+                        .max_w_full(),
+                ),
         );
         // 紧凑图和窄列只列首尾刻度，读屏始终使用未经裁切的完整数据。
         let width = if self.in_card {
@@ -175,9 +181,17 @@ impl Form<'_, '_> {
             body = body.child(
                 row()
                     .justify_between()
-                    .children(labels.first().map(|s| caption(c, s).truncate()))
+                    .children(
+                        labels
+                            .first()
+                            .map(|s| self.display.caption(c, ("first", id), s)),
+                    )
                     .when(count > 1, |el| {
-                        el.children(labels.last().map(|s| caption(c, s).truncate()))
+                        el.children(
+                            labels
+                                .last()
+                                .map(|s| self.display.caption(c, ("last", id), s)),
+                        )
                     }),
             );
         }

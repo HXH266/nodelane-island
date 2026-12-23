@@ -912,6 +912,7 @@ impl Render for Panel {
             .font_family(typography::FONTS.ui)
             .map(typography::body)
             .track_focus(&self.focus)
+            .capture_action(super::form::copy_selection)
             .on_key_down(cx.listener(|p, e: &KeyDownEvent, w, cx| {
                 if e.keystroke.key == "escape" && !e.keystroke.modifiers.modified() {
                     p.back(w, cx);

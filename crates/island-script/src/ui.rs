@@ -1,6 +1,6 @@
 //! Plugin-thread View construction. Only the finished core trees leave this LuaJIT VM.
 mod canvas;
-mod image;
+pub(crate) mod image;
 mod options;
 #[cfg(test)]
 mod tests;
@@ -334,6 +334,41 @@ fn valid_key(s: &str) -> bool {
     !s.trim().is_empty() && !s.contains('\0')
 }
 
+fn optional_text(args: &Table, field: &str) -> Result<Option<Arc<str>>> {
+    match args.raw_get(field)? {
+        Value::Nil => Ok(None),
+        Value::String(s) if valid_key(&s.to_str()?) => Ok(Some(s.to_str()?.as_ref().into())),
+        _ => Err(Error::runtime(format!(
+            "{field} must be a nonempty UTF-8 string without NUL"
+        ))),
+    }
+}
+
+pub(crate) fn font_name(args: &Table) -> Result<Option<Arc<str>>> {
+    let font = optional_text(args, "font")?;
+    // 与正文编辑框共用 LOGFONTW 的字族限制，预留结尾 NUL，避免截断后选错字族。
+    if font
+        .as_ref()
+        .is_some_and(|s| s.encode_utf16().count() > 31 || s.contains(char::is_control))
+    {
+        return Err(Error::runtime(
+            "font must be at most 31 UTF-16 units without control characters",
+        ));
+    }
+    Ok(font)
+}
+
+pub(crate) fn font_size(value: Value) -> Result<Option<f32>> {
+    if value.is_nil() {
+        return Ok(None);
+    }
+    let size = options::number(value)?;
+    if !(8.0..=48.0).contains(&size) {
+        return Err(Error::runtime("font_size must be in 8..48 DIP"));
+    }
+    Ok(Some(size as f32))
+}
+
 // 两种正文都依赖稳定 Key，不能让 Lua 把数值隐式转成字符串。
 fn document_text(name: &str, content: Value, args: &Table) -> Result<mlua::LuaString> {
     let Value::String(content) = content else {
@@ -402,25 +437,9 @@ fn text_editor(lua: &Lua, (content, args): (Value, Table), generation: u64) -> R
         None
     };
     let role = text_style(&opts, TextStyle::Subtitle)?;
-    let size = opts.number("font_size")?.unwrap_or(role.metrics().size);
-    if !(8.0..=48.0).contains(&size) {
-        return Err(Error::runtime("font_size must be in 8..48 DIP"));
-    }
-    let optional_text = |field: &str| -> Result<Option<Arc<str>>> {
-        match args.raw_get(field)? {
-            Value::Nil => Ok(None),
-            Value::String(s) if valid_key(&s.to_str()?) => Ok(Some(s.to_str()?.as_ref().into())),
-            _ => Err(Error::runtime(format!(
-                "{field} must be a nonempty UTF-8 string without NUL"
-            ))),
-        }
-    };
-    let font = optional_text("font")?;
-    // LOGFONTW 字族字段含结尾 NUL 共 32 个 UTF-16 单元，不能截断后选错字族。
-    if font.as_ref().is_some_and(|s| s.encode_utf16().count() > 31) {
-        return Err(Error::runtime("font must be at most 31 UTF-16 units"));
-    }
-    let placeholder = optional_text("placeholder")?.unwrap_or_else(|| "点击输入…".into());
+    let size = font_size(args.get("font_size")?)?.unwrap_or(role.metrics().size);
+    let font = font_name(&args)?;
+    let placeholder = optional_text(&args, "placeholder")?.unwrap_or_else(|| "点击输入…".into());
     // 先合并 CRLF，再统一阅读态识别的硬换行；常见的 LF 正文无需临时副本。
     let raw = content.to_str()?;
     let normalized = raw

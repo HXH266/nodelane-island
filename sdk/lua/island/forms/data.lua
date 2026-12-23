@@ -141,12 +141,18 @@ function data.resolve(d, changed)
   end
 end
 
+-- 联动字段加载中、空态和失败时由提示替代输入框，沿用字段的文字设置。
+function data.styled(spec, opts)
+  opts.font, opts.font_size, opts.selectable = spec.font, spec.font_size, spec.selectable
+  return opts
+end
+
 function data.notice(ui, d, spec)
   local state = d.sources[spec.key]
-  if not state then return p.row { title = spec.label, description = "请先选择上级项目" } end
-  if not state.finished then return p.callout { title = spec.label .. " · 正在加载…" } end
+  if not state then return p.row(data.styled(spec, { title = spec.label, description = "请先选择上级项目" })) end
+  if not state.finished then return p.callout(data.styled(spec, { title = spec.label .. " · 正在加载…" })) end
   local empty = state.rows ~= nil
-  return p.callout {
+  return p.callout(data.styled(spec, {
     tone = empty and "neutral" or "warning",
     title = spec.label .. (empty and " · 暂无可选项" or " · 加载失败"),
     action = p.action { label = "重试", on_click = function()
@@ -156,7 +162,7 @@ function data.notice(ui, d, spec)
         data.resolve(d)
       end)
     end },
-  }
+  }))
 end
 
 -- 登录协议、凭据的实际处理均属于插件。挑战和返回值只属于本次授权，不进入 Settings。

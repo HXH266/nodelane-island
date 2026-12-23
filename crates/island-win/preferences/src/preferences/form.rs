@@ -15,8 +15,8 @@ use gpui_component::{
 };
 use island_core::{
     prefs::{
-        ActionId, Number, PrefsActionEvent, PrefsPage, SettingType, SettingValue as Value,
-        TagItemType,
+        ActionId, Number, PrefsActionEvent, PrefsPage, PrefsTextStyle, SettingType,
+        SettingValue as Value, TagItemType,
         window::{Command, Plugin, SecretSlot, Session, Snapshot},
     },
     view::Color,
@@ -28,6 +28,98 @@ use std::{
     mem::{self, discriminant},
     sync::{Arc, Weak},
 };
+
+#[derive(Clone)]
+struct DisplayText {
+    font: Option<SharedString>,
+    size: Option<Pixels>,
+    selectable: bool,
+}
+
+impl Default for DisplayText {
+    fn default() -> Self {
+        Self {
+            font: None,
+            size: None,
+            selectable: true,
+        }
+    }
+}
+
+impl DisplayText {
+    // 逐项继承，避免只改字号就重置父级字体或选区开关。
+    fn with(&self, style: &PrefsTextStyle) -> Self {
+        Self {
+            font: match &style.font {
+                Some(font) if &**font == "monospace" => Some(typography::FONTS.mono.into()),
+                Some(font) => Some(font.clone().into()),
+                None => self.font.clone(),
+            },
+            size: style.font_size.map(px).or(self.size),
+            selectable: style.selectable.unwrap_or(self.selectable),
+        }
+    }
+
+    fn apply<T: Styled + FluentBuilder>(&self, el: T) -> T {
+        el.when_some(self.font.clone(), |el, font| el.font_family(font))
+            .when_some(self.size, |el, size| {
+                el.text_size(size)
+                    .line_height(relative(typography::BODY_LINE / typography::BODY))
+            })
+    }
+
+    fn run(
+        &self,
+        base: Div,
+        id: impl Into<ElementId>,
+        text: impl Into<SharedString>,
+    ) -> Stateful<Div> {
+        let text = text.into();
+        // 选区和读屏都按字段隔离；关闭选择时仍保留读屏标签。
+        let label = self
+            .apply(base)
+            .min_w_0()
+            .id(id)
+            .role(Role::Label)
+            .aria_label(text.clone());
+        if self.selectable {
+            label.child(gpui_base::SelectableText::new("text", text))
+        } else {
+            label.child(text)
+        }
+    }
+
+    fn body(&self, id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
+        self.run(div(), id, text)
+    }
+
+    fn caption(
+        &self,
+        c: Colors,
+        id: impl Into<ElementId>,
+        text: impl Into<SharedString>,
+    ) -> Stateful<Div> {
+        self.run(typography::caption(div()).text_color(c.secondary), id, text)
+    }
+
+    fn heading(&self, id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
+        self.run(typography::heading(div()), id, text)
+    }
+}
+
+pub(super) fn copy_selection(_: &gpui_base::input::Copy, w: &mut Window, cx: &mut App) {
+    // 输入框自行处理选区和凭据保护。只读文字避开 GPUI 默认的 trim，保留缩进和空格。
+    if w.has_focused_input(cx) {
+        return;
+    }
+    let mut text = gpui_base::TextSelection::selected_text(w, cx);
+    // TextView 为选中的段落追加换行。
+    text.truncate(text.trim_end_matches('\n').len());
+    if !text.is_empty() {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        cx.stop_propagation();
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Fields {
@@ -556,7 +648,7 @@ impl<M: InputModeKind> Edit<M> {
 }
 
 impl Edit<TextareaMode> {
-    fn textarea(&self, frame: Div, label: &str, locked: bool) -> Div {
+    fn textarea(&self, frame: Div, label: &str, locked: bool, display: &DisplayText) -> Div {
         // GPUI 处理 Enter 会插入换行，处理 Esc 会先解除预编辑再冒泡，须在捕获阶段拦截。
         let state = self.state.clone();
         let guard = move |cx: &mut App| {
@@ -572,6 +664,7 @@ impl Edit<TextareaMode> {
                 Textarea::new(&self.state)
                     .aria_label(label.to_owned())
                     .text_size(typography::BODY)
+                    .map(|el| display.apply(el))
                     .w_full()
                     .disabled(locked),
             )
@@ -849,6 +942,7 @@ struct Form<'a, 'cx> {
     window: &'a mut Window,
     cx: &'a mut Context<'cx, Panel>,
     disabled: bool,
+    display: DisplayText,
     in_card: bool,
     width: Pixels,
 }
@@ -860,8 +954,17 @@ impl<'cx> Form<'_, 'cx> {
             window: self.window,
             cx: self.cx,
             disabled: self.disabled || disabled,
+            display: self.display.clone(),
             ..*self
         }
+    }
+
+    fn child(&mut self, node: &island_core::prefs::PrefsNode) -> Form<'_, 'cx> {
+        let mut child = self.nested(node.disabled());
+        if let island_core::prefs::PrefsNode::With { style, .. } = node {
+            child.display = child.display.with(style);
+        }
+        child
     }
 
     fn locked(&self) -> bool {
@@ -900,7 +1003,7 @@ impl<'cx> Form<'_, 'cx> {
             area.kind = kind;
             let (frame, conflict) =
                 area.frame(id, &value, hint, &mut fields.errors, self.window, self.cx);
-            (area.textarea(frame, label, locked), conflict)
+            (area.textarea(frame, label, locked, &self.display), conflict)
         } else {
             let edit = fields.edits.entry(id).or_insert_with(|| {
                 let state = self.cx.new(|cx| {
@@ -946,6 +1049,17 @@ impl<'cx> Form<'_, 'cx> {
                 frame.child(
                     text_box(&edit.state, label.to_owned())
                         .disabled(locked)
+                        .when(!secret, |input| {
+                            self.display
+                                .apply(input)
+                                .when_some(self.display.size, |input, size| {
+                                    // 单行框默认定高；大字号需要给文字和上下内边距留出空间。
+                                    let height = (control::HEIGHT
+                                        + (size - typography::BODY) * 1.5)
+                                        .max(control::HEIGHT);
+                                    input.min_h(height).max_h(height)
+                                })
+                        })
                         .when(secret, |input| {
                             input.content_type(InputContentType::Password)
                         }),
@@ -955,7 +1069,11 @@ impl<'cx> Form<'_, 'cx> {
         };
         if let Some(focus) = conflict {
             body = body
-                .child(caption(c, format!("外部值：{value}")).text_color(c.warning))
+                .child(
+                    self.display
+                        .caption(c, ("external", id), format!("外部值：{value}"))
+                        .text_color(c.warning),
+                )
                 .child(
                     button(key((id, "adopt")), "使用外部值").on_click(self.cx.listener(
                         move |p, _, w, cx| {
@@ -965,12 +1083,11 @@ impl<'cx> Form<'_, 'cx> {
                     )),
                 );
         }
-        body.children(
-            fields
-                .errors
-                .get(&id)
-                .map(|e| caption(c, e.clone()).text_color(c.danger)),
-        )
+        body.children(fields.errors.get(&id).map(|e| {
+            self.display
+                .caption(c, ("edit-error", id), e.clone())
+                .text_color(c.danger)
+        }))
     }
 }
 
@@ -983,7 +1100,7 @@ mod textarea_tests {
 
     impl Render for Probe {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            self.0.areas[&1].textarea(column(), "备注", false)
+            self.0.areas[&1].textarea(column(), "备注", false, &Default::default())
         }
     }
 

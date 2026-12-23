@@ -27,7 +27,8 @@ impl Control {
 
     pub(super) fn row(
         self,
-        c: Colors,
+        form: &Form,
+        id: u64,
         label: &str,
         description: Option<&str>,
         reset: Option<Button>,
@@ -45,8 +46,15 @@ impl Control {
             .flex_shrink_0()
             .whitespace_normal()
             .child(
-                setting(c, label.to_owned(), description, end)
-                    .when(in_card, |row| row.p_0().min_h(control::HEIGHT)),
+                setting_row(
+                    form.display.body(("label", id), label.to_owned()),
+                    description.filter(|d| !d.is_empty()).map(|d| {
+                        form.display
+                            .caption(form.panel.colors, ("description", id), d.to_owned())
+                    }),
+                    end,
+                )
+                .when(in_card, |row| row.p_0().min_h(control::HEIGHT)),
             )
             .when_some(self.detail, |el, detail| {
                 el.child(
@@ -79,6 +87,7 @@ impl Panel {
             window,
             cx,
             disabled: false,
+            display: DisplayText::default(),
             in_card: false,
             width: Pixels::ZERO,
         };
@@ -90,7 +99,13 @@ impl Panel {
                 block = block.child(divider(c)).child(form.managed(scope, name));
             }
             body = body.child(match &spec.group {
-                Some(title) => section(title.clone(), block),
+                Some(title) => column()
+                    .flex_shrink_0()
+                    .child(
+                        form.display
+                            .heading(key((scope, name, "group")), title.clone()),
+                    )
+                    .child(block),
                 None => block,
             });
         }
@@ -266,22 +281,26 @@ impl Form<'_, '_> {
                 b.source.clone(),
             ),
             (SettingType::Custom, v) => Control::inline(
-                row().flex_wrap().child(caption(c, summary(v))).child(
-                    self.panel
-                        .action(
-                            b.id,
-                            "打开 config.toml",
-                            Command::Open(Open::Config),
-                            self.cx,
-                        )
-                        .disabled(self.disabled),
-                ),
+                row()
+                    .flex_wrap()
+                    .child(self.display.caption(c, ("custom", b.id), summary(v)))
+                    .child(
+                        self.panel
+                            .action(
+                                b.id,
+                                "打开 config.toml",
+                                Command::Open(Open::Config),
+                                self.cx,
+                            )
+                            .disabled(self.disabled),
+                    ),
             ),
             _ => Control::inline(caption(c, "设置值与 Header 声明不符").text_color(c.warning)),
         };
         let modified = value != &spec.default && !matches!(spec.kind, SettingType::Custom);
         control.row(
-            c,
+            self,
+            b.id,
             label,
             spec.description.as_deref(),
             modified.then(|| self.reset(b, label)),
@@ -444,7 +463,11 @@ impl Form<'_, '_> {
                 .justify_end()
                 .max_w_full()
                 .when_some(hint.filter(|_| value.is_empty()), |r, hint| {
-                    r.child(caption(self.panel.colors, hint.to_owned()).max_w(field::TEXT_MAX))
+                    r.child(
+                        self.display
+                            .caption(self.panel.colors, ("time-hint", b.id), hint.to_owned())
+                            .max_w(field::TEXT_MAX),
+                    )
                 })
                 .child(picker),
         )
@@ -523,9 +546,11 @@ impl Form<'_, '_> {
                 .flex_wrap()
                 .justify_end()
                 .child(
-                    caption(self.panel.colors, preview)
+                    self.display
+                        .caption(self.panel.colors, ("path", b.id), preview)
                         .max_w(field::TEXT_MAX)
-                        .truncate(),
+                        // 省略号会让布局与原文的字节位置不再对应，长路径改为换行以支持拖选。
+                        .whitespace_normal(),
                 )
                 .child(pick),
         )
@@ -615,7 +640,7 @@ impl Form<'_, '_> {
         &mut self,
         b: &Binding,
         label: &str,
-        preview: Div,
+        preview: impl IntoElement,
         editor: impl FnOnce(&mut Self) -> Div,
     ) -> Control {
         let (open, button) = self.disclosure(b.id, label, false);
@@ -681,11 +706,16 @@ impl Form<'_, '_> {
             .gap(space::XXS)
             .max_w(field::TEXT_MAX)
             .child(
-                caption(c, preview.to_owned())
+                self.display
+                    .caption(c, ("text-preview", b.id), preview.to_owned())
                     .whitespace_normal()
                     .line_clamp(typography::SUMMARY_LINES),
             )
-            .children(error.map(|e| caption(c, e.to_owned()).text_color(c.danger)));
+            .children(error.map(|e| {
+                self.display
+                    .caption(c, ("validation", b.id), e.to_owned())
+                    .text_color(c.danger)
+            }));
         self.expander(b, label, summary, |form| {
             form.edit(
                 b,
@@ -767,7 +797,7 @@ impl Form<'_, '_> {
                     .border_color(c.line)
                     .bg(color(current)),
             )
-            .child(caption(c, text.to_owned()));
+            .child(self.display.caption(c, ("color", b.id), text.to_owned()));
         self.expander(b, label, preview, |form| {
             let input = form.edit(b, Entry::Color, label, text.to_owned(), "#RRGGBB");
             let selected = parse_color(&form.panel.fields.edits[&b.id].state.read(form.cx).value())
@@ -776,8 +806,9 @@ impl Form<'_, '_> {
             if !form.locked() {
                 line = line.child(form.picker(b, label, selected));
             }
-            line = line.child(caption(
+            line = line.child(form.display.caption(
                 c,
+                ("contrast", b.id),
                 format!("黑底对比度 {:.2}:1", selected.contrast_on_black()),
             ));
             let mut seen = HashSet::new();
@@ -858,7 +889,9 @@ impl Form<'_, '_> {
     ) -> Control {
         let c = self.panel.colors;
         let id = b.id;
-        let preview = caption(c, format!("{} 项", values.len()));
+        let preview = self
+            .display
+            .caption(c, ("tags", b.id), format!("{} 项", values.len()));
         self.expander(b, label, preview, |form| {
             let list = List {
                 binding: b.clone(),
@@ -882,11 +915,10 @@ impl Form<'_, '_> {
                     .hover(|s| s.bg(c.hover))
                     .child(form.grip(&list, item, i, &text))
                     .child(
-                        div()
+                        form.display
+                            .body(("tag", item), text.clone())
                             .flex_1()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .child(text.clone()),
+                            .whitespace_normal(),
                     )
                     .child(
                         icon_button(key((item, "remove")), "\u{e711}", format!("移除{text}"))

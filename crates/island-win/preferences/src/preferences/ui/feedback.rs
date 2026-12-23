@@ -32,6 +32,16 @@ fn bar(c: &Colors, glyph: &'static str, color: Hsla) -> Div {
 
 #[track_caller]
 pub fn info_bar(c: Colors, severity: Severity, message: impl Into<SharedString>) -> Div {
+    info_bar_content(c, severity, message, None)
+}
+
+#[track_caller]
+pub fn info_bar_content(
+    c: Colors,
+    severity: Severity,
+    message: impl Into<SharedString>,
+    content: Option<Div>,
+) -> Div {
     let (glyph, color) = match severity {
         Severity::Info => ("\u{e946}", c.accent),
         Severity::Warning => ("\u{e7ba}", c.warning),
@@ -42,6 +52,10 @@ pub fn info_bar(c: Colors, severity: Severity, message: impl Into<SharedString>)
     let message = LiveRegion::new(std::panic::Location::caller(), message)
         .flex_1()
         .min_w_0();
+    // 自绘选区时保留唯一的播报节点，只隐藏它的重复正文。
+    let message = message.when(content.is_some(), |el| {
+        el.absolute().size_0().overflow_hidden()
+    });
     bar(&c, glyph, color)
         .w_full()
         .bg(c.elevated.blend(tint(color)))
@@ -50,6 +64,7 @@ pub fn info_bar(c: Colors, severity: Severity, message: impl Into<SharedString>)
         } else {
             message
         })
+        .children(content)
 }
 
 pub fn notice(c: Colors, message: impl Into<SharedString>) -> Div {

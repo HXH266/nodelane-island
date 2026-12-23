@@ -454,11 +454,14 @@ impl Form<'_, '_> {
                 column()
                     .w(field::NUMBER)
                     .gap(space::XS)
-                    .when(current.high.is_some(), |el| el.child(caption(c, side)))
+                    .when(current.high.is_some(), |el| {
+                        el.child(self.display.caption(c, (side, b.id), side))
+                    })
                     .child(spin),
             );
         }
-        let trailing = inputs.children(unit.map(|s| caption(c, s.to_owned())));
+        let trailing =
+            inputs.children(unit.map(|s| self.display.caption(c, ("unit", b.id), s.to_owned())));
         let detail =
             (slider && current.high.is_some()).then(|| self.track(b, label, scale, current));
         Control { trailing, detail }
