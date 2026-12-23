@@ -390,6 +390,62 @@ fn wheel_accumulates_inside_expanded_and_retargets_without_wrapping() {
 }
 
 #[test]
+fn resizing_the_header_mid_turn_keeps_pages_apart_and_returns_to_idle() {
+    let mut a = snapshot("music", 1);
+    let page = |key| {
+        View::button(View::text(key, TextStyle::Label))
+            .frame(None, Some(120.))
+            .key(key)
+    };
+    a.views.expanded.bottom = Some(View::pager(vec![page("summary"), page("full")]));
+    a.views.expanded.header_height = Some(32.);
+    let mut h = Host::new(false);
+    h.upsert(a.clone());
+    h.ticks(180);
+    h.click(h.center(Anchor::Dock));
+    h.ticks(180);
+    let point = h.blob(&CARD).contour.center;
+    let mut times = Vec::new();
+    for (height, key) in [(0., "full"), (32., "summary")] {
+        if height == 0. {
+            // 翻页通知早于第一帧，新页此时仍隐藏。
+            h.input(Input::Wheel { point, delta: -120 });
+        } else {
+            // M 档无顶行时视口高 108，拖到半页松手，恢复顶行后视口缩至 64。
+            let down = Point::new(point.x, point.y + 62.);
+            h.input(left_down(point));
+            h.input(Input::Move(down));
+            h.ticks(90);
+            assert!((indicator(&h).unwrap() - 0.5).abs() < 0.01);
+            h.input(Input::Up(down));
+        }
+        a.views.expanded.header_height = Some(height);
+        h.upsert(a.clone());
+        let mut both_visible = false;
+        for _ in 0..180 {
+            measure_frame(&mut h, &mut times, |_| {});
+            let mut bottom = None;
+            h.stage.draw_commands(|c| {
+                if matches!(c.paint, Paint::Button(_))
+                    && let Some(clip) = c.page_clip
+                {
+                    assert!((clip.height - c.rect.height - 16.).abs() < 0.1);
+                    if let Some(edge) = bottom.replace(c.rect.bottom()) {
+                        assert!(edge <= c.rect.y);
+                        both_visible = true;
+                    }
+                }
+            });
+        }
+        assert!(both_visible);
+        control(&h, key);
+    }
+    report("pager header", &mut times);
+    assert_eq!(h.stage.next_deadline(), None);
+    assert_eq!(h.ticks(144), 0);
+}
+
+#[test]
 fn drag_captures_from_a_button_cancels_cleanly_and_never_steals_a_slider() {
     let order = ["first", "play", "seek"];
     let (mut h, point) = open(false, &order);

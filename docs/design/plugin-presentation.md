@@ -27,7 +27,7 @@
 
 展开体中可直接调整的进度使用 `ui.slider`，只读时换回 `ui.progress`。两者占用相同的布局高度；滑块中心线上下各留 `10 DIP` 给指针，不与其他动作重叠。切换操作对象时更换 Key，同一对象的读数刷新保留 Key。
 
-同一对象的多页详情用 `ui.pager` 放在一个 Expanded Slot 中，封面和标题等身份信息留在固定 Slot。第一页放最常用的操作，后续页放补充信息。保持页面顺序固定，用 [`initial_page`](../plugin-api/views/navigation.md#首显页) 恢复上次浏览的页，用 [`open_from`](../plugin-api/views/navigation.md#从-compact-直达某一页) 让 Compact 的不同图标或读数直达对应页。右侧自动显示页码，单页隐藏。插件自行切换整页时才单独用 `ui.page_indicator`。
+同一对象的多页详情用 `ui.pager` 放在一个 Expanded Slot 中。共用的封面和标题留在顶行；各页标题高度不同或部分页面不需要标题时，设 [`header_height = 0`](../plugin-api/views/index.md#展开体顶行高度)，在 `bottom` 内整页翻动。第一页放最常用的操作，后续页放补充信息。保持页面顺序固定，用 [`initial_page`](../plugin-api/views/navigation.md#首显页) 恢复上次浏览的页，用 [`open_from`](../plugin-api/views/navigation.md#从-compact-直达某一页) 让 Compact 的不同图标或读数直达对应页。右侧自动显示页码，单页隐藏。插件自行切换整页时才单独用 `ui.page_indicator`。
 
 已知时长可用[时间轴](../plugin-api/views/presentation.md#时间轴) `p.timeline`。轨道下方左侧为当前位置（`numeric`），右侧为总时长（`fade`），均用 `caption` 和 `p.color.tertiary`。轨道、时标与底部动作行之间用 `p.gap.controls`，多余高度留在时标与动作行之间。
 

@@ -84,7 +84,7 @@
 ---@field compact? { leading?: IslandView, trailing?: IslandView, vertical?: IslandView } # vertical 为侧边正向单视图，缺省回退 minimal、插件图标。
 ---@field minimal? IslandView
 ---@field background? IslandView # 宿主 0.4.10 起。胶囊主体背景，铺满该 Activity 所在胶囊的实时轮廓；接受画布、图像或一层 zstack，多单元胶囊取首个提供者。
----@field expanded? { size?: "s"|"m"|"l"|"xl", leading?: IslandView, trailing?: IslandView, center?: IslandView, bottom?: IslandView, background?: IslandView } # "xl" 仅限 Activity 和 Transient。0.3.0 起 background 接受画布或单层 zstack，0.4.7 起也支持图像。
+---@field expanded? { size?: "s"|"m"|"l"|"xl", header_height?: number, leading?: IslandView, trailing?: IslandView, center?: IslandView, bottom?: IslandView, background?: IslandView } # "xl" 仅限 Activity 和 Transient。0.4.12 起 M/L/XL 可设顶行高度 header_height（DIP），0 时仅显示 bottom。0.3.0 起 background 接受画布或单层 zstack，0.4.7 起也支持图像。
 
 ---@class IslandReadoutSpec
 ---@field key string # 同一行跨呈现复用，不同行使用不同 Key。

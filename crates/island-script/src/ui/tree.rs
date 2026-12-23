@@ -829,14 +829,42 @@ fn slot_views(
         Some("xl") => ExpandedSize::Xl,
         _ => return Err(Error::runtime("expanded.size must be s, m, l or xl")),
     };
+    let header_height = if let Some(value) = expanded.get("header_height")? {
+        // 只有显式的零才隐藏顶行，不能把下溢到零的 Lua 数值当成整页排版。
+        let height = super::options::number(value)?;
+        let dip = height as f32;
+        if tree.actions.expanded_size == ExpandedSize::S
+            || !dip.is_finite()
+            || (height != 0. && dip <= 0.)
+        {
+            return Err(Error::runtime(
+                "expanded.header_height requires a nonnegative DIP value in M, L or XL",
+            ));
+        }
+        Some(dip)
+    } else {
+        None
+    };
+    // 整页排版时跳过模板中的顶行，不占用正文的 Key，也不保留隐藏操作的回调。
+    let header = if header_height == Some(0.) {
+        &Options(None)
+    } else {
+        expanded
+    };
     views.expanded = ExpandedViews {
         size: tree.actions.expanded_size,
+        header_height,
         background: tree.background(expanded, Slot::Background)?,
-        leading: tree.slot(expanded, "leading", Slot::Leading)?,
-        center: tree.slot(expanded, "center", Slot::Center)?,
-        trailing: tree.slot(expanded, "trailing", Slot::Trailing)?,
+        leading: tree.slot(header, "leading", Slot::Leading)?,
+        center: tree.slot(header, "center", Slot::Center)?,
+        trailing: tree.slot(header, "trailing", Slot::Trailing)?,
         bottom: tree.slot(expanded, "bottom", Slot::Bottom)?,
     };
+    if header_height == Some(0.) && !views.expanded.bottom.as_ref().is_some_and(content) {
+        return Err(Error::runtime(
+            "expanded.header_height = 0 requires bottom content",
+        ));
+    }
     if views.expanded.size == ExpandedSize::S && tree.pager == Some(Slot::Bottom) {
         return Err(Error::runtime("Expanded-S has no bottom Slot for pager"));
     }
@@ -922,7 +950,14 @@ pub(crate) fn transient_views(
 ) -> Result<(ActivityViews, Option<Box<TransientRoot>>, Actions)> {
     let expanded: Options = table.get("expanded")?;
     let (views, root, actions) = if let Some(value) = expanded.get("root")? {
-        for key in ["leading", "center", "trailing", "bottom", "background"] {
+        for key in [
+            "leading",
+            "center",
+            "trailing",
+            "bottom",
+            "background",
+            "header_height",
+        ] {
             if expanded.get::<Value>(key)?.is_some() {
                 return Err(Error::runtime("expanded.root cannot be mixed with Slots"));
             }

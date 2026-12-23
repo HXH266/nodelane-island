@@ -471,7 +471,7 @@ pub(crate) struct Pager {
     pub blob: BlobId,
     pub owner: Owner,
     pub layout: Arc<PagerLayout>,
-    viewport: Rect,
+    viewport: BoxMotion,
     pub index: u8,
     pub position: Spring,
     /// 起拖时的指针 Y（DIP）和连续页坐标。
@@ -491,7 +491,11 @@ impl Pager {
     }
 
     pub fn travel(&self) -> f32 {
-        self.viewport.height + 16.
+        self.viewport.height.value.max(0.) + 16.
+    }
+
+    fn settled(&self) -> bool {
+        self.position.is_settled() && self.viewport.settled()
     }
 
     fn progress(&self) -> f32 {
@@ -525,9 +529,11 @@ impl Pager {
                     t.geom.y = Spring::with_velocity(
                         y.value + offset,
                         y.target + offset,
-                        y.velocity() - self.position.velocity() * self.travel(),
+                        // 页位移是页距和实时行程的乘积，退场时两者的速度都要续接。
+                        y.velocity() - self.position.velocity() * self.travel()
+                            + distance * self.viewport.height.velocity(),
                     );
-                    t.exit_clip = Some(self.viewport);
+                    t.exit_clip = Some(self.viewport.rect());
                 }
             }
             if t.live && matches!(t.item.paint, Paint::PageIndicator { index: None, .. }) {
@@ -617,9 +623,9 @@ impl Content {
                 && layout.node == old.layout.node
                 && layout.path == old.layout.path
             {
+                old.viewport.target(plan.local(layout.viewport), 0.);
                 if old.layout.pages == layout.pages {
                     old.layout = layout.clone();
-                    old.viewport = plan.local(layout.viewport);
                     return true;
                 }
                 self.changed_pages.push(old.blob);
@@ -658,7 +664,6 @@ impl Content {
                 old.index = index;
                 old.drag_origin = None;
                 old.layout = layout.clone();
-                old.viewport = plan.local(layout.viewport);
                 return true;
             }
             self.changed_pages.push(old.blob);
@@ -678,7 +683,7 @@ impl Content {
                 blob: plan.blob,
                 owner: plan.owner.clone(),
                 layout: layout.clone(),
-                viewport: plan.local(layout.viewport),
+                viewport: BoxMotion::new(plan.local(layout.viewport), 0.),
                 index,
                 position: Spring::new(f32::from(index)),
                 drag_origin: None,
@@ -738,7 +743,7 @@ impl Content {
             opacity *= alpha;
             if offset != 0. {
                 offset_y = offset;
-                viewport = Some(pager.viewport);
+                viewport = Some(pager.viewport.rect());
             }
         }
         let clip = viewport.map(|rect| {
@@ -949,6 +954,11 @@ impl Content {
     }
 
     pub fn move_to_monitor(&mut self, bodies: &[Body], moving: Option<Anchor>) {
+        for pager in &mut self.pagers {
+            if moving.is_none_or(|a| pager.blob.moves_with(a)) {
+                pager.viewport.snap_to_target();
+            }
+        }
         self.tracks.retain_mut(|track| {
             if moving.is_some_and(|a| !track.blob.moves_with(a)) {
                 return true;
@@ -1088,6 +1098,7 @@ impl Content {
                 .pagers
                 .iter()
                 .find(|p| p.blob == *blob && &p.owner == owner);
+            let morph = bodies.iter().find(|b| b.id == *blob).map(|b| b.shape);
             for p in &layout.primitives {
                 // 按单元顺序选择每个胶囊的首个提供者，保留它的所有背景层。
                 if p.path.slot == Slot::CapsuleBackground
@@ -1130,7 +1141,7 @@ impl Content {
                 } else {
                     Effect::Activity
                 };
-                // 隐藏页和全透明节点直接落位，不触发过渡；重交同一行时保留已经读过的时间。
+                // 隐藏页和全透明节点跳过入场；重交同一行时保留已经读过的时间。
                 let hidden = pager.is_some_and(|pager| pager.hidden(p));
                 if hidden
                     || p.opacity == 0.
@@ -1142,6 +1153,12 @@ impl Content {
                     let mut t = Track::new(plan, p, local, fx, now, reduced);
                     if let Some(i) = index {
                         let mut old = self.tracks.swap_remove(i);
+                        // 键盘翻页通知可能早于首帧，尚未露出的下一页也要和视口同步伸缩。
+                        if hidden && pager.is_some_and(|p| !p.viewport.settled()) {
+                            t.geom = old.geom;
+                            t.geom.target(local, p.radius);
+                            t.morph = morph.unwrap_or(t.morph);
+                        }
                         old.finish_visible_interval(now);
                         old.sync_scroll(&p.paint);
                         t.scroll_phase = old.scroll_phase;
@@ -1322,8 +1339,8 @@ impl Content {
                                 Preset::MORPH_COLLAPSE
                             };
                             t.blob = *blob;
-                        } else if let Some(body) = bodies.iter().find(|b| b.id == *blob) {
-                            t.morph = body.shape;
+                        } else if let Some(morph) = morph {
+                            t.morph = morph;
                         }
                         if moved || changed && matches!(p.paint, Paint::Text(_)) {
                             // 字号独立于徽标外框。直接续接 DIP 速度，极小目标字号不会放大弹簧行程。
@@ -1643,7 +1660,7 @@ impl Content {
                 .pagers
                 .iter()
                 .filter(|p| fullscreen.is_none_or(|d| p.blob.fullscreen_visible(d)))
-                .all(|p| p.position.is_settled())
+                .all(Pager::settled)
             && self
                 .tracks
                 .iter()
@@ -1651,7 +1668,7 @@ impl Content {
                 .all(Track::settled)
     }
     pub fn blob_settled(&self, blob: &BlobId, now: Duration) -> bool {
-        self.pager(*blob).is_none_or(|p| p.position.is_settled())
+        self.pager(*blob).is_none_or(Pager::settled)
             && self
                 .tracks
                 .iter()
@@ -1740,6 +1757,18 @@ impl Content {
                 Preset::WHEEL
             };
             p.position.advance(dt, preset, Limits::NORMALIZED);
+            // 顶行重排时用与页内容相同的弹簧推进裁剪和行程，避免两页短暂重叠。
+            if !p.viewport.settled() {
+                let morph = if reduced {
+                    Preset::REDUCED_MORPH
+                } else {
+                    bodies
+                        .iter()
+                        .find(|b| b.id == p.blob)
+                        .map_or(Preset::MORPH_RETARGET, |b| b.shape)
+                };
+                p.viewport.advance(dt, morph, morph);
+            }
         }
         // 合成器停帧时不补时；用有界双精度相位，长时间运行不损失高刷分辨率。
         if !reduced && self.timing.cycling && dt.is_finite() && dt > 0. {

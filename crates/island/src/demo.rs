@@ -331,7 +331,7 @@ impl Demo {
                         spectrum(self.playing, self.track),
                     )),
                     bottom: Some(bottom),
-                    background: None,
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -454,8 +454,6 @@ impl Demo {
                     size: ExpandedSize::L,
                     leading: Some(badge("Battery", Color::SEMANTIC_POSITIVE)),
                     center: Some(titles("电池", "72% · 演示控制")),
-                    trailing: None,
-                    background: None,
                     bottom: Some(View::vstack(
                         10.,
                         vec![
@@ -477,6 +475,7 @@ impl Demo {
                             ),
                         ],
                     )),
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -510,7 +509,6 @@ impl Demo {
                 leading: Some(badge(name, accent)),
                 center: Some(titles(title, detail)),
                 trailing: Some(View::text_with("3%", TextStyle::Kpi, Some(accent), None)),
-                background: None,
                 bottom: Some(View::new(ViewKind::VStack(Stack {
                     spacing: 10.,
                     align: Align::Start,
@@ -521,6 +519,7 @@ impl Demo {
                         label_action("dismiss", "知道了"),
                     ],
                 }))),
+                ..Default::default()
             }
         } else {
             ExpandedViews {
@@ -528,8 +527,7 @@ impl Demo {
                 leading: Some(badge(name, accent)),
                 center: Some(titles(title, detail)),
                 trailing: Some(action("dismiss", View::symbol("Dismiss"))),
-                bottom: None,
-                background: None,
+                ..Default::default()
             }
         };
         let mut a = AlertSnapshot::new(

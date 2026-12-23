@@ -19,6 +19,8 @@ island.activity {
 
 `p.activity` 和 `p.alert` 接收 `size, icon, color, title`，可加 `background, subtitle, compact_title, status, trailing, bottom`。`status` 放在 Compact 右侧，`trailing` 和 `bottom` 属于 Expanded。Activity 还提供 Minimal。
 
+M / L / XL 可传 [`header_height`](index.md#展开体顶行高度) 调整顶行高度。带 `subtitle` 时建议至少留 40 DIP（标题 20、间距 2、副标题 18）。设为 `0` 时，展开后只显示 `bottom`，收起时仍使用模板的图标和读数。
+
 模板参数 `background` 是图标底色。若要添加[全幅背景](canvas.md#全幅背景)，在返回视图前给模板结果赋值，例如 `views.expanded.background = sky`；给 `views.background` 赋值则为收起胶囊添加[主体背景](canvas.md#主体背景)，两者可复用同一份画布。
 
 任意 Slot 都能替换。也可直接使用 `p.color`、`p.gap`、`p.size` 令牌和下列构件：

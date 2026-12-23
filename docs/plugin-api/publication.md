@@ -130,8 +130,8 @@ anchor = { pivot_x = 0 }                 -- 左沿固定在工作区中线，向
 
 `view.expanded` 必须有内容，两种布局任选其一：
 
-- **固定分栏**：沿用 `size = "s" | "m" | "l" | "xl"`、四个 [Slot](views/index.md#呈现与-slot) 和可选[全幅背景](views/canvas.md#全幅背景)。
-- **单根 View**：`root` 独占展开体，与 `leading`、`center`、`trailing`、`bottom`、`expanded.background` 互斥。收起胶囊仍可使用顶层 `background`。可用栈组合控件和画布，按需给根加 `padding`，给圆角留出空间。`size` 省略或使用下表，控件默认度量沿用 XL。
+- **分栏**：沿用 `size = "s" | "m" | "l" | "xl"`、四个 [Slot](views/index.md#呈现与-slot) 和可选[全幅背景](views/canvas.md#全幅背景)。M / L / XL 可指定[顶行高度](views/index.md#展开体顶行高度)。
+- **单根 View**：`root` 独占展开体，与 `header_height`、`leading`、`center`、`trailing`、`bottom`、`expanded.background` 互斥。收起胶囊仍可使用顶层 `background`。可用栈组合控件和画布，按需给根加 `padding`，给圆角留出空间。`size` 省略或使用下表，控件默认度量沿用 XL。
 
 | `expanded.size` 字段 | 含义 |
 | --- | --- |

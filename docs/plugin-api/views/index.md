@@ -16,7 +16,34 @@
 | `minimal` | 单个 View，空间不足时显示。宜用符号、封面或进度环 |
 | `expanded` | `leading`、`center`、`trailing`、`bottom`。Alert 和 Transient 至少填一个可用 Slot；Transient 也可改用[单根 View 与尺寸表](../publication.md#展开布局) |
 
-Activity 的各呈现可选。`expanded.size` 取 `s`（无 `bottom`）、`m`（默认）、`l` 或 `xl`（480 × 260 DIP，`bottom` 高 140 DIP）。
+Activity 的各呈现可选。`expanded.size` 取 `s`（仅顶行，高 52 DIP）、`m`（默认）、`l` 或 `xl`。
+
+### 展开体顶行高度
+
+声明 `@min_host 0.4.12` 后，分栏展开体可用 `expanded.header_height` 设置 `leading`、`center`、`trailing` 共用的顶行高度。单位 DIP，取非负有限数。省略时即使顶行为空也保留默认高度。S 没有 `bottom`，单根 `expanded.root` 没有分栏，两者都不能设置此项。
+
+| 档位 | 展开体宽 × 高 | 默认顶行 + 行距 + `bottom` | `header_height = 0` 时的 `bottom` |
+| --- | --- | --- | --- |
+| M | 380 × 144 | 56 + 12 + 40 | 340 × 108 |
+| L | 380 × 204 | 56 + 14 + 98 | 340 × 168 |
+| XL | 480 × 260 | 64 + 16 + 140 | 432 × 220 |
+
+正值只在顶行和 `bottom` 之间重新分配高度，列宽和外形由档位决定。例如 L 设为 `36` 时，`bottom` 高 `168 − 36 − 14 = 118`。有 `bottom` 时宿主会限制顶行高度，通常至少给正文留 20 DIP；小工作区以实际可用空间为准。
+
+设为 `0` 时忽略三个顶行 Slot 及其回调，取消行距，必须提供有内容的 `bottom`。例如[整页翻页](navigation.md#分页)时，可以让第一页有标题，第二页只显示读数：
+
+```lua
+local ui = island.ui
+local expanded = {
+  size = "l", header_height = 0,
+  bottom = ui.pager {
+    key = "transfer",
+    ui.vstack { key = "summary", spacing = 10,
+      ui.text("下载进度", { style = "title" }), ui.progress(0.64) },
+    ui.text("64 MB / 100 MB", { key = "details", style = "kpi" }),
+  },
+}
+```
 
 ### 侧边竖排
 

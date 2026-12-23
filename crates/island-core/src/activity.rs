@@ -221,6 +221,8 @@ impl ExpandedSize {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExpandedViews {
     pub size: ExpandedSize,
+    /// M/L/XL 的首选顶行高度（DIP）。省略沿用档位，零让 bottom 独占内边距以内的空间。
+    pub header_height: Option<f32>,
     pub leading: Option<View>,
     pub trailing: Option<View>,
     pub center: Option<View>,

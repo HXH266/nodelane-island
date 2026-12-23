@@ -682,7 +682,7 @@ fn transient_validates_before_replacement_and_stops_actions_at_end() {
         end
         t = island.transient {
             anchor = once {align_y = 0.75},
-            view = once {compact = compact, expanded = {size = "xl", bottom = ui.pager {label, ui.text("more")}}},
+            view = once {compact = compact, expanded = {size = "xl", header_height = 0, bottom = ui.pager {label, ui.text("more")}}},
             accent = "#ff9f0a",
             on_expand = function()
                 ready()
@@ -704,6 +704,9 @@ fn transient_validates_before_replacement_and_stops_actions_at_end() {
             {compact = {leading = ui.button(label, ready)}, expanded = {root = label}},
             {expanded = {root = label}},
             {compact = compact, expanded = {size = "s", bottom = label}},
+            {compact = compact, expanded = {root = label, header_height = 20}},
+            {compact = compact, expanded = {size = "s", header_height = 20, center = label}},
+            {compact = compact, expanded = {header_height = 0, center = label}},
         } do assert(not pcall(island.transient, {view = v})) end
         island.on("late", function() ready(); island.activity {id = "ack"} end)
     "##,
@@ -716,6 +719,7 @@ fn transient_validates_before_replacement_and_stops_actions_at_end() {
         island_core::activity::TransientAnchor::work_area(0.5, 0.75)
     );
     assert_eq!(first.accent, Some(Color::rgb(0xff9f0a)));
+    assert_eq!(first.views.expanded.header_height, Some(0.));
     let expanded = StageEvent::TransientExpanded(first.id.clone());
     assert!(host.route(expanded.clone()));
     let HostCommand::UpdateTransient(updated) = next(&host) else {
@@ -2116,6 +2120,61 @@ fn pager_recovers_invalid_pages_and_resolves_the_latest_action_after_reorder() {
     for n in ["1", "2"] {
         assert!(host.route(click.clone()));
         assert_eq!(text(&activity(&host).views.expanded.center), n);
+    }
+}
+
+#[test]
+fn pager_can_reclaim_the_header_and_restore_it_without_losing_the_current_page() {
+    let f = Fixture::new();
+    f.plugin(
+        "pages",
+        r#"
+        local ui, p, act = island.ui, require "island.presentation"
+        local function page(key)
+            return ui.button(ui.text(key), function() end, {key=key, frame={h=120}})
+        end
+        act = island.activity {state={height=32}, view=function(s)
+            return p.activity {
+                size="m", header_height=s.height, icon="Download", color=p.color.accent, title="资料",
+                bottom=ui.pager {
+                    key="details", page("summary"), page("full"),
+                    on_change=function(i) act:set {height=i == 1 and 32 or 0} end,
+                },
+            }
+        end}
+        for _, h in ipairs {false, "32", -1, -1e-60, 1e-60, 1e60, 0/0, math.huge} do
+            assert(not pcall(act.set, act, {height=h}))
+            assert(act.state.height == 32)
+        end
+        "#,
+    );
+    let host = f.start();
+    let mut stage = expanded_stage(next(&host), false);
+    let mut now = Duration::ZERO;
+    for (turn, key, height) in [
+        (None, "summary", 64.),
+        (Some(NavigationKey::PageDown), "full", 108.),
+        (Some(NavigationKey::PageUp), "summary", 64.),
+    ] {
+        if let Some(turn) = turn {
+            stage.handle(Input::Key(turn), now);
+            assert!(host.route(stage_event(&mut stage)));
+            stage.handle(Input::Command(next(&host)), now);
+        }
+        settle_stage(&mut stage, &mut now);
+        let mut buttons = 0;
+        stage.draw_commands(|c| {
+            if c.interactive && matches!(c.paint, layout::Paint::Button(_)) {
+                buttons += 1;
+                assert_eq!(
+                    c.node,
+                    &layout::NodeId::Stable(layout::Identity::Key(key.into()))
+                );
+                assert!((c.rect.height - height).abs() < 0.01);
+                assert!(stage.hit_test(c.rect.midpoint()).unwrap().button.is_some());
+            }
+        });
+        assert_eq!(buttons, 1);
     }
 }
 

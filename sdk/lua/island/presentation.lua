@@ -219,6 +219,7 @@ end
 
 ---@class IslandPresentationSpec
 ---@field size "s"|"m"|"l"|"xl" # "xl" is for activities only.
+---@field header_height? number # M/L/XL 顶行高度（DIP）；0 时只显示 bottom。
 ---@field icon IslandSymbolName
 ---@field color IslandColor
 ---@field background? IslandColor
@@ -243,6 +244,7 @@ function p.alert(spec)
     compact = { leading = leading, trailing = spec.status },
     expanded = {
       size = assert(spec.size, "size required"),
+      header_height = spec.header_height,
       leading = p.badge(spec.icon, spec.color, "icon", spec.background),
       center = p.titles(spec.title, spec.subtitle),
       trailing = spec.trailing, bottom = spec.bottom,

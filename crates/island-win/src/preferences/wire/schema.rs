@@ -655,6 +655,7 @@ variants!(ExpandedSize, S, M, L, Xl);
 record!(
     ExpandedViews,
     size,
+    header_height,
     leading,
     trailing,
     center,

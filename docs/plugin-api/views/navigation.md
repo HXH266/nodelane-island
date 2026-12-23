@@ -1,6 +1,8 @@
 # 分页与短列表
 
-同一档位内翻页用 `ui.pager`。更换整个展开体或改变 `size` 时，用 Activity 的 `state` 切换 `view`，或用 [Transient](../publication.md#transient) 的 `update` 替换 `view`。
+`ui.pager` 各页共用一个 Slot，翻页本身不改变顶行或展开体高度。每页需要不同标题或完全不同的排版时，设 [`header_height = 0`](index.md#展开体顶行高度)，把分页器放在 `bottom`，在每页内排版。
+
+要改变共用顶行的 `header_height` 或整个展开体的 `size`，用 Activity 的 `state` 切换 `view`，或用 [Transient](../publication.md#transient) 的 `update` 替换 `view`。例如将 `page` 初始化为 `1`，在[翻页通知](#翻页通知)中保存新页码，下一份快照用 `header_height = s.page == 1 and 36 or 0`。保持分页器 Key 和 Slot 一致，再给 `ui.pager` 传 `initial_page = s.page`，收起再展开时页码与顶行也会一致。`open_from` 直达不会发通知，需要直达时优先让各页自带标题。
 
 ## 分页
 

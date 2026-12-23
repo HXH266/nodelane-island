@@ -226,6 +226,7 @@ pub struct TextRun {
 
 /// 正文右侧为滚动条和文字间距预留的 DIP。
 pub const SCROLL_GUTTER: f32 = 8.;
+const SLIDER_HIT_HEIGHT: f32 = 20.;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScrollRun {
@@ -357,7 +358,7 @@ impl Paint {
     // 滑块命中高度至少为 20 DIP，不撑开原有进度行。
     pub(crate) fn control_bounds(&self, rect: Rect, radius: f32) -> (Rect, f32) {
         if matches!(self, Self::Slider(_)) {
-            let height = rect.height.max(20.);
+            let height = rect.height.max(SLIDER_HIT_HEIGHT);
             (
                 Rect::new(rect.x, rect.center().1 - height * 0.5, rect.width, height),
                 height * 0.5,
@@ -1916,38 +1917,55 @@ pub(crate) fn expanded_with_scroll(
         m.draw(&layer, Rect::new(0., 0., w, h), 1., None, &mut out);
         m.seen.clear();
     }
-    let gap = 12.0f32.min(spare(width));
-    let room = width - 2. * gap;
-    // 窄屏允许中栏截断，左右栏最多占 1/4、1/2，避免把顶行操作挤成零宽。
-    let mut lw = spec.row.min(room * 0.25);
-    if v.leading.is_none() {
-        lw = lw.min(spare(room));
+    // 顶行高度只分配纵向空间，左栏宽度仍按档位，避免换页时中栏文字重新换行。
+    let mut row = spec.row;
+    if tier != ExpandedSize::S
+        && let Some(requested) = v.header_height
+    {
+        let mut limit = h - 2. * spec.y;
+        if v.bottom.is_some() {
+            // 至少给正文留一个滑块的命中高度；矮屏原本不足时不再挤占。
+            limit = (limit - spec.gap - SLIDER_HIT_HEIGHT * ratio).max(spec.row);
+        }
+        row = (requested * ratio).clamp(0., limit);
+        if row == 0. {
+            spec.gap = 0.;
+        }
     }
-    let max_trailing = 88.0f32.min(room * 0.5);
-    let leading = m.root(v.leading.as_ref(), Slot::Leading, lw);
-    let center = m.root(v.center.as_ref(), Slot::Center, (room - lw).max(0.));
-    let trailing = m.root(v.trailing.as_ref(), Slot::Trailing, max_trailing);
-    let tw = trailing
-        .as_ref()
-        .map_or(36f32.min(spare(room)), |n| n.max.width.clamp(36., 88.))
-        .min(max_trailing);
-    let center_rect = Rect::new(x + lw + gap, spec.y, (room - lw - tw).max(0.), spec.row);
-    m.slot(
-        leading,
-        Rect::new(x, spec.y, lw, spec.row),
-        Align::Center,
-        &mut out,
-    );
-    m.slot(center, center_rect, Align::Start, &mut out);
-    m.slot(
-        trailing,
-        Rect::new(w - x - tw, spec.y, tw, spec.row),
-        Align::End,
-        &mut out,
-    );
+    if row > 0. {
+        let gap = 12.0f32.min(spare(width));
+        let room = width - 2. * gap;
+        // 窄屏允许中栏截断，左右栏最多占 1/4、1/2，避免把顶行操作挤成零宽。
+        let mut lw = spec.row.min(room * 0.25);
+        if v.leading.is_none() {
+            lw = lw.min(spare(room));
+        }
+        let max_trailing = 88.0f32.min(room * 0.5);
+        let leading = m.root(v.leading.as_ref(), Slot::Leading, lw);
+        let center = m.root(v.center.as_ref(), Slot::Center, (room - lw).max(0.));
+        let trailing = m.root(v.trailing.as_ref(), Slot::Trailing, max_trailing);
+        let tw = trailing
+            .as_ref()
+            .map_or(36f32.min(spare(room)), |n| n.max.width.clamp(36., 88.))
+            .min(max_trailing);
+        let center_rect = Rect::new(x + lw + gap, spec.y, (room - lw - tw).max(0.), row);
+        m.slot(
+            leading,
+            Rect::new(x, spec.y, lw, row),
+            Align::Center,
+            &mut out,
+        );
+        m.slot(center, center_rect, Align::Start, &mut out);
+        m.slot(
+            trailing,
+            Rect::new(w - x - tw, spec.y, tw, row),
+            Align::End,
+            &mut out,
+        );
+    }
     if tier != ExpandedSize::S {
         let bottom = m.root(v.bottom.as_ref(), Slot::Bottom, width);
-        let y = spec.y + spec.row + spec.gap;
+        let y = spec.y + row + spec.gap;
         m.slot(
             bottom,
             Rect::new(x, y, width, h - spec.y - y),

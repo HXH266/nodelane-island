@@ -254,9 +254,8 @@ fn compact_twenty_dip_cover_uses_the_specified_optical_inset() {
     );
 }
 
-#[test]
-fn every_expanded_tier_reserves_the_four_slot_budgets() {
-    let views = ActivityViews {
+fn filled_slots() -> ActivityViews {
+    ActivityViews {
         expanded: ExpandedViews {
             leading: Some(canvas(600., 600.)),
             center: Some(canvas(600., 600.)),
@@ -265,7 +264,12 @@ fn every_expanded_tier_reserves_the_four_slot_budgets() {
             ..ExpandedViews::default()
         },
         ..ActivityViews::default()
-    };
+    }
+}
+
+#[test]
+fn every_expanded_tier_reserves_the_four_slot_budgets() {
+    let views = filled_slots();
     for (tier, w, h, r, x, y, row, gap, bottom_h) in [
         (ExpandedSize::S, 380., 84., 36., 18., 16., 52., 0., 0.),
         (ExpandedSize::M, 380., 144., 38., 20., 18., 56., 12., 40.),
@@ -297,6 +301,38 @@ fn every_expanded_tier_reserves_the_four_slot_budgets() {
                 && p.rect.right() <= l.size.width
                 && p.rect.bottom() <= h));
         }
+    }
+}
+
+#[test]
+fn expanded_header_borrows_height_without_changing_columns_or_outer_size() {
+    for (tier, requested, row, y, height) in [
+        (ExpandedSize::M, 30.5, 30.5, 60.5, 65.5),
+        (ExpandedSize::L, 90., 90., 122., 64.),
+        (ExpandedSize::Xl, f32::MAX, 184., 220., 20.),
+    ] {
+        let mut views = filled_slots();
+        let default = expanded(&views, tier, 800., &Monospace);
+        views.expanded.header_height = Some(requested);
+        let custom = expanded(&views, tier, 800., &Monospace);
+        assert_eq!(default.size, custom.size);
+        for s in [Slot::Leading, Slot::Center, Slot::Trailing] {
+            let mut expected = slot(&default, s).rect;
+            expected.height = row;
+            assert_eq!(slot(&custom, s).rect, expected);
+        }
+        let bottom = slot(&custom, Slot::Bottom).rect;
+        assert_eq!((bottom.y, bottom.height), (y, height));
+
+        views.expanded.header_height = Some(0.);
+        let full = expanded(&views, tier, 800., &Monospace);
+        assert_eq!(full.primitives.len(), 1);
+        let inset = slot(&default, Slot::Center).rect.y;
+        let body = slot(&full, Slot::Bottom).rect;
+        assert_eq!(
+            body,
+            Rect::new(bottom.x, inset, bottom.width, full.size.height - 2. * inset)
+        );
     }
 }
 
