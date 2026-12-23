@@ -30,8 +30,8 @@ pub(super) fn container(kind: UIA_CONTROLTYPE_ID) -> bool {
     .contains(&kind)
 }
 
-pub(super) fn tab_close(tab: RECT, button: RECT, label: &str) -> bool {
-    if intersection(tab, button) != Some(button) || tab == button {
+pub(super) fn tab_button(tab: Option<RECT>, button: RECT, label: &str) -> bool {
+    if tab.is_some_and(|t| intersection(t, button) != Some(button) || t == button) {
         return false;
     }
     let width = button.right.saturating_sub(button.left);
@@ -40,20 +40,35 @@ pub(super) fn tab_close(tab: RECT, button: RECT, label: &str) -> bool {
         return false;
     }
     let label = label.trim();
-    [
-        "Close",
-        "Close tab",
-        "CloseTab",
-        "TabCloseButton",
-        "关闭",
-        "关闭标签页",
-        "关闭选项卡",
-        "關閉",
-        "關閉分頁",
-        "關閉索引標籤",
-    ]
-    .iter()
-    .any(|name| label.eq_ignore_ascii_case(name))
+    let names: &[&str] = if tab.is_some() {
+        &[
+            "Close",
+            "Close tab",
+            "CloseTab",
+            "TabCloseButton",
+            "关闭",
+            "关闭标签页",
+            "关闭选项卡",
+            "關閉",
+            "關閉分頁",
+            "關閉索引標籤",
+        ]
+    } else {
+        &[
+            "New tab",
+            "NewTab",
+            "NewTabButton",
+            "new-tab-button",
+            "tabs-newtab-button",
+            "新标签页",
+            "新建标签页",
+            "新建选项卡",
+            "新分頁",
+            "新增分頁",
+            "新增索引標籤",
+        ]
+    };
+    names.iter().any(|name| label.eq_ignore_ascii_case(name))
 }
 
 /// 有些文档栏只把当前文档的关闭按钮暴露在普通分组中。
@@ -151,7 +166,7 @@ impl Scan<'_> {
         let mut previous: Option<IUIAutomationElement> = None;
         let mut row = DocumentRow::default();
         let mut direct = None;
-        // SAFETY: 逐个读取当前 MTA 的元素；只有标签内的按钮才读标识和名称。
+        // SAFETY: 逐个读取当前 MTA 的元素；只读标签内或窗口首行按钮的标识和名称。
         unsafe {
             while self.remaining > 0 && Instant::now() < self.deadline {
                 self.remaining -= 1;
@@ -180,14 +195,16 @@ impl Scan<'_> {
                     self.children(node, depth - 1, Some(bounds));
                 } else if kind == UIA_ButtonControlTypeId {
                     direct = Some(bounds);
-                    if let Some(tab) = tab
-                        && intersection(self.band, bounds) == Some(bounds)
+                    // 新建标签页按钮可能在标签栏外，不能要求它有 TabItem 祖先或出现在标签栏之后。
+                    let height = bounds.bottom.saturating_sub(bounds.top);
+                    if intersection(self.band, bounds) == Some(bounds)
+                        && (tab.is_some() || bounds.top.saturating_sub(self.band.top) <= height)
                         && (node
                             .CurrentAutomationId()
-                            .is_ok_and(|id| tab_close(tab, bounds, &id.to_string()))
+                            .is_ok_and(|id| tab_button(tab, bounds, &id.to_string()))
                             || node
                                 .CurrentName()
-                                .is_ok_and(|name| tab_close(tab, bounds, &name.to_string())))
+                                .is_ok_and(|name| tab_button(tab, bounds, &name.to_string())))
                     {
                         self.buttons.push(bounds);
                     }
@@ -299,8 +316,8 @@ pub(super) fn watch(
                     continue;
                 };
                 scan.children(&root, 12, None);
-                // 超时或预算用尽不代表已确认标签消失。
-                if scan.buttons.is_empty()
+                // 可能只扫到标签栏外的「新建标签页」。扫描中断时不能据此撤销旧订阅和快照。
+                if (scan.buttons.is_empty() || (slot.is_some() && scan.strip.is_none()))
                     && (scan.remaining == 0 || Instant::now() >= scan.deadline)
                 {
                     continue;

@@ -190,7 +190,7 @@ pub enum Input {
     /// 自动入口切换展开状态，插件操作只展开；两者都不启动键盘导航。
     OpenActivity(ActivityId, bool),
     Viewport(Viewport),
-    /// 当前 Dock 屏幕的关闭按钮完整快照，与 Viewport.work 同坐标系的 DIP；空列表清除。
+    /// 当前 Dock 屏幕的关闭和新建标签页按钮快照，与 Viewport.work 同坐标系的 DIP；空列表清除。
     CloseButtons(Vec<Rect>),
     /// The current Windows animation setting, retained under either override.
     ReducedMotion(bool),

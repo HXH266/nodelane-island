@@ -670,7 +670,7 @@ impl Panel {
         let behavior = group(c)
             .child(switch(
                 "避让关闭按钮",
-                Some("停靠在顶部时，自动让开窗口和标签页的关闭按钮。贴在桌面顶栏时保持原位。"),
+                Some("在顶部让开窗口和标签页的关闭按钮，以及浏览器的「新建标签页」按钮。贴在桌面顶栏时保持原位。"),
                 env.avoid_close_buttons,
                 Command::AvoidCloseButtons,
             ))

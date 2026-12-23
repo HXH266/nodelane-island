@@ -1,4 +1,4 @@
-use super::tabs::{container, tab_close};
+use super::tabs::{container, tab_button};
 use super::*;
 use windows::Win32::UI::Accessibility::{
     UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_TabControlTypeId,
@@ -132,14 +132,23 @@ fn project_only_the_visible_part_on_the_dock_monitor() {
 }
 
 #[test]
-fn reject_non_close_buttons_and_unrelated_content() {
+fn only_match_close_inside_a_tab_and_new_tab_outside_it() {
     let tab = rect(100, 8, 300, 44);
     let close = rect(270, 14, 294, 38);
-    assert!(tab_close(tab, close, "Close tab"));
-    assert!(tab_close(tab, close, "关闭标签页"));
-    assert!(!tab_close(tab, close, "Mute tab"));
-    assert!(!tab_close(tab, tab, "Close tab"));
-    assert!(!tab_close(tab, rect(270, 314, 294, 338), "Close"));
+    assert!(tab_button(Some(tab), close, "Close tab"));
+    assert!(tab_button(Some(tab), close, "关闭标签页"));
+    assert!(!tab_button(Some(tab), close, "Mute tab"));
+    assert!(!tab_button(Some(tab), tab, "Close tab"));
+    assert!(!tab_button(Some(tab), rect(270, 314, 294, 338), "Close"));
+    let new = rect(294, 8, 322, 44);
+    for label in ["新标签页", "新建标签页", "New Tab", "NewTabButton"] {
+        assert!(tab_button(None, new, label));
+        assert!(!tab_button(Some(tab), close, label));
+    }
+    for label in ["+", "Close", "Search tabs", "新建标签页组"] {
+        assert!(!tab_button(None, new, label));
+    }
+    assert!(!tab_button(None, tab, "New tab"));
     assert!(!container(UIA_DocumentControlTypeId));
     assert!(!container(UIA_EditControlTypeId));
     assert!(container(UIA_TabControlTypeId));

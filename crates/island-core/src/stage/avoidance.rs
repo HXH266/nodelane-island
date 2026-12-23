@@ -44,19 +44,23 @@ impl Avoidance {
     fn escape(&self, home: Rect, work: Rect) -> Option<Point> {
         let right = work.right() - home.width - TOP_MARGIN;
         let bottom = work.bottom() - home.height - TOP_MARGIN;
-        let mut r = home;
-        while r.y <= bottom {
-            r.x = home.x;
-            let mut next_y = f32::INFINITY;
+        // 先在五个胶囊高度内逐列向右找；右侧也放不下，再从原横坐标继续向下。
+        let split = home.y + 5. * home.height;
+        for (start, end) in [(home.y, split.min(bottom)), (split, bottom)] {
+            let mut r = home;
             while r.x <= right {
-                let Some(b) = self.blocker(r) else {
-                    return Some(Point::new(r.x, r.y));
-                };
-                // 本行被挡满时，最先越过的按钮下沿才可能打开空位。
-                next_y = next_y.min(b.bottom() + GAP);
-                r.x = b.right() + GAP;
+                r.y = start;
+                let mut next_x = f32::INFINITY;
+                while r.y <= end {
+                    let Some(b) = self.blocker(r) else {
+                        return Some(Point::new(r.x, r.y));
+                    };
+                    // 本列被挡满时，最先越过的按钮右沿才可能打开空位。
+                    next_x = next_x.min(b.right() + GAP);
+                    r.y = b.bottom() + GAP;
+                }
+                r.x = next_x;
             }
-            r.y = next_y;
         }
         None
     }
