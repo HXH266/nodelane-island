@@ -117,8 +117,8 @@ impl ShellIcon {
         unsafe {
             if let Ok(rect) = Shell_NotifyIconGetRect(&id) {
                 Ok(POINT {
-                    x: rect.left,
-                    y: rect.bottom,
+                    x: (rect.left + rect.right) / 2,
+                    y: (rect.top + rect.bottom) / 2,
                 })
             } else {
                 let mut cursor = POINT::default();
