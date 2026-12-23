@@ -21,14 +21,9 @@
 
 点击展开，拖出单独停放，拖回就能融合。内容由插件提供，可在[插件商店](https://island.nodelane.net/#plugins)按需安装。
 
-[**下载**](https://github.com/Wy2926/nodelane-island/releases/latest) | [官网](https://island.nodelane.net/) | [反馈](https://github.com/Wy2926/nodelane-island/issues) | [插件开发](#插件开发) | [插件仓库](https://github.com/Wy2926/nodelane-island-plugin) | [SDK](sdk)
+[**下载**](https://github.com/Wy2926/nodelane-island/releases/latest) | [官网](https://island.nodelane.net/) | [使用指南](docs/usage.md) | [插件开发](#插件开发) | [反馈](https://github.com/Wy2926/nodelane-island/issues) | [Code signing policy](#code-signing-policy)
 
 </div>
-
-> **想做自己的插件，但不会写 Lua？** 把[示例插件](https://github.com/Wy2926/nodelane-island-plugin/blob/main/sdk/examples/my-status.lua)和 [API 参考](docs/plugin-api/index.md)发给 AI 助手，试着说：「帮我写一个 NodeLane Island 插件，每隔 45 分钟提醒我起身走动，间隔可以在设置里修改。」[如何试运行插件 →](#插件开发)
-
-> [!WARNING]
-> 请仅从「[安装](#安装)」列出的官网或 GitHub Releases 下载并核对 SHA-256，勿使用第三方重新打包的版本。
 
 ## 界面预览
 
@@ -40,61 +35,35 @@
 
 ## 安装
 
-**系统要求：Windows 11 x64 或 Windows 10 22H2 x64（Build 19045）。** 两者共用同一个安装包。安装仅对当前用户生效，无需管理员权限。
+**Windows 11 x64 或 Windows 10 22H2 x64（Build 19045）。** 仅为当前用户安装，无需管理员权限。
 
-1. 从[官网](https://island.nodelane.net/#get)或 [GitHub Releases](https://github.com/Wy2926/nodelane-island/releases/latest) 下载并运行 `Island-<版本>-windows-x64-setup.exe`。首次安装默认勾选「创建桌面快捷方式」，可取消。
-2. 全新安装后首次启动会打开「插件 → 发现」。勾选想用的插件，点击「安装所选」。也可以跳过，稍后再装。
-3. 点击系统托盘的黑白 **N** 打开「NodeLane Island 插件与偏好」。在左侧「插件」下点击已安装的插件，即可进入它的设置。
+1. 从[官网](https://island.nodelane.net/#get)或 [GitHub Releases](https://github.com/Wy2926/nodelane-island/releases/latest) 下载并核对 SHA-256。运行 `*-setup.exe`，或解压[免安装版](docs/distribution.md#免安装版zip)后启动 `island.exe`。
+2. 点击系统托盘的黑白 **N**，进入「插件 → 发现」，找到需要的插件并点击「安装」。安装版全新安装后首次启动还可勾选多个插件，点击「安装所选」。
+3. 在「已安装」中调整插件设置或导入本地 `.island` 文件。
 
 ![插件与偏好中的「发现」页：选择正在播放、计时器和天气，点击右下角的「安装所选」](docs/images/discover.webp)
 
-安装版和[免安装版（ZIP）](docs/distribution.md#免安装版zip)发现新版时会提醒一次。在「关于」点击「下载更新」，可查看进度、速度或取消下载。完成后选择「立即重启更新」，或选「退出时更新」等下次从托盘退出时更新。ZIP 版只更新原目录内的程序文件。详见[安装、升级与卸载](docs/distribution.md)。
+在「关于」检查应用更新，在「插件 → 可更新」管理插件更新。详见[安装、升级与卸载](docs/distribution.md)和[隐私政策](https://island.nodelane.net/policy.html#privacy)。
 
-## 快捷键
+## 常用操作
 
-在「插件与偏好 → 快捷键」可为打开偏好、暂停或恢复显示、展开或收起任一活动以及[插件自定义操作](docs/plugin-api/commands.md)设置快捷键。已有插件自动支持活动快捷键，所有命令默认不占键。
+- **移动**：左键拖出单个活动，右键或 `Alt` + 左键拖动整条胶囊。拖到屏幕边缘或底部任务栏即可吸附。
+- **展开与收起**：点击活动展开，点击岛外收起。可在「快捷键」中为常用活动设置组合键。
+- **减少打扰**：在「岛与环境」设置自动隐藏、全屏避让和截图中隐藏，在「打扰与渠道」调整提醒音。
 
-按活动快捷键展开，默认不抢焦点。再按一次只收起该活动。鼠标首次移入再移出 450 毫秒后也会收起。点击岛外收起所有手动展开的内容，提醒照常显示。
+[停靠与隐藏](docs/usage.md#调整停靠区) · [快捷键](docs/usage.md#快捷键) · [提醒声音](docs/usage.md#提醒声音) · [插件管理](docs/usage.md#安装与更新插件)
 
-点击组合键或「未设置」开始录制，按 `Esc` 取消。「按键查找」可反查归属。岛内冲突可确认重新分配，其他应用占用时保留原键。点击行尾「…」可停用、启用或清除绑定。
+## Code signing policy
 
-## 提醒声音
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
 
-在「插件与偏好 → 打扰与渠道」开启或关闭响铃，选择默认提醒音，调整音量。关闭响铃仍显示提醒。旧插件自动跟随宿主默认音。若只想让计时器使用「钟声」，在「计时结束」的「提醒声音」中选择它，点击播放图标试听。也可从「插件 → 已安装 → 渠道与诊断」逐项设置。
+目前仅在 [GitHub Actions](https://github.com/Wy2926/nodelane-island/actions/workflows/signpath.yml) 中测试 Windows 代码签名。**v0.4.12 正式下载包未使用 Windows 代码签名。** 应用内更新独立使用 Ed25519 验签。
 
-选择「插件默认」跟随作者设置，插件未指定时使用全局默认提醒音。也可选择插件随包提供的声音或「无声音」。提醒首次显示时默认响一次。插件可声明循环响铃，提醒结束或被抢占时停止。[为插件声明声音 →](docs/plugin-api/header.md#提醒声音)
-
-在声音列表中点击「选择本地声音…」，可导入 16 位 PCM WAV（单声道或双声道，最长 5 秒，最大 2 MiB）。导入后可跨渠道复用，也可在「打扰与渠道 → 本地声音」试听或移除。确认移除后，Island 只删除 `%APPDATA%\Island\sounds` 中的副本，保留原文件。若全局默认提醒音使用了它，将恢复为「清脆」；选用它的渠道将恢复为「插件默认」。
-
-## 调整停靠区
-
-在「岛与环境」按分类调整停靠与外观、行为与动效、隐藏与捕获以及登录时启动。
-
-- **停靠区位置**：默认顶部居中。上下边各有左、中、右三个预设，左右边各有一个居中预设。按住右键或 `Alt` + 左键拖动整条停靠区，松手吸附到最近的工作区边缘。点击示意图即可恢复预设。
-- **避让关闭按钮**：默认开启。顶部收起的停靠区会让开窗口和标签页的关闭按钮，以及浏览器的「新建标签页」按钮。先垂直下移，向下找了 5 个停靠区高度仍没有空位，再向右找。右侧也放不下时，回到原横坐标继续向下找。原位可用后自动归位，手动拖动以新位置为准。贴在外部桌面顶栏时保持原位。
-- **任务栏吸附**：左键把单个活动拖入底部任务栏的左半或右半，预览后松手即可独立停放；拖到已有胶囊上松手则合并。右键或 `Alt` + 左键可拖动整条胶囊。每屏每侧最多一条，停靠区优先。位置被占或空隙不足时暂退到同侧工作区，空出后自动回去。拖回桌面即可移出，`Esc` 取消。Windows 11 可试用[可选占位模块](scripts/taskbar/README.md)，让窗口列表为停靠区腾出宽度。
-- **拖出与吸附**：左键拖动单个活动即可撕出。拖出的胶囊可以自由停放，也可以吸附四边或拖回其他胶囊合并。左右侧竖排，文字和图标保持正向，悬停精简单元向内显示横向读数，点击向内展开。
-- **鼠标停留时展开**：默认点击展开。开启后，鼠标在停靠区或拖出的活动上停稳 0.3 秒即可展开，停在同一胶囊的另一活动上 0.15 秒即可切换。单击始终立即生效。
-- **自动隐藏停靠区**：默认关闭。开启后可选「移出即隐藏」或移出 1–10 秒后隐藏，默认 3 秒。停靠区和贴在工作区边缘或任务栏内的胶囊各自缩成小黑条，自由停放的胶囊保持显示。在黑条上停稳 0.2 秒或收到提醒时，恢复对应胶囊。
-- **全屏 / 最大化时隐藏**：全屏默认开启，只有允许全屏穿透的强提醒和对应胶囊可见。最大化默认关闭，开启后工作区内的停靠区会缩成小黑条，悬停即可恢复。任务栏内的停靠区照常显示，因空间不足退回工作区后按移出延迟收起。只开最大化隐藏时，延迟固定为 3 秒。两项各有白名单，点击对应行的「添加应用…」选择 `.exe`，按文件名匹配。白名单应用照常显示。例如，只把浏览器加入最大化白名单，最大化浏览网页时岛照常显示，全屏看视频时仍会隐藏。
-- **截图中隐藏**：默认关闭。开启后，截图和屏幕录制中不显示岛。对应 `config.toml` 顶层的 `screenshot_hide = true`。无论开关是否开启，输入窗都会随交互区域收紧，减少截图工具误选整个工作区的情况。
-- **精简触发长度**：例如设为「工作区的 30%」，横排按宽度、竖排按高度计算，超过阈值时低优先级的活动逐个精简。想让某个插件优先完整显示，可在「总览与停靠 → 停靠顺位」把它往前移。
-
-![岛与环境的分类设置：停靠与外观、行为与动效及默认开启的避让关闭按钮](docs/images/preferences.webp)
-
-点击任一胶囊的三点，在「[更多](docs/design/visual-and-motion.md#31-dock-按需唤出与更多)」查看本组折叠的活动。停靠区还会列出未显示的按需活动。
-
-## 安装与更新插件
-
-- **商店安装**：在「[插件与偏好](docs/design/preferences.md) → 插件 → 发现」搜索插件，点击「安装」。点击「插件源」可[添加或管理来源](docs/design/updates-and-store.md#插件商店)。
-- **本地安装**：在「已安装」中导入 `.island` 文件。安装版也可直接双击插件包，查看详情后确认安装。
-- **更新插件**：正常启动时默认自动更新签名公钥相同、兼容且无冲突的插件，仍需处理的新版在岛上汇总提醒。运行中每 30 分钟静默检查，只刷新列表和侧栏角标。点击「插件」进入「发现」，点击提醒中的「查看更新」直达「可更新」，可逐项或批量更新，也可关闭启动时自动更新。
-
-安装记录原子替换后，新版立即生效并热重载，已停用或被安全模式隔离的插件保持原状态。替换前出错，旧版继续运行；新版初始化失败则保留新版，可在「已安装」的插件详情中查看诊断并重载。
+[@Wy2926](https://github.com/Wy2926) 负责代码提交、审核外部贡献和手动批准正式签名。详见[代码签名政策](https://island.nodelane.net/policy.html)及[隐私政策](https://island.nodelane.net/policy.html#privacy)。
 
 ## 插件开发
 
-NodeLane Island 内置 LuaJIT 2.1。一个 `.lua` 文件就能写插件，宿主负责布局和动效。在宿主仓库根目录运行以下命令，将插件仓库放在同级目录：
+一个 [`.lua` 文件](https://github.com/Wy2926/nodelane-island-plugin/blob/main/sdk/examples/my-status.lua)就能写插件，宿主负责布局和动效。在宿主仓库根目录运行：
 
 ```powershell
 git clone https://github.com/Wy2926/nodelane-island-plugin.git ..\island-plugins
@@ -179,3 +148,13 @@ cargo test --release --locked -p island --features dev-tools --test desktop --te
 ## 开源协议
 
 NodeLane Island 采用 [GNU 通用公共许可证第 3 版（GPL-3.0-only）](LICENSE) 发布。第三方组件和资源保留各自的许可，详见[第三方声明](docs/third-party.md)。
+
+## Star History
+
+<a href="https://www.star-history.com/?repos=wy2926%2Fnodelane-island&type=date&legend=top-left">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=wy2926/nodelane-island&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=wy2926/nodelane-island&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=wy2926/nodelane-island&type=date&legend=top-left" />
+ </picture>
+</a>
