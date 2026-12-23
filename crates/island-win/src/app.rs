@@ -1735,6 +1735,9 @@ impl App {
         }
         // 临时窗必须先用交接后的实际来源覆盖试绘帧，才能显示。
         self.set_windows_visible(show)?;
+        if show && has_blobs {
+            self.stage.record_presented_alerts();
+        }
         self.sync_taskbar_order(false);
         let region_changed = self.captured.is_none() && self.update_region()?;
         // 输入窗随交互轮廓移动后，按新的客户区原点重新放置分层编辑子窗。

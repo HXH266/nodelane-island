@@ -1,7 +1,7 @@
 //! Dock 和各 Detached Blob 独立仲裁单元与展开位（ADR-0008）。
 use crate::{
     activity::*,
-    prefs::ChannelMeta,
+    prefs::{ChannelMeta, PluginSound},
     scene::{Anchor, GroupId},
 };
 use std::{cmp::Reverse, collections::BTreeMap, mem::discriminant, sync::Arc, time::Duration};
@@ -93,16 +93,17 @@ impl Notice {
 }
 
 /// A user setting overrides only the fields it supplies.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ChannelOverride {
     pub resident: Option<Residency>,
     pub level: Option<InterruptionLevel>,
     pub enabled: Option<bool>,
     pub break_fullscreen: Option<bool>,
+    pub sound: Option<Arc<str>>,
 }
 
 impl ChannelOverride {
-    pub fn apply(self, base: ChannelPolicy) -> ChannelPolicy {
+    pub fn apply(&self, base: ChannelPolicy) -> ChannelPolicy {
         match base {
             ChannelPolicy::Activity { resident } => ChannelPolicy::Activity {
                 resident: self.resident.unwrap_or(resident),
@@ -114,7 +115,7 @@ impl ChannelOverride {
         }
     }
 
-    pub(crate) fn breaks_fullscreen(self, policy: ChannelPolicy) -> bool {
+    pub(crate) fn breaks_fullscreen(&self, policy: ChannelPolicy) -> bool {
         self.break_fullscreen == Some(true) && policy.is_prominent()
     }
 }
@@ -127,6 +128,7 @@ pub struct PluginPolicy {
     pub priority: Option<u8>,
     pub channels: BTreeMap<Arc<str>, ChannelPolicy>,
     pub channel_meta: BTreeMap<Arc<str>, ChannelMeta>,
+    pub sounds: BTreeMap<Arc<str>, PluginSound>,
     pub overrides: BTreeMap<Arc<str>, ChannelOverride>,
 }
 
@@ -138,6 +140,7 @@ impl Default for PluginPolicy {
             priority: None,
             channels: BTreeMap::new(),
             channel_meta: BTreeMap::new(),
+            sounds: BTreeMap::new(),
             overrides: BTreeMap::new(),
         }
     }
@@ -289,7 +292,22 @@ impl PluginPolicy {
     }
 
     pub(crate) fn channel_override(&self, name: &str) -> ChannelOverride {
-        self.overrides.get(name).copied().unwrap_or_default()
+        self.overrides.get(name).cloned().unwrap_or_default()
+    }
+
+    /// 旧渠道跟随宿主默认音；显式选择「无声音」也能覆盖插件默认值。
+    pub fn alert_sound(&self, name: &str) -> &str {
+        self.overrides
+            .get(name)
+            .and_then(|v| v.sound.as_deref())
+            .unwrap_or_else(|| self.declared_sound(name))
+    }
+
+    pub fn declared_sound(&self, name: &str) -> &str {
+        self.channel_meta
+            .get(name)
+            .and_then(|v| v.sound.as_deref())
+            .unwrap_or("default")
     }
 
     /// 诊断与紧凑菜单使用同一套回退和覆盖规则，不把插件的原始引用当成可配置的渠道。
@@ -1061,20 +1079,41 @@ impl Arbiter {
             .min()
     }
 
-    // 宿主只需要首次呈现回执，重排、抢占后恢复都不重复报告。
-    pub(crate) fn record_host_alert(&mut self, visible: impl FnOnce() -> bool) -> Option<Arc<str>> {
-        if let Some(Owner::Alert(id)) = self.decision.expanded(Anchor::Dock)
-            && id.plugin.as_ref() == HOST_ALERT_CHANNEL
-            && let Some(a) = self.alerts.iter_mut().find(|a| a.snapshot.id == *id)
-            && a.channel.as_ref() == HOST_ALERT_CHANNEL
-            && !a.shown
-            && !id.id.starts_with(PREVIEW_ALERT_PREFIX)
-            && visible()
-        {
-            a.shown = true;
-            return Some(id.id.clone());
+    pub(crate) fn alert_still_shown(&self, id: &AlertId, channel: &str) -> bool {
+        // 同一批次撤回后复用 ID 的新提醒还未首显，不能继承旧循环。
+        self.alerts
+            .iter()
+            .any(|a| a.shown && a.active() && a.snapshot.id == *id && a.channel.as_ref() == channel)
+    }
+
+    // 首次可见即消费回执，即使当时静音，更新、换组和抢占后恢复也不补响。
+    pub(crate) fn record_alert(
+        &mut self,
+        id: &AlertId,
+        visible: impl FnOnce() -> bool,
+    ) -> Option<(ChannelId, InterruptionLevel, bool)> {
+        let a = self.alerts.iter_mut().find(|a| a.snapshot.id == *id)?;
+        if a.shown || !a.active() || !visible() {
+            return None;
         }
-        None
+        a.shown = true;
+        // 舞台策略可能落后于刚受理的选音；这里只确认首显，由宿主后台读取最新开关和声音。
+        if id.plugin.as_ref() == HOST_ALERT_CHANNEL
+            && (a.channel.as_ref() != HOST_ALERT_CHANNEL || id.id.starts_with(PREVIEW_ALERT_PREFIX))
+        {
+            return None;
+        }
+        Some((
+            ChannelId {
+                plugin: id.plugin.clone(),
+                channel: a.channel.clone(),
+            },
+            a.level,
+            self.policies
+                .get(&id.plugin)
+                .and_then(|p| p.channel_meta.get(&a.channel))
+                .is_some_and(|meta| meta.loop_sound),
+        ))
     }
 
     pub fn expire(&mut self, now: Duration) {

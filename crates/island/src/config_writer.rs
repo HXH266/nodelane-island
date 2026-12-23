@@ -180,6 +180,50 @@ fn write_config(path: &Path, edits: &[ConfigEdit]) -> Result<bool> {
     update_config(path, |table| apply_batch(table, edits).map(drop))
 }
 
+// 从完整配置找引用，停用、已卸载插件保留的渠道也要一起复原。
+pub(super) fn local_sound_refs(file: &Table, mut visit: impl FnMut(&[&str], &str, &str)) {
+    let mut check = |keys: &[&str], value: Option<&Value>| {
+        if let Some((hash, name)) = value
+            .and_then(Value::as_str)
+            .and_then(island_core::prefs::local_sound)
+        {
+            visit(keys, hash, name);
+        }
+    };
+    check(
+        &["alert_sound", "default"],
+        file.get("alert_sound").and_then(|v| v.get("default")),
+    );
+    let Some(plugins) = file.get("plugins").and_then(Value::as_table) else {
+        return;
+    };
+    for (id, plugin) in plugins {
+        let Some(channels) = plugin.get("channels").and_then(Value::as_table) else {
+            continue;
+        };
+        for (channel, prefs) in channels {
+            check(
+                &["plugins", id, "channels", channel, "sound"],
+                prefs.get("sound"),
+            );
+        }
+    }
+}
+
+fn reset_sound(path: &Path, hash: &str) -> Result<()> {
+    update_config(path, |file| {
+        // 外部编辑触发重试时重新找引用，不能复原已改选其他声音的渠道。
+        let mut edits = vec![ConfigEdit::new(&["alert_sound", "local", hash], None, None)];
+        local_sound_refs(file, |keys, used, _| {
+            if used.eq_ignore_ascii_case(hash) {
+                edits.push(ConfigEdit::new(keys, None, None));
+            }
+        });
+        apply_batch(file, &edits).map(drop)
+    })
+    .map(drop)
+}
+
 type Validate<'a> = dyn Fn(&str, &Table, &[&str]) -> Result<Table> + 'a;
 type Touched = BTreeMap<String, BTreeSet<String>>;
 

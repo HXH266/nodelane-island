@@ -16,6 +16,7 @@ mod probe;
 mod region;
 pub mod registry;
 mod render;
+pub mod sound;
 #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
 mod spike;
 mod taskbar;

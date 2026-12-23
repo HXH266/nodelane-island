@@ -305,6 +305,7 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
                 ChannelEdit::Enabled(v) => policy.enabled = Some(*v),
                 ChannelEdit::Resident(v) => policy.resident = Some(*v),
                 ChannelEdit::BreakFullscreen(v) => policy.break_fullscreen = Some(*v),
+                ChannelEdit::Sound(v) => policy.sound = v.as_deref().map(Into::into),
                 ChannelEdit::Reset => *policy = Default::default(),
             }
         }
@@ -384,6 +385,14 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
         }
         Command::AvoidCloseButtons(value) => s.environment.avoid_close_buttons = *value,
         Command::ExpandOnHover(value) => s.environment.expand_on_hover = *value,
+        Command::SoundEnabled(value) => s.environment.alert_sound.enabled = *value,
+        Command::SoundVolume(value) => s.environment.alert_sound.volume = *value,
+        Command::DefaultSound(value) => s.environment.alert_sound.default = value.clone(),
+        Command::RemoveSound(key) => {
+            assert_eq!(&s.environment.alert_sound.default, key);
+            s.environment.local_sounds = Arc::default();
+            s.environment.alert_sound.default = island_core::prefs::AlertSound::default().default;
+        }
         Command::Enable(id, enabled) => {
             let p = Arc::make_mut(&mut s.plugins)
                 .iter_mut()
@@ -562,6 +571,9 @@ pub fn catalog() -> Snapshot {
     s.environment.version = env!("CARGO_PKG_VERSION").into();
     s.environment.update = AppUpdate::Current;
     s.environment.luajit = "LuaJIT 2.1".into();
+    s.environment.alert_sound.default = format!("local:{}:风铃", "a".repeat(64));
+    s.environment.local_sounds =
+        [(s.environment.alert_sound.default.clone(), "风铃".into())].into();
     let mut shortcuts = Shortcut::host();
     for (plugin, id, label, key) in [
         (
@@ -764,14 +776,14 @@ pub fn catalog() -> Snapshot {
                         "live".into(),
                         ChannelMeta {
                             label: Some("实时进度".into()),
-                            description: None,
+                            ..Default::default()
                         },
                     ),
                     (
                         "end".into(),
                         ChannelMeta {
                             label: Some("结束提醒".into()),
-                            description: None,
+                            ..Default::default()
                         },
                     ),
                 ]

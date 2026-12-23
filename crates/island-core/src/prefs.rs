@@ -211,11 +211,50 @@ impl SettingsSchema {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChannelMeta {
     /// Display the Channel id when its Header omits a label.
     pub label: Option<Arc<str>>,
     pub description: Option<Arc<str>>,
+    pub sound: Option<Arc<str>>,
+    pub loop_sound: bool,
+}
+
+pub const BUILTIN_SOUNDS: [(&str, &str); 5] = [
+    ("builtin:clear", "清脆"),
+    ("builtin:soft", "轻柔"),
+    ("builtin:drop", "水滴"),
+    ("builtin:bell", "钟声"),
+    ("builtin:radar", "雷达"),
+];
+
+/// 本地副本按内容去重；文件名只用于展示，不参与路径拼接。
+pub fn local_sound(key: &str) -> Option<(&str, &str)> {
+    let (hash, name) = key.strip_prefix("local:")?.split_once(':')?;
+    (hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit())).then_some((hash, name))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlertSound {
+    pub enabled: bool,
+    pub volume: u8,
+    pub default: String,
+}
+
+impl Default for AlertSound {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            volume: 70,
+            default: BUILTIN_SOUNDS[0].0.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PluginSound {
+    pub label: String,
+    pub file: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

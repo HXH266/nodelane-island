@@ -1,7 +1,7 @@
 //! 偏好窗口和宿主之间的值边界。页面不持有文件、VM、凭据库或窗口句柄。
 use super::{
-    PluginHealth, PluginIcon, PrefsActionEvent, PrefsPage, PreviewResponse, PreviewUnavailable,
-    SettingValue, SettingValues, SettingsSchema,
+    AlertSound, PluginHealth, PluginIcon, PrefsActionEvent, PrefsPage, PreviewResponse,
+    PreviewUnavailable, SettingValue, SettingValues, SettingsSchema,
 };
 use crate::{
     AutoHideDelay, DockPosition, Hotkey, HotkeyConfig, IslandScale, MinimalThreshold,
@@ -111,6 +111,7 @@ impl PluginPolicy {
                     prefs.enabled.is_some()
                         || prefs.level.is_some()
                         || prefs.break_fullscreen.is_some()
+                        || prefs.sound.is_some()
                 }
             };
             Channel {
@@ -237,6 +238,9 @@ impl Shortcut {
 
 #[derive(Clone)]
 pub struct Environment {
+    pub alert_sound: AlertSound,
+    /// 选音键、显示名。重名时只在显示名里附加短摘要。
+    pub local_sounds: Arc<[(String, String)]>,
     pub monitor_policy: MonitorPolicy,
     pub monitors: Arc<[MonitorInfo]>,
     pub dock_position: DockPosition,
@@ -264,6 +268,8 @@ pub struct Environment {
 impl Default for Environment {
     fn default() -> Self {
         Self {
+            alert_sound: AlertSound::default(),
+            local_sounds: Arc::default(),
             monitor_policy: MonitorPolicy::default(),
             monitors: Arc::default(),
             dock_position: DockPosition::default(),
@@ -338,12 +344,13 @@ impl AppUpdate {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum ChannelEdit {
     Resident(Residency),
     Level(InterruptionLevel),
     Enabled(bool),
     BreakFullscreen(bool),
+    Sound(Option<String>),
     Reset,
 }
 
@@ -377,6 +384,13 @@ pub enum Command {
     Channel(ChannelId, ChannelEdit),
     VisibleChannels(Vec<ChannelId>),
     TestAlert(ChannelId),
+    SoundEnabled(bool),
+    SoundVolume(u8),
+    DefaultSound(String),
+    ImportSound(Option<ChannelId>, PathBuf),
+    ListenLocal(String),
+    RemoveSound(String),
+    Listen(Option<ChannelId>),
     // 只看渠道与诊断时，读取详情但不启动插件偏好会话。
     Inspect(Arc<str>),
     Select(Option<Arc<str>>),

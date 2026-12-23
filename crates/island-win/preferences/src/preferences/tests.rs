@@ -326,6 +326,17 @@ fn pages() {
     assert!(
         matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Command::VisibleChannels(ids)) if !ids.is_empty() && ids.len() < 10)
     );
+    click(&prefs, 880., 242.);
+    assert!(
+        rx.try_iter()
+            .any(|c| matches!(c, Command::SoundVolume(1..=49)))
+    );
+    click(&prefs, 962., 301.);
+    assert!(rx.try_iter().any(|c| matches!(c, Command::ListenLocal(_))));
+    click(&prefs, 1037., 301.);
+    keypress(&prefs, "tab");
+    keypress(&prefs, "enter");
+    assert!(rx.try_iter().any(|c| matches!(c, Command::RemoveSound(_))));
     drive(&prefs, |p, _, cx| {
         p.scroll.set_offset(point(px(0.), px(-10000.)));
         cx.notify();
@@ -352,7 +363,12 @@ fn pages() {
         changed |= matches!(command, Command::Channel(id, ChannelEdit::Level(_)) if id == channel);
     }
     assert!(changed);
-    click(&prefs, 589., 473.);
+    click(&prefs, 605., 473.);
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(2)),
+        Ok(Command::Listen(Some(id))) if id == channel
+    ));
+    click(&prefs, 589., 513.);
     assert!(
         matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Command::TestAlert(id)) if id == channel)
     );

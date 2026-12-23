@@ -1129,6 +1129,9 @@ impl<M: TextMeasurer> Stage<M> {
                 .resume_scroll(auto_hide::bars(self.dock_hide, &self.parks));
         }
         self.sync_scroll(reading);
+        // 多组提醒可能在同一帧首次可见；排版时为各目标的回执和两次悬停切换预留空间。
+        self.events.reserve(targets.len() + 2);
+        self.alert_loops.reserve(targets.len());
         self.last_targets = targets;
         // 先对齐实测空隙变化的簇，再统一建帧。预览即使两侧都无槽也要直接换角。
         let preview = self.taskbar_preview().map(|(id, _)| id);

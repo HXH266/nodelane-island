@@ -325,7 +325,7 @@ fn pending_channel_edits_survive_reload_until_the_writer_releases_them() {
             policy.overrides["default"].resident,
             Some(Residency::OnDemand)
         );
-        let alert = policy.overrides["alert"];
+        let alert = &policy.overrides["alert"];
         assert_eq!(alert.enabled, Some(false));
         assert_eq!(alert.level, Some(InterruptionLevel::Peek));
         assert_eq!(alert.break_fullscreen, Some(true));

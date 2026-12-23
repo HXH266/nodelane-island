@@ -751,6 +751,12 @@ fn watchdog_id(generation: u64, episode: u64) -> String {
     format!("watchdog/{generation}/{episode}")
 }
 
+struct Pending {
+    generation: u64,
+    command: HostCommand,
+    dismiss_first: bool,
+}
+
 #[derive(Default)]
 struct Outgoing {
     closed: bool,
@@ -765,7 +771,7 @@ struct Outgoing {
     // can fill all snapshot slots without blocking the shared watchdog or losing a banner.
     watchdog: VecDeque<WatchdogBanners>,
     order: VecDeque<Subject>,
-    pending: HashMap<Subject, (u64, HostCommand)>,
+    pending: HashMap<Subject, Pending>,
     // Track only delivered snapshots, with the last revision for Alerts.
     published: HashMap<u64, HashMap<Subject, u64>>,
     retiring: VecDeque<hash_map::IntoKeys<Subject, u64>>,
@@ -786,7 +792,10 @@ impl Outgoing {
         self.watchdog.retain(|b| b.generation != generation);
         self.order.retain(|key| {
             if !(keep_host_alert && key.is_host())
-                && self.pending.get(key).is_some_and(|(g, _)| *g == generation)
+                && self
+                    .pending
+                    .get(key)
+                    .is_some_and(|p| p.generation == generation)
             {
                 self.pending.remove(key);
                 false
@@ -819,6 +828,32 @@ impl Outgoing {
         }
         self.commands
             .push_back(Input::Commands(plugin.into(), generation, targets));
+    }
+
+    fn queue_snapshot(
+        &mut self,
+        key: Subject,
+        generation: u64,
+        command: HostCommand,
+    ) -> Option<Pending> {
+        // 同 ID 撤回后立即重发仍只占一格，但不能把新提醒合并成旧提醒的更新。
+        let dismiss_first = matches!(command, HostCommand::Alert(_))
+            && self
+                .pending
+                .get(&key)
+                .is_some_and(|p| p.dismiss_first || matches!(p.command, HostCommand::Dismiss(_)));
+        let previous = self.pending.insert(
+            key.clone(),
+            Pending {
+                generation,
+                command,
+                dismiss_first,
+            },
+        );
+        if previous.is_none() {
+            self.order.push_back(key);
+        }
+        previous
     }
 
     fn next_input(&mut self) -> Option<Input> {
@@ -861,13 +896,20 @@ impl Outgoing {
             return Some(command);
         }
         let key = self.order.pop_front()?;
-        let (generation, command) = self
+        let mut pending = self
             .pending
             .remove(&key)
             .expect("one command per queued id");
         if !key.is_host() {
-            let ids = self.published.entry(generation).or_default();
-            match &command {
+            let ids = self.published.entry(pending.generation).or_default();
+            // 仅已送达的旧提醒需要先停播、撤回；新快照仍留在队首。
+            if pending.dismiss_first && ids.remove(&key).is_some() {
+                pending.dismiss_first = false;
+                self.order.push_front(key.clone());
+                self.pending.insert(key.clone(), pending);
+                return Some(key.end());
+            }
+            match &pending.command {
                 HostCommand::Upsert(_) | HostCommand::Transient(_) => {
                     ids.insert(key, 0);
                 }
@@ -880,7 +922,7 @@ impl Outgoing {
                 }
             }
         }
-        Some(command)
+        Some(pending.command)
     }
 }
 
@@ -1199,7 +1241,10 @@ impl Sender {
         // 未送达的首帧可被更新合并；已关闭的 Transient 不得因异步结果重新出现。
         let command = match command {
             HostCommand::UpdateTransient(snapshot)
-                if matches!(q.pending.get(&key), Some((_, HostCommand::Transient(_)))) =>
+                if matches!(
+                    q.pending.get(&key).map(|p| &p.command),
+                    Some(HostCommand::Transient(_))
+                ) =>
             {
                 HostCommand::Transient(snapshot)
             }
@@ -1229,10 +1274,7 @@ impl Sender {
                 self.state.diagnostics.changed();
             }
         }
-        let previous = q.pending.insert(key.clone(), (self.state.handle, command));
-        if previous.is_none() {
-            q.order.push_back(key);
-        }
+        let previous = q.queue_snapshot(key, self.state.handle, command);
         if empty {
             signal(&out.ready);
         }
@@ -1298,7 +1340,9 @@ impl Sender {
                 // when the Stage has not drained it before retirement.
                 ids.retain(|id, _| {
                     matches!(id, Subject::Alert(_) | Subject::Transient(_))
-                        || matches!(q.pending.get(id), Some((g, HostCommand::End(_))) if *g == generation)
+                        || q.pending.get(id).is_some_and(|p| {
+                            p.generation == generation && matches!(p.command, HostCommand::End(_))
+                        })
                 });
             }
             if !ids.is_empty() {
@@ -1320,13 +1364,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reusing_a_dismissed_alert_preserves_the_boundary_and_latest_snapshot() {
+        let mut q = Outgoing::default();
+        let id = AlertId::new("clock", "alarm");
+        let key = Subject::Alert(id.clone());
+        let alert = |revision| {
+            let mut a = AlertSnapshot::new(id.clone(), ActivityViews::default());
+            a.revision = revision;
+            HostCommand::Alert(Box::new(a))
+        };
+        q.queue_snapshot(key.clone(), 1, alert(1));
+        assert_eq!(q.pop(), Some(alert(1)));
+        q.queue_snapshot(key.clone(), 1, HostCommand::Dismiss(id.clone()));
+        q.queue_snapshot(key.clone(), 1, alert(2));
+        q.queue_snapshot(key, 1, alert(3));
+        assert_eq!(q.pop(), Some(HostCommand::Dismiss(id.clone())));
+        assert_eq!(q.pop(), Some(alert(3)));
+        assert!(q.is_empty());
+    }
+
+    #[test]
     fn command_churn_cannot_starve_other_routes_or_publications() {
         let mut q = Outgoing::default();
         let id = ActivityId::new("other", "done");
         let key = Subject::Activity(id.clone());
-        q.pending
-            .insert(key.clone(), (3, HostCommand::End(id.clone())));
-        q.order.push_back(key);
+        q.queue_snapshot(key, 3, HostCommand::End(id.clone()));
         q.queue_commands("a", 1, Arc::default());
         q.queue_commands("z", 2, Arc::default());
         // 每消费一条消息，首个插件都产生新目录；换代时只需投递最新的一份。

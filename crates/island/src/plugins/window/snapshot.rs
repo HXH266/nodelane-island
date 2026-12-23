@@ -248,8 +248,16 @@ impl Window {
     pub(super) fn update(&mut self, snapshot: DiagnosticsSnapshot) {
         let state = &mut self.state;
         state.error = snapshot.writer_error;
+        let load_sounds = state.environment.version.is_empty() || state.config_error.is_some();
         state.config_error = snapshot.config_error.map(|e| config_error(e.line));
         let environment = &mut state.environment;
+        // 只在开窗、配置修复和导入或移除时读取目录，诊断更新不重复扫描。
+        if load_sounds && state.config_error.is_none() {
+            match self.runtime.local_sounds() {
+                Ok(sounds) => environment.local_sounds = sounds,
+                Err(error) => state.error = Some(format!("读取本地声音失败：{error}").into()),
+            }
+        }
         if environment.version.is_empty() {
             environment.version = env!("CARGO_PKG_VERSION").into();
             environment.luajit =
@@ -273,6 +281,7 @@ impl Window {
         environment.auto_hide_delay = globals.auto_hide_delay;
         environment.avoid_close_buttons = globals.avoid_close_buttons;
         environment.expand_on_hover = globals.expand_on_hover;
+        environment.alert_sound = globals.alert_sound;
         environment.reduced_motion = globals.reduced_motion;
         environment.hide_policy = globals.hide_policy;
         environment.log_failed = crate::logging::Log::failed();

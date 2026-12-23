@@ -214,11 +214,17 @@ fn channel_edits(spec: &PluginSpec, id: &str, change: ChannelEdit) -> Result<Vec
             );
             edit(&field("break_fullscreen"), false, next)
         }
+        (ChannelPolicy::Alert { .. }, Sound(next)) => {
+            // 即使选择的声音恰好等于插件默认值，也要保留用户的显式选择。
+            ConfigEdit::new(&field("sound"), None, next.map(Value::String).as_ref())
+        }
         // 只复原宿主管理的字段，保留用户在本渠道手写的其他键及注释。
         (_, Reset) => {
-            return Ok(["resident", "enabled", "level", "break_fullscreen"]
-                .map(|name| ConfigEdit::new(&field(name), None, None))
-                .into());
+            return Ok(
+                ["resident", "enabled", "level", "break_fullscreen", "sound"]
+                    .map(|name| ConfigEdit::new(&field(name), None, None))
+                    .into(),
+            );
         }
         _ => bail!("渠道类型已变更"),
     }])
@@ -245,6 +251,48 @@ impl Runtime {
     pub(super) fn channel(&self, channel: &ChannelId, change: ChannelEdit) -> Result<()> {
         let spec = self.spec(&channel.plugin)?;
         self.submit(channel_edits(&spec, &channel.channel, change)?)
+    }
+
+    pub(super) fn sound_enabled(&self, enabled: bool) -> Result<()> {
+        self.submit(vec![edit(&["alert_sound", "enabled"], true, enabled)])?;
+        if !enabled {
+            self.player.lock().expect("提醒音播放器").stop();
+        }
+        Ok(())
+    }
+
+    pub(super) fn sound_volume(&self, volume: u8) -> Result<()> {
+        ensure!(volume <= 100, "提醒音量不能超过 100%");
+        let default = island_core::prefs::AlertSound::default().volume;
+        self.submit(vec![edit(&["alert_sound", "volume"], default, volume)])?;
+        if volume == 0 {
+            self.player.lock().expect("提醒音播放器").stop();
+        }
+        Ok(())
+    }
+
+    pub(super) fn select_sound(&self, channel: Option<&ChannelId>, sound: String) -> Result<()> {
+        let mut edits = Vec::new();
+        // 名称与选音一起保存。切换到其他声音后仍可按原名找到这份副本。
+        if let Some((hash, name)) = island_core::prefs::local_sound(&sound) {
+            edits.push(ConfigEdit::new(
+                &["alert_sound", "local", hash],
+                None,
+                Some(&Value::from(name)),
+            ));
+        }
+        if let Some(id) = channel {
+            let spec = self.spec(&id.plugin)?;
+            edits.extend(channel_edits(
+                &spec,
+                &id.channel,
+                ChannelEdit::Sound(Some(sound)),
+            )?);
+        } else {
+            let default = island_core::prefs::AlertSound::default().default;
+            edits.push(edit(&["alert_sound", "default"], default, sound));
+        }
+        self.submit(edits)
     }
 
     pub(super) fn enable(&self, id: &str, enabled: bool) -> Result<()> {

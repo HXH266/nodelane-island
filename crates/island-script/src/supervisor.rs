@@ -554,6 +554,10 @@ impl Coordinator {
             .ok();
         self.update_hotkey(hotkey, config_changed);
         let out = &self.host.out;
+        // 也覆盖手动编辑 config.toml 的静音操作；重开后不补播已经首显的提醒。
+        if config_changed && (!found.alert_sound.enabled || found.alert_sound.volume == 0) {
+            out.control(Input::SilenceAlertLoops);
+        }
         if self.auto_hide_dock.replace(found.auto_hide_dock) != Some(found.auto_hide_dock) {
             out.control(Input::AutoHideDock(found.auto_hide_dock));
         }

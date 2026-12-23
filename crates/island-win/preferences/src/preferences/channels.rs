@@ -11,6 +11,9 @@ impl Panel {
             .filter(|p| p.health.running())
             .collect();
         let mut page = column().gap(space::SECTION).child(title("打扰与渠道"));
+        if self.channel_target.is_none() {
+            page = page.child(self.sound_settings(cx));
+        }
         if plugins.is_empty() {
             return page.child(empty(self.colors, "\u{ea8f}", "暂无运行中的插件"));
         }

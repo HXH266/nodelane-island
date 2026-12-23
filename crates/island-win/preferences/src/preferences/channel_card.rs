@@ -86,7 +86,7 @@ impl Panel {
                     self.stage(tag, response.clone(), level, &name, cx)
                 }
             };
-            let controls = self.channel_controls(&id, &name, channel, available, cx);
+            let controls = self.channel_controls(plugin, &id, &name, channel, available, cx);
             grid = grid.child(
                 card(c)
                     .id(("channel-card", tag))
@@ -98,8 +98,8 @@ impl Panel {
                         d.aria_description(text.clone())
                             .child(caption(c, text).line_clamp(typography::SUMMARY_LINES))
                     })
-                    .child(preview.mt_auto())
-                    .child(controls),
+                    .child(preview)
+                    .child(controls.flex_grow(1.)),
             );
             // 可见性按网格子项的下标回传。离线卡也占一项，关闭渠道仍可预览。
             ids.push(available.then_some(id));
@@ -109,6 +109,7 @@ impl Panel {
 
     fn channel_controls(
         &self,
+        plugin: &Plugin,
         id: &ChannelId,
         name: &str,
         channel: Channel<'_>,
@@ -174,14 +175,17 @@ impl Panel {
         let policy = combo(
             key((id, field)),
             format!("{name}：{field}"),
-            choices.map(|(s, ..)| SharedString::new_static(s)).into(),
+            choices
+                .iter()
+                .map(|(s, ..)| SharedString::new_static(s))
+                .collect(),
             choices
                 .iter()
                 .position(|(_, selected, _)| *selected)
                 .expect("当前策略有对应选项"),
             locked,
             cx.processor(move |p, i: usize, _, cx| {
-                p.send(Command::Channel(target.clone(), choices[i].2), cx)
+                p.send(Command::Channel(target.clone(), choices[i].2.clone()), cx)
             }),
         );
         let mut controls = column()
@@ -192,7 +196,19 @@ impl Panel {
                     .child(field)
                     .child(policy),
             )
-            .child(footer.child(actions));
+            .when(
+                matches!(channel.policy, ChannelPolicy::Alert { .. }),
+                |controls| {
+                    controls.child(
+                        row()
+                            .flex_wrap()
+                            .justify_between()
+                            .child("提醒声音")
+                            .child(self.sound_choice(Some((id, &plugin.policy)), name, cx)),
+                    )
+                },
+            )
+            .child(footer.mt_auto().child(actions));
         if let Some((failed, error)) = &self.snapshot.trial_error
             && failed == id
         {

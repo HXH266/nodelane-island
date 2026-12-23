@@ -77,6 +77,7 @@ impl From<&crate::DiscoveryError> for ConfigDiagnostic {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlobalPreferences {
+    pub alert_sound: island_core::prefs::AlertSound,
     pub auto_hide_dock: bool,
     pub auto_hide_delay: AutoHideDelay,
     pub avoid_close_buttons: bool,
@@ -100,6 +101,7 @@ impl Default for GlobalPreferences {
             auto_hide_delay: AutoHideDelay::default(),
             avoid_close_buttons: true,
             expand_on_hover: false,
+            alert_sound: Default::default(),
             monitor_policy: MonitorPolicy::default(),
             dock_position: DockPosition::default(),
             scale: IslandScale::default(),
@@ -393,6 +395,7 @@ impl Diagnostics {
             auto_hide_delay: found.auto_hide_delay,
             avoid_close_buttons: found.avoid_close_buttons,
             expand_on_hover: found.expand_on_hover,
+            alert_sound: found.alert_sound.clone(),
             monitor_policy: found.monitor_policy,
             dock_position: found.dock_position,
             scale: found.scale,

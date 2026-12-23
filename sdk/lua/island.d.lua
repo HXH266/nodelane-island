@@ -380,7 +380,7 @@
 ---@field expand fun(self: IslandCommandContext, activity: IslandActivity) # 展开本插件正在发布的 Activity，与直达临时岛共用本次回调的一次展开机会。
 
 ---@class IslandAlertPatch
----@field channel? string # Defaults to "alert".
+---@field channel? string # 默认 "alert"。宿主 0.4.12 起按 Header 渠道的 sound 和用户设置首次显示时响铃。
 ---@field duration? number # Seconds for banner or prominent; peek has a fixed duration.
 ---@field ttl? number # Banner queue deadline in seconds from the first enqueue.
 ---@field accent? IslandColor
@@ -488,6 +488,9 @@
 ---可选 @min_host 为最低宿主版本，三段非负整数。这些字段不属于 Settings。
 ---Optional @icon accepts an IslandSymbolName or a relative asset path.
 ---Each ==Channels== entry can set a display label and description.
+---宿主 0.4.12 起，Alert 渠道可声明 sound = "default"（缺省，跟随宿主）、"none"、"builtin:clear"、"builtin:soft"、"builtin:drop"、"builtin:bell"、"builtin:radar" 或 "plugin:chime"。
+---在 ==Channels== 的 Alert 渠道加 loop = true 可循环响铃，提醒结束或被抢占时停止。省略时只响一次。
+---目录插件可在 ==Sounds== 中声明 chime = { label = "风铃", file = "sounds/chime.wav" }，由宿主统一播放。
 ---@alias IslandSettingType "toggle"|"number"|"slider"|"select"|"color"|"text"|"tags"|"secret_ref"|"custom"
 
 ---凭据按插件 ID 与来源隔离；受管包用签名公钥指纹，开发源码用入口文件绝对路径。

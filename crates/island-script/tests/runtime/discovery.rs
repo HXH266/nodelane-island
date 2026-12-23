@@ -222,7 +222,7 @@ unknown = "private"
         plugin.policy.overrides["live"].resident,
         Some(Residency::Off)
     );
-    let channel = plugin.policy.overrides["message"];
+    let channel = &plugin.policy.overrides["message"];
     assert_eq!(channel.level, Some(InterruptionLevel::Prominent));
     assert_eq!(channel.enabled, Some(false));
     assert_eq!(channel.break_fullscreen, Some(true));

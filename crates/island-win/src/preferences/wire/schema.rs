@@ -128,7 +128,14 @@ variants!(
     MinimalThreshold(threshold),
     AllowApp(mode, name, enabled),
     AvoidCloseButtons(value),
-    AutoHideDelay(delay)
+    AutoHideDelay(delay),
+    SoundEnabled(value),
+    SoundVolume(value),
+    DefaultSound(value),
+    ImportSound(id, path),
+    ListenLocal(key),
+    RemoveSound(key),
+    Listen(id)
 );
 variants!(Open, Config, Logs, State, Source(path));
 variants!(
@@ -137,6 +144,7 @@ variants!(
     Level(value),
     Enabled(value),
     BreakFullscreen(value),
+    Sound(value),
     Reset
 );
 record!(SecretSlot, origin, name);
@@ -163,6 +171,8 @@ record!(Session, plugin, id, page, error);
 record!(MonitorInfo, id, name, primary);
 record!(
     Environment,
+    alert_sound,
+    local_sounds,
     monitor_policy,
     monitors,
     dock_position,
@@ -294,10 +304,20 @@ record!(
     priority,
     channels,
     channel_meta,
+    sounds,
     overrides
 );
-record!(ChannelMeta, label, description);
-record!(ChannelOverride, resident, level, enabled, break_fullscreen);
+record!(AlertSound, enabled, volume, default);
+record!(PluginSound, label, file);
+record!(ChannelMeta, label, description, sound, loop_sound);
+record!(
+    ChannelOverride,
+    resident,
+    level,
+    enabled,
+    break_fullscreen,
+    sound
+);
 variants!(PluginIcon, Symbol(id), Asset(path));
 variants!(
     PluginHealth,

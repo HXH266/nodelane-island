@@ -44,6 +44,7 @@ enum Command {
         reply: Sender<Result<()>>,
     },
     Overrides(Sender<Result<Table>>),
+    ResetSound(String, Sender<Result<()>>),
     NotificationSource(
         String,
         String,
@@ -198,6 +199,12 @@ impl ConfigWriter {
     pub fn overrides(&self) -> Result<Table> {
         let (tx, rx) = mpsc::channel();
         self.send(Command::Overrides(tx))?;
+        rx.recv().context("preferences writer stopped")?
+    }
+
+    pub(crate) fn reset_sound(&self, hash: &str) -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::ResetSound(hash.into(), tx))?;
         rx.recv().context("preferences writer stopped")?
     }
 
@@ -1100,6 +1107,13 @@ fn run(
             }
             Some(Command::Overrides(reply)) => {
                 let _ = reply.send(pending.overrides(path, validate));
+            }
+            Some(Command::ResetSound(hash, reply)) => {
+                // 已受理的选音先落盘，避免防抖写回让已移除的副本重新被引用。
+                let result = pending
+                    .flush(path, validate, &on_live, &on_error)
+                    .and_then(|_| super::reset_sound(path, &hash));
+                let _ = reply.send(result);
             }
             Some(Command::NotificationSource(key, source, enabled, defaults, reply)) => {
                 // 授权立即落盘。遇到外部保存时只在最新数组上改一项，不能恢复用户已撤销的其他来源。

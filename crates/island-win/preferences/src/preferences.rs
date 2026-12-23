@@ -11,6 +11,7 @@ mod panel;
 mod preview;
 mod service;
 mod shortcuts;
+mod sound;
 mod sources;
 mod store_detail;
 #[cfg(test)]

@@ -1,5 +1,9 @@
 use super::{PluginCommand, PluginSpec, ReadError, config, schema};
-use island_core::{activity::HOST_ALERT_CHANNEL, arbiter::PluginPolicy, prefs::PluginIcon};
+use island_core::{
+    activity::HOST_ALERT_CHANNEL,
+    arbiter::PluginPolicy,
+    prefs::{PluginIcon, PluginSound},
+};
 use serde::de::{DeserializeOwned, IntoDeserializer};
 use std::{collections::BTreeMap, ops::Range, path::Path, sync::Arc};
 use toml_edit::{ImDocument, Item, TableLike};
@@ -113,6 +117,7 @@ pub(super) fn parse(
         .transpose()?;
     let mut settings = None;
     let mut channels = None;
+    let mut sound_section = None;
     let mut commands = None;
     while let Some((n, line)) = lines.next() {
         match line.trim() {
@@ -122,6 +127,9 @@ pub(super) fn parse(
             }
             "==Channels==" if channels.is_none() => {
                 channels = Some(lines.section(n, "==/Channels==")?)
+            }
+            "==Sounds==" if sound_section.is_none() => {
+                sound_section = Some(lines.section(n, "==/Sounds==")?)
             }
             "==Commands==" if commands.is_none() => {
                 commands = Some(lines.section(n, "==/Commands==")?)
@@ -140,7 +148,36 @@ pub(super) fn parse(
         .transpose()?
         .unwrap_or_default();
     let settings = config::pure_table(&schema.defaults()).expect("Header defaults came from TOML");
-    let (channels, channel_meta) = config::channels(channels.as_ref())?;
+    let mut sounds = BTreeMap::new();
+    if let Some(section) = sound_section {
+        for (key, item) in section.doc.iter() {
+            let d = section.declaration(key, item)?;
+            d.check_fields(&["label", "file"], &[])?;
+            let label: String = d.required("label")?;
+            let file: String = d.required("file")?;
+            if key.trim().is_empty() || label.trim().is_empty() {
+                return Err(ReadError::at(d.line, "声音 ID 和名称不能为空"));
+            }
+            // 读包和离线编辑只检查声明；音频损坏不影响插件运行。
+            let path = Path::new(&file);
+            if !directory_plugin
+                || file.contains(':')
+                || !path.components().all(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )
+                })
+                || !path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+            {
+                return Err(d.error("file", "请填写目录插件内 WAV 文件的相对路径"));
+            }
+            sounds.insert(key.into(), PluginSound { label, file });
+        }
+    }
+    let (channels, channel_meta) = config::channels(channels.as_ref(), &sounds)?;
     let origin = origin.unwrap_or_default();
     let mut declarations = Vec::new();
     if let Some(section) = commands {
@@ -195,6 +232,7 @@ pub(super) fn parse(
             name: Some(name.as_str().into()),
             channels,
             channel_meta,
+            sounds,
             ..PluginPolicy::default()
         },
         name,

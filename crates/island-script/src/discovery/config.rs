@@ -8,7 +8,10 @@ use island_core::{
     activity::{ChannelPolicy, HOST_ALERT_CHANNEL, InterruptionLevel, Residency},
     arbiter::ChannelOverride,
     hotkey::Bindings,
-    prefs::{ChannelMeta, SettingValue, SettingValues, SettingsSchema, ValidationError},
+    prefs::{
+        AlertSound, BUILTIN_SOUNDS, ChannelMeta, PluginSound, SettingValue, SettingValues,
+        SettingsSchema, ValidationError,
+    },
     stage::{HidePolicy, ReducedMotionPolicy},
 };
 use serde::Deserialize;
@@ -19,6 +22,8 @@ use tracing::warn;
 
 #[derive(Default, Deserialize)]
 pub(super) struct Config {
+    #[serde(default, deserialize_with = "alert_sound")]
+    pub alert_sound: AlertSound,
     #[serde(default)]
     pub auto_hide_dock: bool,
     #[serde(
@@ -61,6 +66,33 @@ pub(super) struct Config {
     plugins: Option<Item>,
     #[serde(skip)]
     source: String,
+}
+
+pub fn alert_sound_from_overrides(table: &Table) -> Result<AlertSound, toml::de::Error> {
+    table
+        .get("alert_sound")
+        .cloned()
+        .map_or_else(|| Ok(AlertSound::default()), alert_sound)
+}
+
+fn alert_sound<'de, D: serde::Deserializer<'de>>(input: D) -> Result<AlertSound, D::Error> {
+    #[derive(Deserialize)]
+    struct Sound {
+        enabled: Option<bool>,
+        volume: Option<u8>,
+        default: Option<String>,
+    }
+    let sound = Sound::deserialize(input)?;
+    let defaults = AlertSound::default();
+    let volume = sound.volume.unwrap_or(defaults.volume);
+    if volume > 100 {
+        return Err(serde::de::Error::custom("提醒音量应为 0 到 100 之间的整数"));
+    }
+    Ok(AlertSound {
+        enabled: sound.enabled.unwrap_or(defaults.enabled),
+        volume,
+        default: sound.default.unwrap_or(defaults.default),
+    })
 }
 
 // Keep the config spelling in the TOML layer and island-core free of Serde.
@@ -399,6 +431,7 @@ impl PluginSpec {
             },
             None => ChannelOverride::default(),
         };
+        // 声音独立于显示策略，播放时取最新选择，不因切音丢弃提醒。
         next.apply(base) == requested
             && next.break_fullscreen.unwrap_or(false) == current.break_fullscreen.unwrap_or(false)
     }
@@ -581,19 +614,14 @@ type ChannelMetadata = BTreeMap<Arc<str>, ChannelMeta>;
 
 pub(super) fn channels(
     section: Option<&Section<'_>>,
+    sounds: &BTreeMap<Arc<str>, PluginSound>,
 ) -> Result<(ChannelPolicies, ChannelMetadata), ReadError> {
     let mut policies = BTreeMap::new();
     let mut metadata = BTreeMap::new();
     let Some(section) = section.filter(|s| !s.doc.is_empty()) else {
         for (name, policy) in ChannelPolicy::IMPLICIT {
             policies.insert(name.into(), policy);
-            metadata.insert(
-                name.into(),
-                ChannelMeta {
-                    label: None,
-                    description: None,
-                },
-            );
+            metadata.insert(name.into(), ChannelMeta::default());
         }
         return Ok((policies, metadata));
     };
@@ -617,7 +645,7 @@ pub(super) fn channels(
                 }
             }
             "alert" => {
-                d.check_fields(COMMON, &["level", "enabled"])?;
+                d.check_fields(COMMON, &["level", "enabled", "sound", "loop"])?;
                 ChannelPolicy::Alert {
                     level: d
                         .optional::<Level>("level")?
@@ -632,12 +660,24 @@ pub(super) fn channels(
         if label.as_ref().is_some_and(|v| v.trim().is_empty()) {
             return Err(d.error("label", "expected a nonempty label"));
         }
+        let sound = d.optional::<String>("sound")?;
+        if let Some(key) = sound.as_deref()
+            && !matches!(key, "none" | "default")
+            && !BUILTIN_SOUNDS.iter().any(|&(id, _)| id == key)
+            && !key
+                .strip_prefix("plugin:")
+                .is_some_and(|id| sounds.contains_key(id))
+        {
+            return Err(d.error("sound", "请使用 none、default、内置声音或已声明的插件声音"));
+        }
         policies.insert(name.into(), policy);
         metadata.insert(
             name.into(),
             ChannelMeta {
                 label: label.map(Into::into),
                 description: d.optional::<String>("description")?.map(Into::into),
+                sound: sound.map(Into::into),
+                loop_sound: d.optional("loop")?.unwrap_or(false),
             },
         );
     }
@@ -646,6 +686,7 @@ pub(super) fn channels(
 
 #[derive(Deserialize)]
 struct UserChannel {
+    sound: Option<String>,
     resident: Option<Resident>,
     level: Option<Level>,
     enabled: Option<bool>,
@@ -659,6 +700,8 @@ impl From<UserChannel> for ChannelOverride {
             level: value.level.map(Into::into),
             enabled: value.enabled,
             break_fullscreen: value.break_fullscreen,
+            // 旧版下拉框写入的 default 与未覆盖一样跟随插件声明。
+            sound: value.sound.filter(|s| s != "default").map(Into::into),
         }
     }
 }

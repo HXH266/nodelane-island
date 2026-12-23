@@ -12,6 +12,7 @@ use gpui::{prelude::*, *};
 use gpui_component::{
     Disableable,
     button::{Button, ButtonVariants},
+    slider::{SliderEvent, SliderState},
 };
 use island_core::{
     activity::ChannelId,
@@ -56,6 +57,7 @@ pub(super) struct Panel {
     pub channel_target: Option<ChannelId>,
     pub channel_kind: usize,
     pub channel_plugin: Option<Arc<str>>,
+    pub volume: Entity<SliderState>,
     pub snapshot: Arc<Snapshot>,
     pub images: Images,
     pub fields: Fields,
@@ -93,6 +95,20 @@ impl Panel {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
+        let volume = cx.new(|_| {
+            SliderState::new()
+                .max(100.)
+                .step(1.)
+                .default_value(f32::from(island_core::prefs::AlertSound::default().volume))
+        });
+        cx.subscribe(&volume, |p, _, event: &SliderEvent, cx| {
+            // 拖动时只更新百分比，松手或键盘步进完成才持久化。
+            if let SliderEvent::Release(value) = event {
+                p.send(Command::SoundVolume(value.start().round() as u8), cx);
+            }
+            cx.notify();
+        })
+        .detach();
         focus.focus(window, cx);
         // 慢源可能在返回前后移除原按钮。焦点路径消失后，仅接管仍指向它的焦点。
         cx.on_focus_lost(window, |p, w, cx| {
@@ -140,6 +156,7 @@ impl Panel {
             channel_target: None,
             channel_kind: 0,
             channel_plugin: None,
+            volume,
             colors: observe_system(window, cx),
             system_reduced: crate::native::reduced_motion().unwrap_or(false),
             reduced: false,
@@ -335,10 +352,13 @@ impl Panel {
         self.picking = true;
         cx.notify();
         cx.spawn_in(w, async move |weak, cx| {
-            let result = pick_file(kind).await;
+            let result = pick_file(kind.clone()).await;
             let _ = weak.update_in(cx, |p, w, cx| {
                 p.picking = false;
                 match (kind, result) {
+                    (Pick::Sound(id), Ok(Some(path))) if p.snapshot.config_error.is_none() => {
+                        p.send(Command::ImportSound(id, path), cx)
+                    }
                     (Pick::Package, Ok(Some(path)))
                         if p.page == Page::Plugins && p.detail.is_none() =>
                     {
@@ -487,6 +507,11 @@ impl Panel {
             let previous = self.snapshot.store.clone();
             if previous.filter != next.store.filter || previous.sources != next.store.sources {
                 self.market.reset_search(w, cx);
+            }
+            let volume = next.environment.alert_sound.volume;
+            if self.snapshot.environment.alert_sound.volume != volume || failure.is_some() {
+                self.volume
+                    .update(cx, |slider, cx| slider.set_value(f32::from(volume), w, cx));
             }
             self.snapshot = Arc::new(next);
             self.receive_hotkey(w, cx);

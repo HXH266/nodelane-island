@@ -262,6 +262,22 @@ impl Window {
             }
             Command::VisibleChannels(ids) => self.visible = ids,
             Command::TestAlert(id) => self.test_alert(id),
+            Command::SoundEnabled(enabled) => runtime.sound_enabled(enabled)?,
+            Command::SoundVolume(volume) => runtime.sound_volume(volume)?,
+            Command::DefaultSound(sound) => runtime.select_sound(None, sound)?,
+            Command::Listen(id) => runtime.play_sound(id.as_ref(), None, None)?,
+            Command::ListenLocal(key) => runtime.listen_local(&key)?,
+            Command::RemoveSound(key) => {
+                runtime.remove_sound(&key)?;
+                self.state.environment.local_sounds = runtime.local_sounds()?;
+            }
+            Command::ImportSound(id, path) => {
+                runtime.import_sound(id.as_ref(), &path)?;
+                self.state.environment.local_sounds = runtime.local_sounds()?;
+                if let Some(id) = id {
+                    self.trial.take_if(|trial| trial.channel == id);
+                }
+            }
             Command::Setting { plugin, key, value } => runtime.setting(&plugin, &key, value)?,
             Command::Secret {
                 plugin,

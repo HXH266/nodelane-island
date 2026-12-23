@@ -693,6 +693,15 @@ fn buttonless_absorbed_anchor_keeps_its_focus_and_hidden_discards_both_overlays(
     assert_eq!(h.ticks(144), 0);
 }
 
+// 输入测试只推进舞台；首显回执还需模拟桌面已成功提交这些帧。
+fn present(h: &mut Host, frames: usize) {
+    for _ in 0..frames {
+        if h.tick() {
+            h.stage.record_presented_alerts();
+        }
+    }
+}
+
 #[test]
 fn host_diagnostic_banner_anchor_and_button_offer_only_host_preferences() {
     let mut h = Host::new(true);
@@ -701,7 +710,7 @@ fn host_diagnostic_banner_anchor_and_button_offer_only_host_preferences() {
     banner.channel = HOST_ALERT_CHANNEL.into();
     banner.views.expanded.center = Some(buttons(&["inspect"]));
     h.input(Input::Command(HostCommand::Alert(Box::new(banner))));
-    h.ticks(180);
+    present(&mut h, 180);
     assert!(
         h.stage
             .drain_events()
@@ -823,6 +832,81 @@ fn side_peek_alert_faces_inward_and_dismisses_on_click() {
 }
 
 #[test]
+fn alert_receipt_follows_first_visible_content_instead_of_publication() {
+    use StageEvent::{AlertLoopEnded, AlertShown};
+    use island_core::prefs::ChannelMeta;
+
+    let mut h = Host::new(false);
+    let mut policy = PluginPolicy::default();
+    for name in ["alert", "urgent"] {
+        policy.channel_meta.insert(
+            name.into(),
+            ChannelMeta {
+                loop_sound: true,
+                ..Default::default()
+            },
+        );
+    }
+    policy.channels.insert(
+        "urgent".into(),
+        ChannelPolicy::Alert {
+            level: InterruptionLevel::Prominent,
+            enabled: true,
+        },
+    );
+    h.input(with_peek(policy));
+    let sounds = |h: &mut Host| {
+        h.stage
+            .drain_events()
+            .filter(|e| matches!(e, AlertShown(..) | AlertLoopEnded(_)))
+            .collect::<Vec<_>>()
+    };
+    let banner = |name| {
+        AlertShown(
+            ChannelId::new("test", "alert"),
+            InterruptionLevel::Banner,
+            Some(id(name)),
+        )
+    };
+    h.input(alert("peek", "brief"));
+    present(&mut h, 60);
+    assert_eq!(
+        sounds(&mut h),
+        [AlertShown(
+            ChannelId::new("test", "brief"),
+            InterruptionLevel::Peek,
+            None
+        )]
+    );
+    h.input(alert("first", "alert"));
+    h.input(alert("queued", "alert"));
+    h.ticks(20);
+    assert!(sounds(&mut h).is_empty());
+    present(&mut h, 70);
+    assert_eq!(sounds(&mut h), [banner("first")]);
+    h.input(alert("first", "alert"));
+    assert!(sounds(&mut h).is_empty());
+    h.input(alert("urgent", "urgent"));
+    assert_eq!(sounds(&mut h), [AlertLoopEnded(id("first"))]);
+    present(&mut h, 90);
+    assert_eq!(
+        sounds(&mut h),
+        [AlertShown(
+            ChannelId::new("test", "urgent"),
+            InterruptionLevel::Prominent,
+            Some(id("urgent"))
+        )]
+    );
+    h.input(Input::Command(HostCommand::Dismiss(id("urgent"))));
+    present(&mut h, 90);
+    assert_eq!(sounds(&mut h), [AlertLoopEnded(id("urgent"))]);
+    present(&mut h, 360);
+    assert_eq!(sounds(&mut h), [banner("queued")]);
+    present(&mut h, 360);
+    assert_eq!(sounds(&mut h), [AlertLoopEnded(id("queued"))]);
+}
+
+#[test]
 fn host_receives_one_receipt_only_after_visible_ink() {
     let mut h = Host::new(false);
     let mut a = AlertSnapshot::new(
@@ -834,7 +918,7 @@ fn host_receives_one_receipt_only_after_visible_ink() {
     a.views.expanded.center = Some(View::text("更新", TextStyle::Title));
     h.input(Input::Hidden(true));
     h.input(Input::Command(HostCommand::Alert(Box::new(a.clone()))));
-    h.ticks(60);
+    present(&mut h, 60);
     h.input(Input::Hidden(false));
     h.input(Input::Command(HostCommand::Alert(Box::new(a))));
     assert!(
@@ -842,7 +926,7 @@ fn host_receives_one_receipt_only_after_visible_ink() {
             .drain_events()
             .any(|e| matches!(e, StageEvent::HostAlertShown(_)))
     );
-    h.ticks(100);
+    present(&mut h, 100);
     let mut receipts = h.stage.drain_events().filter_map(|e| match e {
         StageEvent::HostAlertShown(id) => Some(id),
         _ => None,

@@ -31,8 +31,8 @@ pub use diagnostics::{
 };
 pub use discovery::{
     Discovery, DiscoveryError, OverrideDiagnostic, PluginCommand, PluginSpec, RejectedEntry,
-    bindings_from_overrides, discover, dock_position_to_toml, monitor_policy_to_toml, same_toml,
-    setting_from_toml, setting_to_toml,
+    alert_sound_from_overrides, bindings_from_overrides, discover, dock_position_to_toml,
+    monitor_policy_to_toml, same_toml, setting_from_toml, setting_to_toml,
 };
 pub use host::{
     HostAction, HostError, PluginEvent, PluginHost, PluginRouter, SettingsUpdate, UnloadResult,

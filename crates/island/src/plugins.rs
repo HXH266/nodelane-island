@@ -1,5 +1,6 @@
 mod edits;
 mod preferences;
+mod sound;
 mod store;
 mod update;
 mod window;
@@ -15,7 +16,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use island_core::{
-    activity::ActivityId,
+    activity::{ActivityId, AlertId, ChannelId, InterruptionLevel},
     prefs::window::{ChannelEdit, Target},
     stage::{Input, MenuAction, StageEvent},
 };
@@ -85,6 +86,8 @@ enum Request {
     Menu(MenuAction),
     HostAction(HostAction),
     HostAlertShown(Arc<str>),
+    AlertShown(ChannelId, InterruptionLevel, Option<AlertId>),
+    AlertLoopEnded(AlertId),
 }
 
 fn run_services(
@@ -171,6 +174,12 @@ fn run_stage(
             StageEvent::HostAlertShown(id) => {
                 let _ = menu.send(Request::HostAlertShown(id));
             }
+            StageEvent::AlertShown(id, level, owner) => {
+                let _ = menu.send(Request::AlertShown(id, level, owner));
+            }
+            StageEvent::AlertLoopEnded(id) => {
+                let _ = menu.send(Request::AlertLoopEnded(id));
+            }
             other => {
                 routes.route(other);
             }
@@ -186,6 +195,7 @@ struct Services<'a> {
 }
 
 struct Runtime {
+    player: std::sync::Mutex<island_win::sound::Player>,
     store: store::Service,
     updates: Arc<update::Service>,
     dev_root: Option<PathBuf>,
@@ -250,6 +260,7 @@ impl<'a> Services<'a> {
                 updates.check(Some(out.clone()));
             }
             Ok(Arc::new(Runtime {
+                player: Default::default(),
                 store,
                 updates,
                 dev_root: development,
@@ -332,6 +343,20 @@ impl<'a> Services<'a> {
                 }
                 return Ok(());
             }
+            Request::AlertShown(id, level, owner) => {
+                if let Ok(runtime) = &self.runtime
+                    && let Err(error) = runtime.play_sound(Some(&id), Some(level), owner)
+                {
+                    tracing::warn!(%error, "无法播放提醒音");
+                }
+                return Ok(());
+            }
+            Request::AlertLoopEnded(id) => {
+                if let Ok(runtime) = &self.runtime {
+                    runtime.player.lock().expect("提醒音播放器").stop_loop(&id);
+                }
+                return Ok(());
+            }
             Request::HostAction(action) => {
                 let target = match action {
                     HostAction::Settings(id) => Target::Settings(id),
@@ -381,6 +406,7 @@ impl<'a> Services<'a> {
         let runtime = self.runtime.and_then(|runtime| {
             let runtime =
                 Arc::into_inner(runtime).context("preference service is still running")?;
+            drop(runtime.player);
             drop(runtime.store);
             let stopped = runtime.supervisor.shutdown();
             runtime.writers.config.flush()?;
@@ -449,6 +475,7 @@ mod tests {
         let dir = tray::app_dir()?.join("plugins");
         let supervisor = Supervisor::development(routes.clone(), dir.clone(), send)?;
         Ok(Runtime {
+            player: Default::default(),
             store: store::Service::start(
                 &routes,
                 &writers.config,

@@ -677,7 +677,11 @@ impl PluginRouter {
                 self.set_placements(&groups);
                 return true;
             }
-            StageEvent::Menu(_) | StageEvent::HostAlertShown(_) | StageEvent::TogglePause => {
+            StageEvent::Menu(_)
+            | StageEvent::HostAlertShown(_)
+            | StageEvent::AlertShown(..)
+            | StageEvent::AlertLoopEnded(_)
+            | StageEvent::TogglePause => {
                 return false;
             }
         };

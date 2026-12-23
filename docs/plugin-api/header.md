@@ -57,9 +57,45 @@ TOML 含 `[[数组表]]` 时，用 `--[=[` 和 `]=]` 包住整个 Header，避�
 Channel 名不能全为空白，在同一插件内跨种类唯一。`host` 是保留名。`label` 默认显示 Channel 名，可加 `description`。
 
 - `kind = "activity"` 的 `resident` 取 `always`（默认，常驻）、`on_demand`（[活跃时自动显示](publication.md#activity)，其余时间可用滚轮、空闲胶囊或 Dock 三点唤出）或 `off`（隐藏）。Transient 使用同类渠道，前两档都允许就近显示。
-- `kind = "alert"`：`level` 取 `peek`、`banner`（默认）或 `prominent`。`enabled = false` 关闭该渠道。
+- `kind = "alert"`：`level` 取 `peek`、`banner`（默认）或 `prominent`。`enabled = false` 关闭该渠道。`sound` 指定[提醒声音](#提醒声音)，默认跟随宿主；`loop = true` 开启循环播放。
 
 省略 Channel 或引用未知、保留、种类不符的名称时，Activity 和 Transient 使用 `default`，Alert 使用 `alert`。先取该默认名的同类声明，缺省时分别用 `always`、`banner`，再应用用户覆盖。只有请求的名称被替换时才记录警告。
+
+## 提醒声音
+
+旧插件和隐式 `alert` 渠道自动跟随宿主默认音，现有 `island.alert` 发布代码无需修改。使用 `sound`、`loop` 或 `==Sounds==` 时保留 `@api 1` 并声明 `@min_host 0.4.12`。
+
+| Alert 渠道的 `sound` | 插件默认声音 |
+| --- | --- |
+| 省略或 `"default"` | 用户在「打扰与渠道」选择的宿主默认音 |
+| `"none"` | 静音，适合操作反馈或已有系统提示音的消息 |
+| `"builtin:clear"`、`"builtin:soft"`、`"builtin:drop"`、`"builtin:bell"`、`"builtin:radar"` | 清脆、轻柔、水滴、钟声、雷达 |
+| `"plugin:chime"` | 本插件 `==Sounds==` 声明的 `chime` |
+
+默认只响一次。闹钟等需要持续提醒的渠道可以只加 `loop = true`，循环播放用户实际选定的声音，直到提醒结束或被抢占：
+
+```toml
+==Channels==
+alarm = { kind = "alert", label = "闹钟", level = "prominent", loop = true }
+==/Channels==
+```
+
+目录插件可以将多个声音随包分发。例如把文件放在 `init.lua` 旁的 `sounds` 子目录，替换示例的渠道声明如下：
+
+```toml
+==Sounds==
+chime = { label = "风铃", file = "sounds/chime.wav" }
+alarm = { label = "电子铃", file = "sounds/alarm.wav" }
+==/Sounds==
+==Channels==
+level = { kind = "activity", label = "剩余配额" }
+low = { kind = "alert", label = "配额不足", level = "banner", sound = "plugin:chime" }
+==/Channels==
+```
+
+`file` 是插件内相对路径。使用单声道或双声道、16 位 PCM WAV，每个文件不超过 2 MiB、5 秒。同一插件的所有提醒渠道都能选择这些声音。升级时保持声音 ID 稳定；用户指定的声音被移除时，宿主回退到默认提醒音。声音读取或播放失败不影响提醒显示。
+
+用户可按渠道覆盖插件默认值，打扰等级和声音独立。选择「插件默认」会删除声音覆盖项。详见[响铃时机](publication.md#响铃时机)。
 
 ## Commands
 
@@ -76,6 +112,9 @@ priority = 40
 
 [plugins.quota.channels.level]
 resident = "off"
+
+[plugins.quota.channels.low]
+sound = "builtin:bell"
 
 [plugins.quota.settings]
 low = 30

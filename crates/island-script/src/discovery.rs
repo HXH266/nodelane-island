@@ -6,7 +6,10 @@ mod schema;
 
 use config::Config;
 pub(crate) use config::validate_edits;
-pub use config::{bindings_from_overrides, dock_position_to_toml, monitor_policy_to_toml};
+pub use config::{
+    alert_sound_from_overrides, bindings_from_overrides, dock_position_to_toml,
+    monitor_policy_to_toml,
+};
 use island_core::{
     AutoHideDelay, DockPosition, IslandScale, MinimalThreshold, MonitorPolicy,
     arbiter::PluginPolicy,
@@ -84,6 +87,7 @@ impl PluginSpec {
 
 #[derive(Debug)]
 pub struct Discovery {
+    pub alert_sound: island_core::prefs::AlertSound,
     /// Includes disabled plugins so their Settings and Channel policies remain available.
     pub plugins: Vec<PluginSpec>,
     pub auto_hide_dock: bool,
@@ -311,6 +315,7 @@ pub(crate) fn discover_watching(
         hotkey: config
             .hotkey()
             .map_err(|error| DiscoveryError::at(&path, error)),
+        alert_sound: config.alert_sound,
         hide_policy: HidePolicy {
             fullscreen: config.fullscreen_hide.unwrap_or(true),
             maximized: config.maximized_hide,

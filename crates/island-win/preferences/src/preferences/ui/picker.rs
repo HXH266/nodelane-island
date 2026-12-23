@@ -1,5 +1,5 @@
 use crate::native::Apartment;
-use island_core::stage::WindowMode;
+use island_core::{activity::ChannelId, stage::WindowMode};
 use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
 use windows::{
     Win32::{
@@ -16,10 +16,11 @@ use windows::{
     core::{HRESULT, Result, w},
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum Pick {
     Package,
     Application(WindowMode),
+    Sound(Option<ChannelId>),
 }
 
 pub async fn pick_file(kind: Pick) -> std::result::Result<Option<PathBuf>, String> {
@@ -48,6 +49,7 @@ fn choose(owner: HWND, kind: Pick) -> Result<Option<PathBuf>> {
         let (name, spec) = match kind {
             Pick::Package => (w!("NodeLane Island 插件包 (*.island)"), w!("*.island")),
             Pick::Application(_) => (w!("应用程序 (*.exe)"), w!("*.exe")),
+            Pick::Sound(_) => (w!("提醒音 · 16 位 PCM WAV (*.wav)"), w!("*.wav")),
         };
         dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
             pszName: name,

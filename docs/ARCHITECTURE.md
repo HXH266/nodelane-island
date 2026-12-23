@@ -141,7 +141,8 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
 
 core 的 Arbiter 按常驻胶囊分别决定锚点层与展开层。Dock 是未分组 Activity、按需候选和归位单元的默认去处。
 
-- **Channel 策略**：插件在 Header 中声明 Channel 及其默认值，用户在 `config.toml` 中覆盖。Activity Channel 的常驻程度为 `always`、`on_demand` 或 `off`；Alert Channel 有打扰等级 `peek` / `banner` / `prominent`、`enabled` 和 `break_fullscreen`。
+- **Channel 策略**：插件在 Header 中声明 Channel 及其默认值，用户在 `config.toml` 中覆盖。Activity Channel 的常驻程度为 `always`、`on_demand` 或 `off`；Alert Channel 有打扰等级 `peek` / `banner` / `prominent`、`enabled`、`break_fullscreen` 和 `sound`。
+- **提醒声音**：Stage 在 Alert 首次可见时发出渠道回执，循环播放另按提醒 ID 跟踪，失去展示位置时通知停播。宿主后台读取有效策略和 WAV，`island-win` 用 XAudio2 播放或循环，结束后释放设备。试听共用同一播放器，卡内预览不产生回执。导入的 WAV 按内容摘要保存在 `%APPDATA%\Island\sounds`，`[alert_sound.local]` 记录显示名。移除时先将引用该副本的全局和渠道配置一并复原并落盘，再删除副本。
 - **锚点层**：每条[连续胶囊](adr/0010-seamless-multi-segment-fusion.md)独立选择方向，超长时低 Priority 单元在原位收窄为 Minimal。`peek` 占临时首单元；侧边将它或悬停读数绘制为向内的横向 Compact，复用 `BlobId::Expanded(anchor)`，不占用仲裁器的展开位。未脱离的 `on_demand` Activity 活跃时自动占位，其余时间可临时唤出。Dock 全空时为 Idle。`auto_hide_dock` 按胶囊独立收起贴边或停靠在任务栏内的锚点，自由停放不隐藏。
 - **展开层**：每个锚点一个展开位，`prominent` > 用户展开（含更多和 Transient）> `banner`。组间可同时展开，分页、滚动和收起互不重置。同一 Activity 内的元素在目标单元与展开体之间迁移，其余单元照常实时更新。
 - **Alert**：按插件身份跟随可用的脱离活动，没有时归 Dock。宿主提示固定在 Dock。各组独立排队、抢占和计时，悬停只暂停命中的 banner。同 `id` 原地更新，锚点变更与结束规则见 [ADR-0008](adr/0008-display-model-channels-attached-expansion.md#channel)。

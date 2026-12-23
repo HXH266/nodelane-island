@@ -165,6 +165,7 @@ impl ReducedMotionPolicy {
 pub enum Input {
     Command(HostCommand),
     Configure(Arc<str>, PluginPolicy),
+    SilenceAlertLoops,
     Reload(Arc<str>),
     Unload(Arc<str>),
     /// A previously persisted Placement, including before the first Upsert.
@@ -233,6 +234,9 @@ pub enum StageEvent {
     },
     TogglePause,
     HostAlertShown(Arc<str>),
+    /// 只有声明循环的渠道附带持有播放权的提醒 ID。
+    AlertShown(ChannelId, InterruptionLevel, Option<AlertId>),
+    AlertLoopEnded(AlertId),
     AlertEnded(AlertId, u64, AlertEndReason),
     TransientExpanded(ActivityId),
     TransientLayout(ActivityId, Size),
@@ -499,6 +503,7 @@ pub struct Stage<M> {
     content: Content,
     frame: Frame,
     events: Vec<StageEvent>,
+    alert_loops: Vec<(AlertId, Arc<str>)>,
     interaction: u64,
     interaction_anchor: Option<Anchor>,
     presentations: Presentations,
@@ -578,6 +583,7 @@ impl<M: TextMeasurer> Stage<M> {
             frame: Frame::default(),
             // 首次命中与跨画布切换复用预留容量，动画帧不为悬停事件分配内存。
             events: Vec::with_capacity(2),
+            alert_loops: Vec::new(),
             interaction: 0,
             interaction_anchor: None,
             presentations: Presentations::default(),
@@ -866,9 +872,13 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Input::Configure(plugin, p) => {
                 self.wheel_delta = 0;
+                self.retain_alert_loops(|_, id, channel| {
+                    id.plugin != plugin || p.alert_sound(channel) != "none"
+                });
                 self.arbiter.apply_policy(plugin, p);
                 self.sync_parking();
             }
+            Input::SilenceAlertLoops => self.retain_alert_loops(|_, _, _| false),
             Input::Unload(plugin) => {
                 self.forget_canvas_plugin(&plugin, true);
                 self.presentations.forget(&plugin);
@@ -1155,7 +1165,19 @@ impl<M: TextMeasurer> Stage<M> {
             .insert(anchor, self.now.saturating_add(WHEEL_INTERVAL));
     }
 
+    fn retain_alert_loops(&mut self, keep: impl Fn(&Arbiter, &AlertId, &str) -> bool) {
+        self.alert_loops.retain(|(id, channel)| {
+            if keep(&self.arbiter, id, channel) {
+                return true;
+            }
+            self.events.push(StageEvent::AlertLoopEnded(id.clone()));
+            false
+        });
+    }
+
     fn collect_notices(&mut self) {
+        // 主动撤回、卸载和被抢占回队都可能没有 AlertEnded，按仲裁结果结束循环。
+        self.retain_alert_loops(Arbiter::alert_still_shown);
         let mut forget = |owner: &Owner| {
             self.canvas_hover.take_if(|h| &h.owner == owner);
             self.emitted_canvas_hover.take_if(|h| &h.owner == owner);
@@ -1430,6 +1452,7 @@ impl<M: TextMeasurer> Stage<M> {
 
     /// 合成器不可见时撤销绘制唤醒，业务期限仍由消息泵处理。
     pub fn suspend_sampling(&mut self) {
+        self.retain_alert_loops(|_, _, _| false);
         self.canvas_synced = false;
         self.dirty |= self.content.suspend_sampling(self.now);
         self.flush_canvas_hover();
@@ -1690,7 +1713,6 @@ impl<M: TextMeasurer> Stage<M> {
             self.begin_editing(hit, None);
         }
         self.rebuild_frame(dt);
-        self.record_host_alert();
         for b in &mut self.bodies {
             b.dirty = false;
         }
@@ -1708,37 +1730,40 @@ impl<M: TextMeasurer> Stage<M> {
         true
     }
 
-    fn record_host_alert(&mut self) {
-        if self.preview.is_some()
-            || !matches!(
-                self.arbiter.decision().expanded(Anchor::Dock),
-                Some(Owner::Alert(id)) if id.plugin.as_ref() == HOST_ALERT_CHANNEL
-            )
-        {
+    /// 仅在桌面帧成功提交后确认首次呈现。设备丢失重试时不提前响铃或标记已读。
+    pub fn record_presented_alerts(&mut self) {
+        if self.preview.is_some() {
             return;
         }
-        const CARD: BlobId = BlobId::Expanded(Anchor::Dock);
-        let Some(slot) = self
-            .last_targets
-            .iter()
-            .find(|t| t.id == CARD)
-            .and_then(|t| t.segments.first())
-        else {
-            return;
-        };
-        let Some(body) = self.bodies.iter().find(|b| b.id == CARD) else {
-            return;
-        };
-        if let Some(id) = self.arbiter.record_host_alert(|| {
-            let mut visible = false;
-            self.content.draw(body, self.reduced, |c| {
-                visible |= *c.owner == slot.owner
-                    && (c.interactive || c.blocks_input)
-                    && body.contour(self.reduced).sdf(c.rect.midpoint()) <= 0.;
-            });
-            visible
-        }) {
-            self.events.push(StageEvent::HostAlertShown(id));
+        // 横排 peek 在锚点首位，侧边 peek 与其余提醒在展开体首位。
+        for target in &self.last_targets {
+            let Some(Owner::Alert(id)) = target.segments.first().map(|s| &s.owner) else {
+                continue;
+            };
+            let Some((channel, level, looping)) = self.arbiter.record_alert(id, || {
+                let Some(body) = self.bodies.iter().find(|b| b.id == target.id) else {
+                    return false;
+                };
+                let mut visible = false;
+                self.content.draw(body, self.reduced, |c| {
+                    visible |= matches!(c.owner, Owner::Alert(owner) if owner == id)
+                        && (c.interactive || c.blocks_input)
+                        && body.contour(self.reduced).sdf(c.rect.midpoint()) <= 0.;
+                });
+                visible
+            }) else {
+                continue;
+            };
+            self.events
+                .push(if id.plugin.as_ref() == HOST_ALERT_CHANNEL {
+                    StageEvent::HostAlertShown(id.id.clone())
+                } else {
+                    let owner = looping.then(|| {
+                        self.alert_loops.push((id.clone(), channel.channel.clone()));
+                        id.clone()
+                    });
+                    StageEvent::AlertShown(channel, level, owner)
+                });
         }
     }
 }
