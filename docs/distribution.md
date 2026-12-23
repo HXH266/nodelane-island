@@ -73,6 +73,8 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\package.
 
 GitHub 托管的 Windows 任务先从源码构建。SignPath 项目 `nodelane-island` 的 `github-binaries` 配置只签宿主、偏好程序和 ZIP 更新程序，保留第三方 DLL 原样。验签后重算清单，回读 ZIP，移除更新程序再生成安装包，由 `github-installer` 签外层 EXE。两次均使用 `test-signing` 和仓库机密 `SIGNPATH_TEST_API_TOKEN`（仅授予该策略的提交权限）。更换测试证书时须从 SignPath 独立核对并更新[验签脚本](../.github/scripts/signpath.ps1)中的证书 SHA-256。
 
+维护 `github-installer` 时，`product-name` 必须是 `NodeLane Island` 右补空格至 60 个字符，`product-version` 使用 `${version}`。Inno Setup 6 写入定宽字符串，工作流核对版本后保留尾部空格传给 SignPath。
+
 测试证书自签，普通 Windows 不信任。测试 ZIP 的清单保留 `UNSIGNED`，没有应用发行签名或 `.zip.cat`。测试安装程序沿用正式版安装路径和用户数据，请在隔离环境验收。工作流不发布 Release 或 `latest.json`。
 
 ### 构建输入
