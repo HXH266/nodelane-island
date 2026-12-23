@@ -37,9 +37,9 @@ fn menu(paused: bool, mode: Mode) -> Vec<NotificationMenuItem> {
         default: id == PREFERENCES,
     };
     let mut rows = vec![
-        item(PREFERENCES, "打开插件与偏好"),
+        NotificationMenuItem::Banner { paused },
+        item(PREFERENCES, "插件与偏好"),
         Separator,
-        item(RELOAD, "重载全部插件"),
         item(
             PAUSE,
             if paused {
@@ -48,6 +48,7 @@ fn menu(paused: bool, mode: Mode) -> Vec<NotificationMenuItem> {
                 "暂停显示"
             },
         ),
+        item(RELOAD, "重载全部插件"),
     ];
     if matches!(mode, Mode::Installed) {
         rows.extend([Separator, item(CONFIG, "编辑 config.toml")]);
@@ -191,16 +192,18 @@ mod tests {
             .into_iter()
             .filter_map(|item| match item {
                 NotificationMenuItem::Command { id, .. } => Some(id),
-                NotificationMenuItem::Separator => None,
+                NotificationMenuItem::Separator | NotificationMenuItem::Banner { .. } => None,
             })
             .collect();
-        assert_eq!(demo, [PREFERENCES, RELOAD, PAUSE, QUIT]);
+        assert_eq!(demo, [PREFERENCES, PAUSE, RELOAD, QUIT]);
         for paused in [false, true] {
             let items = menu(paused, Mode::Installed);
-            let rows: Vec<_> = items
+            assert_eq!(items[0], NotificationMenuItem::Banner { paused });
+            let rows: Vec<_> = items[1..]
                 .iter()
                 .map(|item| match item {
                     NotificationMenuItem::Separator => None,
+                    NotificationMenuItem::Banner { .. } => unreachable!(),
                     NotificationMenuItem::Command {
                         id,
                         label,
@@ -212,9 +215,8 @@ mod tests {
             assert_eq!(
                 rows,
                 [
-                    Some((PREFERENCES, "打开插件与偏好", false, true)),
+                    Some((PREFERENCES, "插件与偏好", false, true)),
                     None,
-                    Some((RELOAD, "重载全部插件", false, false)),
                     Some((
                         PAUSE,
                         if paused {
@@ -225,6 +227,7 @@ mod tests {
                         false,
                         false
                     )),
+                    Some((RELOAD, "重载全部插件", false, false)),
                     None,
                     Some((CONFIG, "编辑 config.toml", false, false)),
                     None,

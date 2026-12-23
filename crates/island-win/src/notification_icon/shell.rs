@@ -137,9 +137,17 @@ impl ShellIcon {
         if items.is_empty() || requests.interrupted() {
             return Ok(None);
         }
-        let menu = build_menu(items)?;
         let anchor = self.menu_anchor(point)?;
         let hwnd = self.data.hWnd;
+        if let [NotificationMenuItem::Banner { paused }, commands @ ..] = items
+            && !super::popup::high_contrast()
+        {
+            match super::popup::show(hwnd, anchor, commands, *paused, requests) {
+                Ok(id) => return Ok(id),
+                Err(error) => tracing::warn!(%error, "falling back to native notification menu"),
+            }
+        }
+        let menu = build_menu(items)?;
         // SAFETY: The menu and its owner stay live through the nested message
         // loop. The window procedure only latches work and may call EndMenu.
         unsafe {
@@ -190,6 +198,7 @@ pub(super) fn build_menu(items: &[NotificationMenuItem]) -> Result<Owned<HMENU>,
         let menu = Owned::new(CreatePopupMenu()?);
         for item in items {
             match item {
+                NotificationMenuItem::Banner { .. } => continue,
                 NotificationMenuItem::Separator => {
                     AppendMenuW(*menu, MF_SEPARATOR, 0, PCWSTR::null())?
                 }

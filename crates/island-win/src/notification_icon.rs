@@ -1,6 +1,7 @@
 //! A notification-area icon with its own blocking Win32 message pump.
 
 mod open;
+mod popup;
 mod shell;
 #[cfg(test)]
 mod tests;
@@ -78,9 +79,12 @@ pub(crate) fn send_import(hwnd: HWND, path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// A flat native popup menu, in display order. One command can be the bold default.
+/// 命令按显示顺序排列；托盘标题为原生菜单之外的可选增强。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotificationMenuItem {
+    Banner {
+        paused: bool,
+    },
     Separator,
     Command {
         id: NonZeroU16,
