@@ -27,6 +27,7 @@ use std::{collections::HashSet, sync::Arc};
 pub(super) enum Page {
     Overview,
     Channels,
+    Store,
     Plugins,
     Environment,
     Shortcuts,
@@ -34,12 +35,13 @@ pub(super) enum Page {
 }
 
 impl Page {
-    const ALL: [(Self, &'static str, &'static str); 6] = [
-        (Self::Overview, "总览与停靠", "\u{e80f}"),
-        (Self::Channels, "打扰与渠道", "\u{ea8f}"),
-        (Self::Plugins, "插件", "\u{eca5}"),
-        (Self::Environment, "岛与环境", "\u{e713}"),
+    const ALL: [(Self, &'static str, &'static str); 7] = [
+        (Self::Environment, "首页", "\u{e80f}"),
+        (Self::Overview, "停靠管理", "\u{e8a9}"),
+        (Self::Channels, "通知与提醒", "\u{ea8f}"),
         (Self::Shortcuts, "快捷键", "\u{e765}"),
+        (Self::Store, "插件商店", "\u{e719}"),
+        (Self::Plugins, "已安装插件", "\u{eca5}"),
         (Self::About, "关于", "\u{e946}"),
     ];
 }
@@ -63,6 +65,7 @@ pub(super) struct Panel {
     pub fields: Fields,
     pub previews: Previews,
     pub page: Page,
+    pub home_preview: Option<ChannelId>,
     pub colors: Colors,
     pub system_reduced: bool,
     pub reduced: bool,
@@ -163,7 +166,8 @@ impl Panel {
             images: Images::default(),
             previews: Previews::default(),
             fields: Fields::default(),
-            page: Page::Overview,
+            page: Page::Environment,
+            home_preview: None,
             focus,
             scroll: ScrollHandle::new(),
             plugin_scroll: ScrollHandle::new(),
@@ -467,7 +471,7 @@ impl Panel {
                 .take_if(|(id, _)| serial >= *id && !next.store.busy);
             let accepted = next.store.error.is_none();
             if delivered.is_some()
-                && self.page != Page::Plugins
+                && !matches!(self.page, Page::Plugins | Page::Store)
                 && let Some(e) = &next.store.error
             {
                 self.error = Some(e.as_str().into());
@@ -644,7 +648,7 @@ impl Panel {
                 .rounded(radius::ITEM)
                 .child(button)
                 .when(selected, |d| {
-                    d.bg(c.pressed).child(
+                    d.bg(tint(c.accent)).child(
                         div()
                             .absolute()
                             .left_0()
@@ -661,17 +665,33 @@ impl Panel {
             .w(width)
             .h_full()
             .flex_shrink_0()
-            .py(space::LG)
+            .py(if compact { space::XS } else { space::LG })
             .px(space::SM)
             .bg(c.nav)
             .border_r(stroke::LINE)
             .border_color(c.line);
+        if !compact {
+            nav = nav.child(
+                row()
+                    .flex_shrink_0()
+                    .px(space::MD)
+                    .h(layout::NAV_ITEM)
+                    .mb(space::MD)
+                    .child(img(super::environment::app_logo()).size(space::XL))
+                    .child(heading("NodeLane")),
+            );
+        }
         let count = self.snapshot.store.update_count;
         for (page, label, glyph) in Page::ALL {
+            if page == Page::Store {
+                nav = nav.child(div().py(space::SM).child(divider(c)));
+            } else if page == Page::About {
+                nav = nav.child(div().flex_1());
+            }
             let selected = page == self.page && self.detail.is_none();
             let updates = page == Page::Plugins && count > 0;
             let name: SharedString = if updates {
-                format!("插件，{count} 个可更新").into()
+                format!("已安装插件，{count} 个可更新").into()
             } else {
                 label.into()
             };
@@ -790,8 +810,8 @@ impl Panel {
             Page::Overview => self.overview(width, cx),
             Page::Channels => self.channels(width, cx),
             Page::Plugins if self.detail.is_some() => self.installed_detail(width, w, cx),
-            Page::Plugins => self.plugins(width, cx),
-            Page::Environment => self.environment(w, cx),
+            Page::Store | Page::Plugins => self.plugins(width, cx),
+            Page::Environment => self.environment(width, w, cx),
             Page::Shortcuts => self.shortcuts_page(cx),
             Page::About => self.about(width, cx),
         }

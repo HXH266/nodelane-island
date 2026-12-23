@@ -177,14 +177,14 @@ impl Panel {
         stage.seen = true;
         stage.selected = Some(presentation);
         let label = match presentation {
-            Mode::Standard(Presentation::Compact) => "Compact",
-            Mode::Standard(Presentation::Minimal) => "Minimal",
+            Mode::Standard(Presentation::Compact) => "常规",
+            Mode::Standard(Presentation::Minimal) => "精简",
             Mode::Standard(Presentation::Expanded)
                 if level == Some(InterruptionLevel::Prominent) =>
             {
-                "Expanded XL"
+                "大幅展开"
             }
-            Mode::Standard(Presentation::Expanded) => "Expanded",
+            Mode::Standard(Presentation::Expanded) => "展开",
             Mode::Vertical => "侧边竖排",
         };
         let mut controls = row().h(tile::PREVIEW_CONTROLS).justify_center();

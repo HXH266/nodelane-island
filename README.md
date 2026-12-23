@@ -38,18 +38,18 @@
 **Windows 11 x64 或 Windows 10 22H2 x64（Build 19045）。** 仅为当前用户安装，无需管理员权限。
 
 1. 从[官网](https://island.nodelane.net/#get)或 [GitHub Releases](https://github.com/Wy2926/nodelane-island/releases/latest) 下载并核对 SHA-256。运行 `*-setup.exe`，或解压[免安装版](docs/distribution.md#免安装版zip)后启动 `island.exe`。
-2. 点击系统托盘的黑白 **N**，进入「插件 → 发现」，找到需要的插件并点击「安装」。安装版全新安装后首次启动还可勾选多个插件，点击「安装所选」。
+2. 点击系统托盘的黑白 **N**，进入「插件商店」，找到需要的插件并点击「安装」。安装版全新安装后首次启动还可勾选多个插件，点击「安装所选」。
 3. 在「已安装」中调整插件设置或导入本地 `.island` 文件。
 
 ![插件与偏好中的「发现」页：选择正在播放、计时器和天气，点击右下角的「安装所选」](docs/images/discover.webp)
 
-在「关于」检查应用更新，在「插件 → 可更新」管理插件更新。详见[安装、升级与卸载](docs/distribution.md)和[隐私政策](https://island.nodelane.net/policy.html#privacy)。
+在「关于」检查应用更新，在「已安装插件 → 可更新」管理插件更新。详见[安装、升级与卸载](docs/distribution.md)和[隐私政策](https://island.nodelane.net/policy.html#privacy)。
 
 ## 常用操作
 
 - **移动**：左键拖出单个活动，右键或 `Alt` + 左键拖动整条胶囊。拖到屏幕边缘或底部任务栏即可吸附。
 - **展开与收起**：点击活动展开，点击岛外收起。可在「快捷键」中为常用活动设置组合键。
-- **减少打扰**：在「岛与环境」设置自动隐藏、全屏避让和截图中隐藏，在「打扰与渠道」调整提醒音。
+- **减少打扰**：在「首页」设置自动隐藏、全屏避让和截图中隐藏，在「通知与提醒」调整提醒音。
 
 [停靠与隐藏](docs/usage.md#调整停靠区) · [快捷键](docs/usage.md#快捷键) · [提醒声音](docs/usage.md#提醒声音) · [插件管理](docs/usage.md#安装与更新插件)
 
@@ -85,7 +85,7 @@ git clone https://github.com/Wy2926/nodelane-island-plugin.git ..\island-plugins
 
 插件沿用 `@api 1`。[临时岛](docs/plugin-api/publication.md#transient)的指针旁胶囊和[画布循环滚动](docs/plugin-api/views/canvas.md#循环滚动)要求 `@min_host 0.2.0`。使用[全幅背景](docs/plugin-api/views/canvas.md#全幅背景)或[滚动正文](docs/plugin-api/views/content.md#滚动正文)时声明 `@min_host 0.3.0`。使用[胶囊主体背景](docs/plugin-api/views/canvas.md#主体背景)或临时岛的可选锚点、直接展开和单根 View 时声明 `@min_host 0.4.10`。
 
-插件可用 [`island.notifications.watch`](docs/plugin-api/notifications.md) 接收指定应用的 Windows 通知变化。自 `0.4.7` 起也可订阅所有应用，自动跳过已有专属适配或指定接收方的来源。在「插件 → 已安装」的插件设置中可切换接收范围。实验性监听不拦截系统横幅。
+插件可用 [`island.notifications.watch`](docs/plugin-api/notifications.md) 接收指定应用的 Windows 通知变化。自 `0.4.7` 起也可订阅所有应用，自动跳过已有专属适配或指定接收方的来源。在「已安装插件」的插件设置中可切换接收范围。实验性监听不拦截系统横幅。
 
 </details>
 

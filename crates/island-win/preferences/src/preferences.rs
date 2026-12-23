@@ -81,6 +81,7 @@ impl Signals {
 #[cfg(test)]
 struct Preferences {
     factory: Arc<Factory>,
+    interactive: bool,
     state: Arc<Mutex<State>>,
 }
 
@@ -89,6 +90,7 @@ impl Preferences {
     pub fn new(factory: impl Fn() -> Box<dyn Backend> + Send + Sync + 'static) -> Self {
         Self {
             factory: Arc::new(factory),
+            interactive: false,
             state: Arc::default(),
         }
     }
@@ -113,11 +115,13 @@ impl Preferences {
         let shared = self.state.clone();
         let wakes = signals.clone();
         let factory = self.factory.clone();
+        let interactive = self.interactive;
         state.worker = Some(
             thread::Builder::new()
                 .name("Island preferences".into())
                 .spawn(move || {
-                    let _desktop = tests::private_desktop().expect("isolated preferences desktop");
+                    let _desktop = (!interactive)
+                        .then(|| tests::private_desktop().expect("isolated preferences desktop"));
                     let mut target = target;
                     loop {
                         if let Err(error) = run(
@@ -252,6 +256,11 @@ fn run(
     monitor: Option<(i32, i32)>,
 ) -> Result<(), Error> {
     let _apartment = native::init_desktop()?;
+    let title = match &source {
+        service::Source::Host(_) => "NodeLane Island 插件与偏好",
+        #[cfg(test)]
+        service::Source::Fixture(_) => "NodeLane Island · 测试窗口（示例数据，不保存）",
+    };
     let service = Service::start(source, signals)?;
     let bounds = initial_bounds(
         monitor,
@@ -270,7 +279,7 @@ fn run(
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(layout::MIN),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("NodeLane Island 插件与偏好".into()),
+                    title: Some(title.into()),
                     ..Default::default()
                 }),
                 window_background: WindowBackgroundAppearance::MicaBackdrop,

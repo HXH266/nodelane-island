@@ -352,6 +352,7 @@ fn channel_sections() {
 #[ignore = "私有桌面实测页面、键盘与后台操作"]
 fn pages() {
     let (prefs, rx) = window(Target::Home);
+    click(&prefs, 80., 136.);
     shot(&prefs, "overview");
     drive(&prefs, |_, w, _| w.resize(gpui::size(px(680.), px(480.))));
     shot(&prefs, "overview-compact");
@@ -366,7 +367,7 @@ fn pages() {
         rx.recv_timeout(Duration::from_secs(2)),
         Ok(Command::Priorities(_))
     ));
-    click(&prefs, 86., 80.);
+    click(&prefs, 86., 180.);
     thread::sleep(Duration::from_millis(450));
     shot(&prefs, "channels");
     assert!(
@@ -526,14 +527,14 @@ fn plugins() {
     let gate = Arc::<Mutex<()>>::default();
     let (prefs, rx) = gated_window(Target::Home, gate.clone());
     let hold = gate.lock().unwrap();
-    click(&prefs, 86., 124.);
-    // 在途时再次点击角标，不能排队重发同一查询。
-    click(&prefs, 165., 124.);
+    click(&prefs, 86., 290.);
+    // 在途时再次点击商店入口，不能排队重发同一查询。
+    click(&prefs, 155., 290.);
     drop(hold);
     store_receipt(&prefs);
     shot(&prefs, "plugins-default");
     assert_eq!(searches(&rx), [(String::new(), None)]);
-    click(&prefs, 280., 102.);
+    click(&prefs, 85., 334.);
     shot(&prefs, "installed");
     rx.try_iter().for_each(drop);
     click(&prefs, 650., 193.);
@@ -589,7 +590,7 @@ fn plugins() {
         matches!(&commands[..], [Command::Select(Some(a)), Command::Inspect(b)] if &**a == "timer" && a == b)
     );
     keypress(&prefs, "escape");
-    click(&prefs, 400., 102.);
+    click(&prefs, 85., 290.);
     shot(&prefs, "discover");
     assert!(searches(&rx).is_empty());
     // 只有计时器声明了「效率」，不从「今日待办」的名称推断分类。
@@ -685,14 +686,15 @@ fn plugins() {
     keypress(&prefs, "enter");
     store_receipt(&prefs);
     assert_eq!(searches(&rx), [("专注时钟".into(), Some(mirror.url))]);
-    click(&prefs, 280., 102.);
+    click(&prefs, 85., 334.);
     receipt(&prefs, |p, cx| {
         p.post(Command::Store(Action::RefreshAll), cx)
     });
-    click(&prefs, 400., 102.);
+    click(&prefs, 85., 290.);
     store_receipt(&prefs);
     assert_eq!(searches(&rx), [(String::new(), None)]);
-    click(&prefs, 510., 100.);
+    click(&prefs, 85., 334.);
+    click(&prefs, 396., 102.);
     shot(&prefs, "updates");
     let hold = gate.lock().unwrap();
     click(&prefs, 739., 300.);
@@ -752,7 +754,7 @@ fn plugin_submenu() {
     prefs.open(Target::About).unwrap();
     drive(&prefs, |_, w, _| w.resize(layout::DEFAULT));
     settle(&prefs);
-    click(&prefs, 100., 200.);
+    click(&prefs, 100., 412.);
     assert!(drive(&prefs, |p, _, _| p
         .detail
         .as_ref()
@@ -762,7 +764,7 @@ fn plugin_submenu() {
     click(&prefs, 405., 110.);
     let tab = || drive(&prefs, |p, _, _| p.detail.as_ref().unwrap().tab.clone());
     assert_eq!(tab().as_deref(), Some("休息"));
-    click(&prefs, 100., 200.);
+    click(&prefs, 100., 412.);
     assert_eq!(tab().as_deref(), Some("休息"));
     prefs.open(Target::Settings("clock".into())).unwrap();
     settle(&prefs);
@@ -782,7 +784,7 @@ fn plugin_submenu() {
     assert!(drive(&prefs, |p, _, _| p.snapshot.detail.as_deref()
         == Some("clock")));
     action(&prefs, "pending");
-    click(&prefs, 100., 164.);
+    click(&prefs, 100., 376.);
     assert!(drive(&prefs, |p, _, _| p.leaving.is_some()
         && p.snapshot.detail.as_deref() == Some("clock")));
     action(&prefs, "done");
@@ -794,16 +796,16 @@ fn plugin_submenu() {
     prefs.open(Target::Diagnostic("extra-9".into())).unwrap();
     shot(&prefs, "plugin-submenu-scrolled");
     assert!(drive(&prefs, |p, _, _| p.plugin_scroll.offset().y < px(0.)));
-    click(&prefs, 28., 316.);
+    click(&prefs, 28., 397.);
     assert!(drive(&prefs, |p, _, _| p
         .detail
         .as_ref()
         .is_some_and(|d| !d.diagnostics && &*d.id == "extra-9")));
-    click(&prefs, 28., 124.);
+    click(&prefs, 28., 222.);
     assert!(drive(&prefs, |p, _, _| p.detail.is_none()
-        && p.page == super::panel::Page::Plugins));
+        && p.page == super::panel::Page::Store));
     // 同名卡片在右侧屏外，返回后应能从原菜单项继续用键盘切换。
-    click(&prefs, 28., 316.);
+    click(&prefs, 28., 397.);
     keypress(&prefs, "escape");
     keypress(&prefs, "shift-tab");
     keypress(&prefs, "enter");
@@ -853,7 +855,7 @@ fn discover_open() {
         cx.notify();
     });
     settle(&prefs);
-    click(&prefs, 86., 124.);
+    click(&prefs, 86., 290.);
     store_receipt(&prefs);
     shot(&prefs, "discover-after");
     assert!(
@@ -943,7 +945,7 @@ fn discover_open() {
     for back_first in [false, true] {
         let gate = Arc::<Mutex<()>>::default();
         let (prefs, _rx) = gated_window(Target::Home, gate.clone());
-        click(&prefs, 86., 124.);
+        click(&prefs, 86., 290.);
         store_receipt(&prefs);
         receipt(&prefs, |p, cx| {
             p.post(Command::Enable("music".into(), false), cx)
@@ -1161,7 +1163,7 @@ fn package_updates() {
     assert!(rx.try_iter().any(
         |c| matches!(c, Command::Store(Action::UpdateAll(t)) if t == ["timer:1.2.0", "clock:1.2.0"])
     ));
-    click(&prefs, 28., 124.);
+    click(&prefs, 28., 222.);
     store_receipt(&prefs);
     assert_eq!(searches(&rx), [(String::new(), None)]);
     prefs.shutdown().unwrap();
@@ -1179,9 +1181,9 @@ fn draft() {
     prefs.open(Target::Settings("timer".into())).unwrap();
     settle(&prefs);
     assert!(drive(&prefs, |p, _, _| p.draft().is_some()));
-    click(&prefs, 100., 164.);
+    click(&prefs, 100., 376.);
     assert!(drive(&prefs, |p, _, _| p.draft().is_some()));
-    click(&prefs, 50., 37.);
+    click(&prefs, 50., 92.);
     assert!(drive(&prefs, |_, w, cx| w.has_active_dialog(cx)));
     keypress(&prefs, "escape");
     assert!(drive(&prefs, |p, _, _| p
@@ -1198,7 +1200,7 @@ fn draft() {
         !rx.try_iter()
             .any(|cmd| matches!(cmd, Command::Action { event, .. } if event.payload.is_some()))
     );
-    click(&prefs, 50., 37.);
+    click(&prefs, 50., 92.);
     keypress(&prefs, "tab");
     keypress(&prefs, "enter");
     assert!(
@@ -1211,14 +1213,14 @@ fn draft() {
     prefs.open(Target::Settings("clock".into())).unwrap();
     settle(&prefs);
     action(&prefs, "broken");
-    click(&prefs, 50., 37.);
+    click(&prefs, 50., 92.);
     keypress(&prefs, "tab");
     keypress(&prefs, "enter");
     assert!(drive(&prefs, |p, _, _| p.draft().is_some()
         && p.snapshot.session.as_ref().unwrap().error.is_some()));
     action(&prefs, "redraw");
     rx.try_iter().for_each(drop);
-    click(&prefs, 50., 37.);
+    click(&prefs, 50., 92.);
     keypress(&prefs, "tab");
     keypress(&prefs, "enter");
     assert!(matches!(
@@ -1232,7 +1234,7 @@ fn draft() {
     assert!(drive(&prefs, |p, _, _| p.snapshot.config_error.is_some()));
     shot(&prefs, "draft-locked");
     rx.try_iter().for_each(drop);
-    click(&prefs, 50., 37.);
+    click(&prefs, 50., 92.);
     keypress(&prefs, "tab");
     keypress(&prefs, "enter");
     assert!(matches!(
@@ -1248,7 +1250,7 @@ fn discard_uses_the_current_close_action_only_for_the_confirmed_draft() {
     let (prefs, rx) = window(Target::Settings("clock".into()));
     for change in ["switch-account", "rename"] {
         action(&prefs, "notes");
-        click(&prefs, 50., 37.);
+        click(&prefs, 50., 92.);
         assert!(drive(&prefs, |_, w, cx| w.has_active_dialog(cx)));
         action(&prefs, change);
         rx.try_iter().for_each(drop);
@@ -1339,16 +1341,16 @@ fn slow_plugin() {
     settle(&prefs);
     keypress(&prefs, "escape");
     assert!(drive(&prefs, |p, _, _| p.leaving.is_none() && p.detail.is_some()));
-    click(&prefs, 70., 39.);
+    click(&prefs, 70., 92.);
     click(&prefs, 1004., 55.);
     assert!(drive(&prefs, |_, w, cx| w.has_active_dialog(cx)));
     keypress(&prefs, "tab");
     keypress(&prefs, "enter");
     assert!(drive(&prefs, |p, _, _| p.detail.is_none()
-        && p.page == super::panel::Page::Overview));
+        && p.page == super::panel::Page::Environment));
     assert!(rx.try_iter().any(|c| matches!(c, Command::Select(None))));
-    click(&prefs, 82., 126.);
-    click(&prefs, 280., 102.);
+    click(&prefs, 82., 290.);
+    click(&prefs, 85., 334.);
     click(&prefs, 650., 193.);
     let next = || rx.recv_timeout(Duration::from_secs(2));
     let fill = || {
@@ -1441,16 +1443,16 @@ fn slow_plugin() {
 #[ignore = "私有桌面检查录制序号、移焦、切页和筛选"]
 fn shortcut_capture_and_filters() {
     let (prefs, rx) = window(Target::Home);
-    click(&prefs, 80., 392.);
+    click(&prefs, 80., 224.);
     let recording = || drive(&prefs, |p, _, _| p.shortcuts.capture.as_ref().map(|r| r.1));
     click(&prefs, 970., 281.);
     let previous = recording().unwrap();
     keypress(&prefs, "tab");
     assert_eq!(recording(), None);
     click(&prefs, 970., 281.);
-    click(&prefs, 80., 348.);
+    click(&prefs, 80., 92.);
     assert_eq!(recording(), None);
-    click(&prefs, 80., 392.);
+    click(&prefs, 80., 224.);
     click(&prefs, 970., 281.);
     let current = recording().unwrap();
     let captured = |serial| {
@@ -1505,7 +1507,7 @@ fn shortcut_capture_and_filters() {
 #[ignore = "私有桌面检查外部改绑后旧菜单和录制失效"]
 fn shortcut_external_change_invalidates_menu_and_recording() {
     let (prefs, rx) = window(Target::Home);
-    click(&prefs, 80., 392.);
+    click(&prefs, 80., 224.);
     let external = |key: &'static str| {
         drive(&prefs, move |p, w, cx| {
             let rows = &mut Arc::make_mut(&mut p.snapshot).environment.shortcuts;
@@ -1567,7 +1569,7 @@ fn shortcut_external_change_invalidates_menu_and_recording() {
 #[ignore = "私有桌面检查快捷键冲突、反查和插件详情"]
 fn shortcut_commands() {
     let (prefs, rx) = window(Target::Home);
-    click(&prefs, 80., 392.);
+    click(&prefs, 80., 224.);
     idle(&prefs);
     click(&prefs, 970., 221.);
     keypress(&prefs, "escape");
@@ -1648,8 +1650,8 @@ fn environment() {
 
     let (prefs, rx) = window(Target::Home);
     let next = || rx.recv_timeout(Duration::from_secs(2));
-    click(&prefs, 80., 348.);
-    click(&prefs, 950., 143.);
+    click(&prefs, 80., 92.);
+    click(&prefs, 950., 317.);
     thread::sleep(Duration::from_millis(200));
     shot(&prefs, "environment-monitor-open");
     for _ in 0..3 {
@@ -1663,7 +1665,7 @@ fn environment() {
         )))
     ));
     shot(&prefs, "environment-monitor-primary");
-    click(&prefs, 950., 143.);
+    click(&prefs, 950., 317.);
     keypress(&prefs, "down");
     keypress(&prefs, "enter");
     assert!(matches!(
@@ -1686,7 +1688,7 @@ fn environment() {
         cx.notify();
     });
     settle(&prefs);
-    click(&prefs, 950., 143.);
+    click(&prefs, 950., 317.);
     for _ in 0..4 {
         keypress(&prefs, "up");
     }
@@ -1703,7 +1705,7 @@ fn environment() {
         cx.notify();
     });
     shot(&prefs, "environment-custom");
-    click(&prefs, 1030., 258.);
+    click(&prefs, 388., 391.);
     let position = || match next() {
         Ok(Command::DockPosition(pos)) => pos,
         _ => panic!("未收到停靠区位置"),
@@ -1724,23 +1726,23 @@ fn environment() {
         keypress(&prefs, key);
         assert_eq!(position(), expected);
     }
-    click(&prefs, 1030., 320.);
+    click(&prefs, 1030., 376.);
     keypress(&prefs, "down");
     keypress(&prefs, "enter");
     assert!(matches!(next(), Ok(Command::Scale(scale)) if scale.percent() == Some(75)));
-    click(&prefs, 1030., 385.);
+    click(&prefs, 1030., 437.);
     for _ in 0..6 {
         keypress(&prefs, "down");
     }
     keypress(&prefs, "enter");
     assert!(matches!(next(), Ok(Command::MinimalThreshold(t)) if t.percent() == Some(30)));
-    click(&prefs, 1030., 500.);
+    click(&prefs, 1030., 563.);
     assert!(matches!(next(), Ok(Command::AvoidCloseButtons(false))));
-    click(&prefs, 1030., 565.);
+    click(&prefs, 1030., 627.);
     assert!(matches!(next(), Ok(Command::ExpandOnHover(true))));
     shot(&prefs, "environment-avoidance");
     drive(&prefs, |p, _, cx| {
-        p.scroll.set_offset(point(px(0.), px(-355.)));
+        p.scroll.set_offset(point(px(0.), px(-418.)));
         cx.notify();
     });
     settle(&prefs);
@@ -1783,7 +1785,7 @@ fn environment() {
     });
     settle(&prefs);
     shot(&prefs, "startup");
-    click(&prefs, 80., 392.);
+    click(&prefs, 80., 224.);
     shot(&prefs, "shortcuts");
     assert_eq!(drive(&prefs, |p, _, _| p.page), Page::Shortcuts);
     click(&prefs, 958., 214.);
@@ -1827,7 +1829,7 @@ fn environment() {
     );
     shot(&prefs, "about-downloading");
     second_click(590., 115.);
-    click(&prefs, 30., 348.);
+    click(&prefs, 30., 36.);
     shot(&prefs, "environment-compact-dark");
     drive(&prefs, |p, _, cx| {
         p.scroll.set_offset(point(px(0.), px(-435.)));
@@ -1836,7 +1838,7 @@ fn environment() {
     shot(&prefs, "allowlists-compact-dark");
     assert!(drive(&prefs, |p, _, _| !p.installing()
         && p.page == Page::Environment));
-    click(&prefs, 30., 436.);
+    click(&prefs, 30., 444.);
     click(&prefs, 590., 115.);
     assert!(matches!(next(), Ok(Command::CancelDownload(7))));
     click(&prefs, 590., 115.);
@@ -1868,7 +1870,7 @@ fn environment() {
         Ok(Command::InstallUpdate(installer)) if installer.version == "1.2.3"
     ));
     prefs.open(Target::Diagnostic("clock".into())).unwrap();
-    click(&prefs, 30., 124.);
+    click(&prefs, 30., 222.);
     shot(&prefs, "about-installing");
     assert!(drive(&prefs, |p, _, _| p.installing()
         && p.page == Page::About
@@ -2067,4 +2069,80 @@ fn controls() {
     idle(&prefs);
     prefs.shutdown().unwrap();
     assert!(rx.try_recv().is_err(), "取消不能发出命令");
+}
+
+#[test]
+#[ignore = "真实窗口检查分组、示例、窄窗及插件设置"]
+fn appearance_gallery() {
+    use super::panel::Page;
+    let (tx, _rx) = mpsc::channel();
+    let mut prefs =
+        Preferences::new(move || Box::new(Fixture(data::catalog(), tx.clone(), Arc::default())));
+    prefs.interactive = true;
+    prefs.open(Target::Home).unwrap();
+    drive(&prefs, |_, w, _| w.resize(layout::DEFAULT));
+    assert_eq!(drive(&prefs, |p, _, _| p.page), Page::Environment);
+    shot(&prefs, "appearance");
+    click(&prefs, 1010., 200.);
+    assert!(drive(&prefs, |p, _, _| p.home_preview.is_some()));
+    thread::sleep(Duration::from_millis(450));
+    assert!(drive(&prefs, |p, _, _| p
+        .home_preview
+        .as_ref()
+        .is_some_and(|id| matches!(
+            p.snapshot.previews.get(id),
+            Some(Ok(_))
+        ))));
+    shot(&prefs, "expanded");
+    click(&prefs, 80., 136.);
+    assert_eq!(drive(&prefs, |p, _, _| p.page), Page::Overview);
+    shot(&prefs, "dock");
+    click(&prefs, 80., 92.);
+    assert_eq!(drive(&prefs, |p, _, _| p.page), Page::Environment);
+    drive(&prefs, |p, w, cx| {
+        p.colors = Colors::new(true, None);
+        p.colors.apply(cx);
+        w.resize(layout::MIN);
+        cx.notify();
+    });
+    shot(&prefs, "compact");
+    drive(&prefs, |p, w, cx| {
+        p.colors = Colors::new(false, None);
+        p.colors.apply(cx);
+        w.resize(layout::DEFAULT);
+        p.go_settings("clock".into(), None, w, cx);
+    });
+    settle(&prefs);
+    thread::sleep(Duration::from_millis(350));
+    assert!(drive(&prefs, |p, _, _| p
+        .detail
+        .as_ref()
+        .is_some_and(|d| &*d.id == "clock")));
+    shot(&prefs, "clock");
+    click(&prefs, 85., 290.);
+    store_receipt(&prefs);
+    assert_eq!(drive(&prefs, |p, _, _| p.page), Page::Store);
+    shot(&prefs, "store");
+    click(&prefs, 85., 334.);
+    assert_eq!(drive(&prefs, |p, _, _| p.page), Page::Plugins);
+    shot(&prefs, "installed");
+    click(&prefs, 396., 102.);
+    shot(&prefs, "updates");
+}
+
+#[test]
+#[ignore = "手动预览：仅使用内存示例，关闭窗口后退出"]
+fn interactive_preview() {
+    let (tx, _rx) = mpsc::channel();
+    let mut prefs =
+        Preferences::new(move || Box::new(Fixture(data::catalog(), tx.clone(), Arc::default())));
+    prefs.interactive = true;
+    prefs.open(Target::Home).unwrap();
+    settle(&prefs);
+    if std::env::var_os("ISLAND_PREFS_SHOTS").is_some() {
+        shot(&prefs, "interactive");
+    }
+    while prefs.state.lock().unwrap().signals.is_some() {
+        thread::sleep(Duration::from_millis(200));
+    }
 }
