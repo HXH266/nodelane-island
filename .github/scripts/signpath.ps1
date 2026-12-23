@@ -38,16 +38,32 @@ try {
 }
 
 if ($Installer) {
+    # 只在一次性 runner 静默安装；逐文件比对验签后的载荷，防止装入旧版 EXE 或 ZIP 更新程序。
+    $silent = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-'
+    $install = Start-Process "signed\$setup" -ArgumentList "$silent /DIR=`"$PWD\installed`"" -Wait -PassThru
+    if ($install.ExitCode) { throw "测试安装失败：$($install.ExitCode)" }
+    foreach ($file in Get-ChildItem checked -File) {
+        if ((Get-FileHash "installed\$($file.Name)").Hash -ne (Get-FileHash $file.FullName).Hash) {
+            throw "安装内容不符：$($file.Name)"
+        }
+    }
+    # Inno 另附卸载程序及其数据文件，除此之外不应有清单外的载荷。
+    $extra = Get-ChildItem installed\* -File -Exclude unins000.exe, unins000.dat, unins000.msg | Where-Object {
+        !(Test-Path -LiteralPath "checked\$($_.Name)" -PathType Leaf)
+    }
+    if ($extra) { throw "安装包包含额外文件：$extra" }
+    $uninstall = Start-Process installed\unins000.exe -ArgumentList $silent -Wait -PassThru
+    if ($uninstall.ExitCode -or (Test-Path installed\*.exe) -or (Test-Path installed\*.dll)) { throw '测试卸载失败。' }
     Move-Item "staging\$zip" signed
     foreach ($name in $zip, $setup) {
         $hash = (Get-FileHash "signed\$name").Hash
-        "$hash  $name" | Set-Content "signed\$name.sha256" -Encoding ascii
+        [IO.File]::WriteAllText("$PWD\signed\$name.sha256", "$hash  $name`n")
         Write-Host "$hash  $name"
     }
     return
 }
 
-# 测试包保留 UNSIGNED，不能被识别为可更新的正式发行版。只重算签过名的三个 EXE。
+# 测试 ZIP 保留 UNSIGNED，不能被识别为可更新的正式发行版。只重算签过名的三个 EXE。
 $manifest = Get-Content payload\manifest.json -Raw | ConvertFrom-Json
 if ($manifest.signer -cne 'UNSIGNED' -or $manifest.version -cne $env:VERSION -or $manifest.distribution -cne 'zip') {
     throw '需要本次构建的本地验收包。'

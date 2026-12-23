@@ -67,6 +67,14 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\package.
 
 `-ExecutionPolicy` 仅作用于本次 PowerShell 进程。正式包为 `dist/Island-<版本>-windows-x64.zip`，`island.exe` 直接位于 ZIP 根目录，旁置同名 `.zip.sha256`。Windows 代码签名版另有 `.zip.cat`。`-Unsigned` 本地验收包文件名带 `-UNSIGNED`，既无 Windows 签名也无应用签名，不接入更新渠道。三种构建均要求随包插件验签。仅使用本次成功输出的整套文件。
 
+### SignPath 测试签名
+
+在 [Actions → SignPath test signing](https://github.com/Wy2926/nodelane-island/actions/workflows/signpath.yml) 选择 **Run workflow**，从 `main` 手动运行。推送 `ci/signpath` 分支或 `v*` 标签也会触发。验签、静默安装、逐文件比对和卸载通过后，下载 `Island-<版本>-windows-x64-TEST`（保留 7 天），内含免安装 ZIP、安装程序和各自的 SHA-256。运行摘要链接到两笔 SignPath 请求，可核对仓库、提交和签名结果。
+
+GitHub 托管的 Windows 任务先从源码构建。SignPath 项目 `nodelane-island` 的 `github-binaries` 配置只签宿主、偏好程序和 ZIP 更新程序，保留第三方 DLL 原样。验签后重算清单，回读 ZIP，移除更新程序再生成安装包，由 `github-installer` 签外层 EXE。两次均使用 `test-signing` 和仓库机密 `SIGNPATH_TEST_API_TOKEN`（仅授予该策略的提交权限）。更换测试证书时须从 SignPath 独立核对并更新[验签脚本](../.github/scripts/signpath.ps1)中的证书 SHA-256。
+
+测试证书自签，普通 Windows 不信任。测试 ZIP 的清单保留 `UNSIGNED`，没有应用发行签名或 `.zip.cat`。测试安装程序沿用正式版安装路径和用户数据，请在隔离环境验收。工作流不发布 Release 或 `latest.json`。
+
 ### 构建输入
 
 默认 ZIP 包含 `island.exe`、`island-preferences.exe`、`island-updater.exe`、`lua51.dll`、所需 VC++ 运行库、`THIRD-PARTY-NOTICES.txt` 和 `manifest.json`。安装版不含 ZIP 更新程序。默认不带插件。作者工具 [island-cli.exe](design/plugin-publishing.md#打包与发布) 单独构建，受邀开发者可从[开发者平台下载](https://island-dev.nodelane.net/apps/island-cli)。
