@@ -303,6 +303,52 @@ fn reopen() {
 }
 
 #[test]
+#[ignore = "私有桌面核对渠道分组与可见预览"]
+fn channel_sections() {
+    use island_core::activity::{ChannelPolicy, InterruptionLevel};
+    let (tx, rx) = mpsc::channel();
+    let prefs = Preferences::new(move || {
+        let mut snapshot = data::catalog();
+        let plugin = Arc::make_mut(&mut snapshot.plugins)
+            .iter_mut()
+            .find(|p| &*p.id == "timer")
+            .unwrap();
+        plugin.policy.channels.insert(
+            "启动提醒".into(),
+            ChannelPolicy::Alert {
+                level: InterruptionLevel::Peek,
+                enabled: true,
+            },
+        );
+        Box::new(Fixture(snapshot, tx.clone(), Arc::default()))
+    });
+    prefs.open(Target::Home).unwrap();
+    drive(&prefs, |p, w, cx| {
+        w.resize(gpui::size(px(1100.), px(1800.)));
+        p.colors = Colors::new(false, None);
+        p.colors.apply(cx);
+        p.channel_plugin = Some("timer".into());
+        p.page = super::panel::Page::Channels;
+        cx.notify();
+    });
+    shot(&prefs, "channel-sections");
+    drive(&prefs, |p, _, cx| {
+        p.scroll.set_offset(point(px(0.), px(-10000.)));
+        cx.notify();
+    });
+    shot(&prefs, "channel-sections-bottom");
+    let mut seen = Vec::new();
+    for command in rx.try_iter() {
+        if let Command::VisibleChannels(ids) = command {
+            seen.extend(ids);
+        }
+    }
+    for name in ["live", "启动提醒", "end"] {
+        assert!(seen.iter().any(|id| &*id.channel == name), "{name}");
+    }
+}
+
+#[test]
 #[ignore = "私有桌面实测页面、键盘与后台操作"]
 fn pages() {
     let (prefs, rx) = window(Target::Home);
