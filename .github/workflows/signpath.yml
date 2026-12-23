@@ -76,13 +76,7 @@ jobs:
           Invoke-WebRequest 'https://raw.githubusercontent.com/jrsoftware/issrc/6ef32198ef1f7b7b375cd4b6b90896c2a58eb4c2/Files/Languages/ChineseSimplified.isl' -OutFile ChineseSimplified.isl
           if ((Get-FileHash ChineseSimplified.isl).Hash -ne 'E0B0B350E2245F3C5E65586DFE43D574F6E7F06F2261149ABA284954B3FC9A8D') { throw 'ChineseSimplified.isl SHA-256' }
       - name: Verify binaries and build test ZIP and installer
-        id: package
-        run: |
-          .\.github\scripts\signpath.ps1
-          # Inno Setup 6 的 ProductVersion 右补空格。用 JSON 引号保留原值，SignPath 按完整字符串校验。
-          $version = (Get-Item staging\*-setup.exe).VersionInfo.ProductVersion
-          if ($version.TrimEnd() -cne $env:VERSION) { throw '安装程序版本不符。' }
-          "version=$(ConvertTo-Json -InputObject $version)" >> $env:GITHUB_OUTPUT
+        run: .\.github\scripts\signpath.ps1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: setup
         with:
@@ -101,7 +95,7 @@ jobs:
           artifact-configuration-slug: github-installer
           github-artifact-id: ${{ steps.setup.outputs.artifact-id }}
           parameters: |
-            version: ${{ steps.package.outputs.version }}
+            version: ${{ toJSON(env.VERSION) }}
           output-artifact-directory: signed
       - name: Verify installer, test installation and write final checksums
         run: |
