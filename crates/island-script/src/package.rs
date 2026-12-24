@@ -325,8 +325,7 @@ pub fn read_store(bytes: &[u8], verified: &Verified, path: &str) -> Result<Vec<u
         .ok_or(Error::Invalid("插件包未提供该商店资料"))
 }
 
-fn unpack(bytes: &[u8], expected: Option<&Verified>) -> Result<(Verified, Files), Error> {
-    let (verified, package) = envelope(bytes, expected)?;
+fn unpack_plugin(verified: &Verified, package: &Files) -> Result<Files, Error> {
     let release = &verified.release;
     let plugin = archive::read_plugin(&package[PLUGIN_ZIP])?;
     let header = Release::from_header(
@@ -338,7 +337,51 @@ fn unpack(bytes: &[u8], expected: Option<&Verified>) -> Result<(Verified, Files)
     if header != *release {
         return Err(Error::Invalid("init.lua Header 与签名清单不符"));
     }
+    Ok(plugin)
+}
+
+fn unpack(bytes: &[u8], expected: Option<&Verified>) -> Result<(Verified, Files), Error> {
+    let (verified, package) = envelope(bytes, expected)?;
+    let plugin = unpack_plugin(&verified, &package)?;
     Ok((verified, plugin))
+}
+
+/// 插件以 `<id>.store/icon.png` 读取随包商店图标；ZIP 未携带该文件时用已验签的
+/// `store/icon.png` 补齐，其他缺失资源和插件自带文件都不受影响。
+fn mirror_store_icon(release: &Release, package: &Files, plugin: &mut Files) {
+    let Some(PluginIcon::Asset(icon)) = release.icon.as_deref().and_then(PluginIcon::parse) else {
+        return;
+    };
+    let dir = format!("{}.store", release.id);
+    if !icon
+        .replace('\\', "/")
+        .eq_ignore_ascii_case(&format!("{dir}/icon.png"))
+    {
+        return;
+    }
+    let Some(bytes) = package.get(ICON) else {
+        return;
+    };
+    // 插件自带的同名文件优先；普通文件占用目录名时也不改名制造歧义。
+    let mut folder = None;
+    for name in plugin.keys() {
+        let Some((head, rest)) = name.split_once('/') else {
+            if name.eq_ignore_ascii_case(&dir) {
+                return;
+            }
+            continue;
+        };
+        if !head.eq_ignore_ascii_case(&dir) {
+            continue;
+        }
+        // 同名文件或同名目录都算插件自己占用，避免补出文件与目录同名的冲突。
+        if rest.trim_end_matches('/').eq_ignore_ascii_case("icon.png") {
+            return;
+        }
+        folder.get_or_insert_with(|| format!("{head}/"));
+    }
+    let folder = folder.unwrap_or_else(|| format!("{dir}/"));
+    plugin.insert(format!("{folder}icon.png"), bytes.clone());
 }
 
 pub fn verify_package(bytes: &[u8]) -> Result<Verified, Error> {
@@ -347,7 +390,9 @@ pub fn verify_package(bytes: &[u8]) -> Result<Verified, Error> {
 
 /// 调用方创建并独占空的安装目录，失败时由调用方清理。
 pub fn extract(bytes: &[u8], expected: &Verified, dest: &Path) -> Result<(), Error> {
-    let (_, plugin) = unpack(bytes, Some(expected))?;
+    let (verified, package) = envelope(bytes, Some(expected))?;
+    let mut plugin = unpack_plugin(&verified, &package)?;
+    mirror_store_icon(&verified.release, &package, &mut plugin);
     files::install(plugin, dest)
 }
 
