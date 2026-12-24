@@ -416,8 +416,8 @@ pub struct Layout {
     keys: HashSet<Key>,
 }
 impl Layout {
-    fn capsule_background(&mut self, views: &ActivityViews, text: &dyn TextMeasurer) {
-        let Some(view) = views.background.as_ref().filter(|v| v.is_background()) else {
+    fn capsule_background(&mut self, view: Option<&View>, text: &dyn TextMeasurer) {
+        let Some(view) = view.filter(|v| v.is_background()) else {
             return;
         };
         // 背景独立测量，避免正文迁移时把同名 Key 的背景也从锚点移除。
@@ -1673,7 +1673,7 @@ pub fn compact(
     };
     let slot_w = |w: f32, other: f32| w.min((room - other.min(room * 0.5)).max(0.));
     let mut out = blank(Size::new(width, height), height * 0.5);
-    out.capsule_background(views, text);
+    out.capsule_background(views.background.as_ref(), text);
     let tw = slot_w(rw, lw);
     m.slot(
         leading,
@@ -1712,7 +1712,13 @@ pub(crate) fn narrow(
         .as_ref()
         .map_or(26., |n| (n.max.height + 4.).clamp(26., max_height));
     let mut out = blank(Size::new(26., height), 13.);
-    out.capsule_background(views, text);
+    out.capsule_background(
+        views
+            .background_vertical
+            .as_ref()
+            .or(views.background.as_ref()),
+        text,
+    );
     m.slot(
         node,
         Rect::new(2., 2., 22., height - 4.),

@@ -464,16 +464,16 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn background(&mut self, opts: &Options, slot: Slot) -> Result<Option<View>> {
-        let background = self.slot(opts, "background", slot)?;
+    fn background(&mut self, opts: &Options, field: &str, slot: Slot) -> Result<Option<View>> {
+        let background = self.slot(opts, field, slot)?;
         if background.as_ref().is_some_and(|v| !v.is_background()) {
-            let prefix = if slot == Slot::Background {
-                "expanded."
+            let name = if slot == Slot::Background {
+                format!("expanded.{field}")
             } else {
-                ""
+                field.to_owned()
             };
             return Err(Error::runtime(format!(
-                "{prefix}background requires an image, a nonempty positive-size canvas or a flat zstack of these layers with default layout"
+                "{name} requires an image, a nonempty positive-size canvas or a flat zstack of these layers with default layout"
             )));
         }
         // 两种背景与正文各自续接 Key。
@@ -483,7 +483,12 @@ impl Snapshot {
 
     fn compact(&mut self, compact: &Options, table: &Options) -> Result<ActivityViews> {
         let views = ActivityViews {
-            background: self.background(table, Slot::CapsuleBackground)?,
+            background: self.background(table, "background", Slot::CapsuleBackground)?,
+            background_vertical: self.background(
+                table,
+                "background_vertical",
+                Slot::CapsuleBackground,
+            )?,
             compact_leading: self.slot(compact, "leading", Slot::CompactLeading)?,
             compact_trailing: self.slot(compact, "trailing", Slot::CompactTrailing)?,
             ..Default::default()
@@ -854,7 +859,7 @@ fn slot_views(
     views.expanded = ExpandedViews {
         size: tree.actions.expanded_size,
         header_height,
-        background: tree.background(expanded, Slot::Background)?,
+        background: tree.background(expanded, "background", Slot::Background)?,
         leading: tree.slot(header, "leading", Slot::Leading)?,
         center: tree.slot(header, "center", Slot::Center)?,
         trailing: tree.slot(header, "trailing", Slot::Trailing)?,

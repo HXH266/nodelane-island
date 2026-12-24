@@ -1975,3 +1975,62 @@ fn canvas_hover_validates_callbacks_rejects_backgrounds_and_expires_when_inert()
     }
     Ok(())
 }
+
+#[test]
+fn vertical_capsule_background_prefers_its_own_variant_and_falls_back() -> Result<()> {
+    let lua = vm()?;
+    lua.load(
+        r#"
+        local function draw(g) g:rect(0, 0, 8, 8) end
+        plain = ui.canvas(8, 8, draw)
+        shade = ui.canvas(8, 8, draw, {opacity=.5})
+        text = ui.text("x")
+        "#,
+    )
+    .exec()?;
+    let (v, _) = views(
+        lua.load(
+            r#"return {compact={leading=ui.text("c")}, background=ui.zstack{plain, shade},
+                       background_vertical=plain, minimal=ui.symbol("Cloud"),
+                       expanded={center=ui.text("e")}}"#,
+        )
+        .eval()?,
+    )?;
+    assert!(matches!(
+        v.background_vertical.as_ref().map(|v| &v.kind),
+        Some(ViewKind::Canvas(_))
+    ));
+    let layers = |layout: &layout::Layout| {
+        layout
+            .primitives
+            .iter()
+            .filter(|p| p.path.slot == Slot::CapsuleBackground)
+            .count()
+    };
+    let horizontal = layout::compact(&v, 500., CompactKind::Single, None, &Monospace);
+    let minimal = layout::minimal(&v, None, &Monospace);
+    assert_eq!(layers(&horizontal), 2);
+    assert_eq!(layers(&minimal), 1);
+
+    // 没提供 background_vertical 时，窄胶囊沿用 background。
+    let fallback = ActivityViews {
+        background_vertical: None,
+        ..v.clone()
+    };
+    assert_eq!(layers(&layout::minimal(&fallback, None, &Monospace)), 2);
+
+    // 非法值使用同一套校验。
+    let bad = views(
+        lua.load(
+            r#"return {compact={leading=ui.text("c")}, background_vertical=text,
+                       expanded={center=ui.text("e")}}"#,
+        )
+        .eval()?,
+    );
+    let error = bad.err().expect("invalid background_vertical");
+    assert!(
+        error.to_string().contains("background_vertical requires"),
+        "{error}"
+    );
+    Ok(())
+}

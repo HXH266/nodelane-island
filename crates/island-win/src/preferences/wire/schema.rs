@@ -670,6 +670,7 @@ record!(
     plugin_icon,
     minimal,
     background,
+    background_vertical,
     expanded
 );
 record!(Size, width, height);

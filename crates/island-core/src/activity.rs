@@ -243,6 +243,8 @@ pub struct ActivityViews {
     pub minimal: Option<View>,
     /// 胶囊主体背景，铺满该 Activity 所在胶囊的实时轮廓；多单元胶囊取首个提供者。
     pub background: Option<View>,
+    /// 窄胶囊（侧边竖排、Minimal）专用主体背景；缺省回退 `background`。
+    pub background_vertical: Option<View>,
     pub expanded: ExpandedViews,
 }
 
