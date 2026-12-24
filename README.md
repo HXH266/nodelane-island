@@ -57,7 +57,7 @@
 
 Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
 
-目前仅在 [GitHub Actions](https://github.com/Wy2926/nodelane-island/actions/workflows/signpath.yml) 中测试 Windows 代码签名。**v0.4.12 正式下载包未使用 Windows 代码签名。** 应用内更新独立使用 Ed25519 验签。
+目前仅在 [GitHub Actions](https://github.com/Wy2926/nodelane-island/actions/workflows/signpath.yml) 中测试 Windows 代码签名。**v0.4.13 正式下载包未使用 Windows 代码签名。** 应用内更新独立使用 Ed25519 验签。
 
 [@Wy2926](https://github.com/Wy2926) 负责代码提交、审核外部贡献和手动批准正式签名。详见[代码签名政策](https://island.nodelane.net/policy.html)及[隐私政策](https://island.nodelane.net/policy.html#privacy)。
 
