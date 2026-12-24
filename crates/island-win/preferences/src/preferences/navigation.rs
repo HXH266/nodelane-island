@@ -226,9 +226,9 @@ impl Panel {
             self.channel_target = None;
             self.page = detail.from;
             self.scroll = detail.scroll;
-            // 二级菜单与卡片独立滚动，返回时只恢复原入口；插件已卸载则回到窗口。
+            // 商店和已安装列表都能打开停用插件；只有停靠管理的入口要求插件仍在运行。
             let index = self.snapshot.plugins.iter().position(|p| {
-                p.id == detail.id && (self.page == Page::Plugins || p.health.running())
+                p.id == detail.id && (self.page != Page::Overview || p.health.running())
             });
             let trigger = match (index, &detail.menu_focus) {
                 (Some(i), Some(focus)) => {

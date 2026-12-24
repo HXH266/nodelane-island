@@ -125,7 +125,7 @@ impl Canvas<'_> {
         }
     }
 
-    fn header(&self, pal: &Palette) {
+    fn header(&self, pal: &Palette, title: &mut [u16]) {
         let s = self.state;
         let dc = self.dc;
         let px = |n| s.px(n);
@@ -144,7 +144,7 @@ impl Canvas<'_> {
             );
         }
         self.text(
-            &mut "NodeLane Island".encode_utf16().collect::<Vec<_>>(),
+            title,
             [42, 6, WIDTH - 12, 24],
             14,
             true,
@@ -152,7 +152,11 @@ impl Canvas<'_> {
             false,
             false,
         );
-        let status = if s.paused { pal.warn } else { pal.ok };
+        let (status, label) = if s.paused {
+            (pal.warn, "已暂停")
+        } else {
+            (pal.ok, "运行中")
+        };
         // SAFETY: 画刷和画笔为当前 DC 的 DC_BRUSH/DC_PEN。
         unsafe {
             SelectObject(dc, GetStockObject(DC_BRUSH));
@@ -161,10 +165,14 @@ impl Canvas<'_> {
             SetDCBrushColor(dc, rgb(status));
             let _ = Ellipse(dc, px(43), px(28), px(49), px(34));
         }
+        let mut text = [0; 16];
+        let mut len = 0;
+        for unit in label.encode_utf16() {
+            text[len] = unit;
+            len += 1;
+        }
         self.text(
-            &mut if s.paused { "已暂停" } else { "运行中" }
-                .encode_utf16()
-                .collect::<Vec<_>>(),
+            &mut text[..len],
             [54, 22, WIDTH - 12, 38],
             11,
             false,
@@ -197,6 +205,8 @@ pub(super) fn draw(s: &State, hwnd: HWND, index: usize, dc: HDC) {
         let saved = SaveDC(dc);
         let mut rect = RECT::default();
         let _ = GetClientRect(hwnd, &mut rect);
+        let mut text = [0u16; 128];
+        let len = GetWindowTextW(hwnd, &mut text) as usize;
         SetBkMode(dc, TRANSPARENT);
         SelectObject(dc, GetStockObject(DC_BRUSH));
         SelectObject(dc, GetStockObject(DC_PEN));
@@ -209,18 +219,18 @@ pub(super) fn draw(s: &State, hwnd: HWND, index: usize, dc: HDC) {
             };
             SetDCBrushColor(dc, rgb(pal.header));
             FillRect(dc, &band, HBRUSH(GetStockObject(DC_BRUSH).0));
-            canvas.header(&pal);
+            canvas.header(&pal, &mut text[..len]);
             let quick_bottom = HEADER + ROW + GAP + QUICK;
             canvas.line(&pal, quick_bottom + SEP / 2);
             if s.count > 4 {
-                let last = layout(s.count - 2, s.count);
+                let last = layout(s.count - 2);
                 canvas.line(&pal, last[1] + ROW + LAST_GAP / 2);
             }
         } else {
             SetDCBrushColor(dc, rgb(pal.bg));
             FillRect(dc, &rect, HBRUSH(GetStockObject(DC_BRUSH).0));
             let i = index - 1;
-            let [_, _, width, height] = layout(i, s.count);
+            let [_, _, width, height] = layout(i);
             let quick = i == 1 || i == 2;
             let hover = s.hover.get() == hwnd;
             let pressed = s.pressed.get() == hwnd;
@@ -240,8 +250,6 @@ pub(super) fn draw(s: &State, hwnd: HWND, index: usize, dc: HDC) {
                     d,
                 );
             }
-            let mut text = [0u16; 128];
-            let len = GetWindowTextW(hwnd, &mut text) as usize;
             let glyph = match index {
                 1 => 0xe713,
                 2 if s.paused => 0xe768,
