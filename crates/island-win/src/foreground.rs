@@ -62,7 +62,6 @@ struct HookState {
     top_bar_owner: AtomicU64,
     docked: Mutex<Docked>,
     reorder_pending: AtomicBool,
-    button_owners: Mutex<Vec<usize>>,
 }
 
 thread_local! {
@@ -258,31 +257,6 @@ fn window_event(
     }
 }
 
-fn tracked_button_event(
-    event: u32,
-    object: i32,
-    child: i32,
-    hwnd: HWND,
-    is_tracked: impl FnOnce(usize) -> bool,
-) -> bool {
-    object == OBJID_WINDOW.0
-        && child == CHILDID_SELF as i32
-        && !hwnd.is_invalid()
-        && matches!(
-            event,
-            EVENT_OBJECT_LOCATIONCHANGE
-                | EVENT_SYSTEM_MOVESIZEEND
-                | EVENT_SYSTEM_MINIMIZESTART
-                | EVENT_SYSTEM_MINIMIZEEND
-                | EVENT_OBJECT_CLOAKED
-                | EVENT_OBJECT_UNCLOAKED
-                | EVENT_OBJECT_HIDE
-                | EVENT_OBJECT_SHOW
-                | EVENT_OBJECT_DESTROY
-        )
-        && is_tracked(hwnd.0 as usize)
-}
-
 fn window_owner(hwnd: HWND) -> (u32, u32) {
     let mut pid = 0;
     // SAFETY: GetWindowThreadProcessId reads USER32's handle table into our stack u32.
@@ -348,15 +322,7 @@ unsafe extern "system" fn win_event(
         let sampled = HWND(state.sampled_foreground.load(Ordering::Acquire));
         let owner = state.top_bar_owner.load(Ordering::Acquire);
         let top_bar = top_bar_event(event, object, child, hwnd, event_thread, owner);
-        let tracked = tracked_button_event(event, object, child, hwnd, |handle| {
-            state
-                .button_owners
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&handle)
-        });
         if !top_bar
-            && !tracked
             && !window_event(event, object, child, hwnd, sampled, || {
                 // SAFETY: Both queries read USER32 handles without sending to the source window.
                 unsafe { GetForegroundWindow() == hwnd && GetAncestor(hwnd, GA_ROOT) == hwnd }
@@ -607,16 +573,6 @@ impl Watcher {
         msg.message == TASKBAR_ORDER
             && msg.hwnd == self.bar.window.0
             && self.hooks.reorder_pending.swap(false, Ordering::AcqRel)
-    }
-
-    pub fn track_buttons(&self, handles: impl Iterator<Item = usize>) {
-        let mut owners = self
-            .hooks
-            .button_owners
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        owners.clear();
-        owners.extend(handles);
     }
 
     pub fn sample(
@@ -963,42 +919,6 @@ mod tests {
             hwnd,
             || true
         ));
-    }
-
-    #[test]
-    fn tracked_button_windows_refresh_on_geometry_or_visibility_without_title_wakeups() {
-        assert!(!EVENTS.contains(&EVENT_OBJECT_NAMECHANGE));
-        let hwnd = HWND(std::ptr::without_provenance_mut(1));
-        assert!(!window_event(
-            EVENT_OBJECT_NAMECHANGE,
-            OBJID_WINDOW.0,
-            0,
-            hwnd,
-            hwnd,
-            || true
-        ));
-        assert!(!tracked_button_event(
-            EVENT_OBJECT_NAMECHANGE,
-            OBJID_WINDOW.0,
-            0,
-            hwnd,
-            |_| panic!("title change must not lock tracked owners")
-        ));
-        for event in [
-            EVENT_OBJECT_LOCATIONCHANGE,
-            EVENT_OBJECT_HIDE,
-            EVENT_OBJECT_CLOAKED,
-            EVENT_OBJECT_DESTROY,
-        ] {
-            assert!(tracked_button_event(event, OBJID_WINDOW.0, 0, hwnd, |h| h == 1));
-            assert!(!tracked_button_event(
-                event,
-                OBJID_WINDOW.0,
-                0,
-                hwnd,
-                |_| false
-            ));
-        }
     }
 
     #[test]

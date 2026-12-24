@@ -14,8 +14,6 @@ use island_core::{
 };
 use std::time::{Duration, Instant};
 
-#[path = "stage_input/avoidance.rs"]
-mod avoidance;
 #[path = "stage_input/button.rs"]
 mod button;
 #[path = "stage_input/capsule_background.rs"]
@@ -26,6 +24,8 @@ mod edges;
 mod menu_navigation;
 #[path = "stage_input/pager.rs"]
 mod pager;
+#[path = "stage_input/positioning.rs"]
+mod positioning;
 #[path = "stage_input/progress.rs"]
 mod progress;
 #[path = "stage_input/reduced_motion.rs"]
@@ -993,6 +993,45 @@ fn a_monitor_disconnect_ends_capture_in_the_original_coordinate_system() {
     h.stage.set_desktop(primary, screens, h.now);
     assert_eq!(h.center(h.anchor("a")), destination);
     assert!(h.stage.drain_events().next().is_none());
+}
+
+#[test]
+fn activated_banner_hands_its_outline_to_the_activity_without_collapsing() {
+    use island_core::activity::ExpandedSize;
+    let mut h = Host::new(false);
+    let mut activity = snapshot("main", 1);
+    h.upsert(activity.clone());
+    let mut banner = AlertSnapshot::new(id("banner"), activity.views.clone());
+    banner.clickable = true;
+    banner.views.expanded.size = ExpandedSize::L;
+    h.input(Input::Command(HostCommand::Alert(Box::new(banner))));
+    h.ticks(180);
+    let card = h.blob(&CARD).contour;
+    h.click(card.center);
+    let serial = h
+        .stage
+        .drain_events()
+        .find_map(|event| match event {
+            StageEvent::AlertEnded(_, _, AlertEndReason::Activated(serial)) => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+    // 模拟回调跨过几帧，先送正文快照，再核销本次点击。
+    h.ticks(5);
+    activity.views.expanded.size = ExpandedSize::Xl;
+    activity.views.expanded.center = Some(View::text("正文", TextStyle::Title));
+    h.upsert(activity);
+    assert!(h.stage.take_expansion(serial));
+    h.input(Input::OpenActivity(id("main"), false));
+    for _ in 0..180 {
+        let b = h.blob(&CARD);
+        assert!(b.contour.blob.width >= card.blob.width - 0.1);
+        assert!(b.contour.blob.height >= card.blob.height - 0.1);
+        near(b.opacity, 1.);
+        h.tick();
+    }
+    near(h.blob(&CARD).contour.blob.height, 260.);
+    assert_eq!(h.ticks(144), 0);
 }
 
 #[test]

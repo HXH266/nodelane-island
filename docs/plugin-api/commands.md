@@ -52,7 +52,7 @@ island.commands {
 
 ## 请求展开
 
-一个 `action` 同步回调只有一次展开机会。`ctx:expand(act)` 展开本插件仍在发布的 Activity；`island.transient` 的 `initial = "expanded"` 则直接打开[临时岛](publication.md#transient)，可用 `anchor = act` 对准同一个活动。两者共用这次机会。将快捷键绑定到稳定的操作 ID，按钮与命令可共用打开逻辑。
+一个 `action` 同步回调只有一次展开机会。`ctx:expand(act)` 展开本插件仍在发布的 Activity；宿主 0.4.13 起也可用 [`island.expand(act)`](publication.md#展开已有活动) 与按钮、提醒共用打开逻辑。`island.transient` 的 `initial = "expanded"` 则直接打开[临时岛](publication.md#transient)，可用 `anchor = act` 对准同一个活动。三者共用这次机会。
 
 回调报错或返回前目标结束时取消请求。不能把 `ctx` 存到计时器、HTTP 回调或其他事件中继续使用。临时岛可以先给出首帧，再用其句柄异步更新。
 

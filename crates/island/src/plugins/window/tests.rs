@@ -534,7 +534,6 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     window.dispatch(Command::MinimalThreshold(
         MinimalThreshold::fixed(35).unwrap(),
     ))?;
-    window.dispatch(Command::AvoidCloseButtons(false))?;
     window.dispatch(Command::ExpandOnHover(true))?;
     window.dispatch(Command::Motion(ReducedMotionPolicy::Reduced))?;
     window.dispatch(Command::WindowHide(WindowMode::Fullscreen, false))?;
@@ -569,7 +568,6 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
             && s.environment.dock_position == DockPosition::BottomRight
             && s.environment.scale.percent() == Some(125)
             && s.environment.minimal_threshold.percent() == Some(35)
-            && !s.environment.avoid_close_buttons
             && s.environment.expand_on_hover
             && s.environment.reduced_motion == ReducedMotionPolicy::Reduced
             && s.environment.auto_hide_dock
@@ -586,7 +584,6 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     assert_eq!(saved.scale.percent(), Some(125));
     assert_eq!(saved.minimal_threshold.percent(), Some(35));
     assert_eq!(saved.dock_position, DockPosition::BottomRight);
-    assert!(!saved.avoid_close_buttons);
     assert!(saved.expand_on_hover);
     assert!(saved.auto_hide_dock);
     assert!(saved.hide_policy.screenshot);
@@ -630,14 +627,12 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     window.dispatch(Command::DockPosition(DockPosition::TopCenter))?;
     window.dispatch(Command::Scale(IslandScale::default()))?;
     window.dispatch(Command::MinimalThreshold(MinimalThreshold::default()))?;
-    window.dispatch(Command::AvoidCloseButtons(true))?;
     window.dispatch(Command::ExpandOnHover(false))?;
     window.dispatch(Command::AutoHideDock(false))?;
     until(&mut window, |s| {
         s.environment.scale.percent().is_none()
             && s.environment.minimal_threshold.percent().is_none()
             && s.environment.dock_position == DockPosition::TopCenter
-            && s.environment.avoid_close_buttons
             && !s.environment.expand_on_hover
             && !s.environment.auto_hide_dock
     });
@@ -646,7 +641,6 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     assert_eq!(reset.scale, IslandScale::default());
     assert_eq!(reset.minimal_threshold, MinimalThreshold::default());
     assert_eq!(reset.dock_position, DockPosition::default());
-    assert!(reset.avoid_close_buttons);
     assert!(!reset.expand_on_hover);
     assert!(!reset.auto_hide_dock);
     assert_eq!(reset.auto_hide_delay.seconds(), 0);

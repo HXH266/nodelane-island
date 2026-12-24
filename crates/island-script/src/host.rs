@@ -53,6 +53,7 @@ pub enum HostError {
 
 #[derive(Clone, Debug)]
 pub enum PluginEvent {
+    PositionContext(u64, Arc<[island_core::stage::PositionTarget]>),
     Command(Arc<str>, u64),
     Click {
         serial: u64,
@@ -571,6 +572,16 @@ impl PluginRouter {
             Owner::Overflow(_) => None,
         };
         let (sender, event) = match event {
+            StageEvent::PositionContext {
+                plugin,
+                generation,
+                revision,
+                context,
+            } => (
+                self.sender(&plugin)
+                    .filter(|s| s.state.handle == generation && s.state.is_active()),
+                PluginEvent::PositionContext(revision, context),
+            ),
             StageEvent::Command {
                 plugin,
                 generation,

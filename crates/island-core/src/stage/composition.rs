@@ -181,7 +181,7 @@ impl<M: TextMeasurer> Stage<M> {
         self.stationary_click = None;
         self.handle(Input::Leave, now);
         // 换屏或改变 DPI 后，即使工作区数值相同也不能沿用旧坐标。
-        self.avoidance = Default::default();
+        self.reset_positions();
         self.resize_desktop(viewport, monitors, now);
         self.snap_to_viewport(None);
     }
@@ -313,12 +313,24 @@ impl<M: TextMeasurer> Stage<M> {
             };
             let moving = a == Anchor::Dock && self.dock_drag.is_some();
             let raised = attachment.is_some() || self.more_open_at(a);
+            if a == Anchor::Dock
+                && !moving
+                && !raised
+                && segments.is_empty()
+                && self.positioning.temporary.take().is_some()
+            {
+                // 同批清空再发布相同尺寸的单元，也必须通知插件重算。
+                self.positioning.sent = None;
+            }
             let taskbar = self.anchor_taskbar(a);
-            let mut rect = match (park, taskbar) {
-                (Some(_), Some((side, slot))) => side.in_slot(slot, size),
-                (Some(p), None) => Rect::around(p.center, size),
-                (None, _) if moving => self.dragged_dock(size),
-                (None, _) => self.dock_rect(size),
+            // 临时位置只在合成锚点时生效，不进入停放求解器，避免挤走其他分组或写回原位。
+            let temporary = park.map_or(self.positioning.temporary, |p| p.temporary);
+            let mut rect = match (park, taskbar, temporary) {
+                (None, _, _) if moving => self.dragged_dock(size),
+                (Some(_), Some((side, slot)), _) => side.in_slot(slot, size),
+                (_, None, Some(p)) => viewport.fit_rect(p.x, p.y, size),
+                (Some(p), _, _) => Rect::around(p.center, size),
+                (None, _, _) => self.dock_rect(size),
             };
             if !moving && raised && taskbar.is_some() {
                 // 高任务栏或 Idle 的上留白可能超过液桥连接上限，展开期间将锚点靠向工作区。
@@ -627,7 +639,7 @@ impl<M: TextMeasurer> Stage<M> {
         let shape = if flight == Some(Flight::Restoring) {
             Preset::MORPH_ELASTIC
         } else if expanded || target.id.more() {
-            if !existed || b.presence == Presence::Retiring {
+            if !existed || b.presence == Presence::Retiring && b.wait_shape.is_none() {
                 Preset::MORPH_EXPAND
             } else {
                 Preset::MORPH_RETARGET
@@ -767,6 +779,14 @@ impl<M: TextMeasurer> Stage<M> {
                     b.shape = Preset::MORPH_COLLAPSE;
                 }
                 BlobId::Expanded(a) => {
+                    // 点击提醒后旧内容先淡出。沿用换主的 40 ms 入场间隔，让同锚点的新内容直接接管轮廓。
+                    if new_exit
+                        && !self.reduced
+                        && self.interaction_anchor == Some(a)
+                        && matches!(b.owner, Some(Owner::Alert(_)))
+                    {
+                        b.wait_shape = Some(self.now.saturating_add(Duration::from_millis(40)));
+                    }
                     if let Some(anchor) = targets.iter().find(|t| t.id == BlobId::Anchor(a)) {
                         let origin = anchor
                             .segments
@@ -882,7 +902,7 @@ impl<M: TextMeasurer> Stage<M> {
         self.update_auto_hide();
         self.compose(wheel, handoff_at, open_at);
         self.reconcile_interaction();
-        self.schedule_auto_hide();
+        self.update_auto_hide();
     }
 
     fn reconcile_expansions(&mut self, targets: &[Target]) {

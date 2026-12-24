@@ -301,7 +301,6 @@ impl Window {
             Command::MinimalThreshold(threshold) => runtime.minimal_threshold(threshold)?,
             Command::AutoHideDock(enabled) => runtime.auto_hide_dock(enabled)?,
             Command::AutoHideDelay(delay) => runtime.auto_hide_delay(delay)?,
-            Command::AvoidCloseButtons(enabled) => runtime.avoid_close_buttons(enabled)?,
             Command::ExpandOnHover(enabled) => runtime.expand_on_hover(enabled)?,
             Command::Motion(policy) => runtime.motion(policy)?,
             Command::WindowHide(mode, hide) => runtime.window_hide(mode, hide)?,

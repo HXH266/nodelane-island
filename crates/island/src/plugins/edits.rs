@@ -393,10 +393,6 @@ impl Runtime {
         )])
     }
 
-    pub(super) fn avoid_close_buttons(&self, enabled: bool) -> Result<()> {
-        self.submit(vec![edit(&["avoid_close_buttons"], true, enabled)])
-    }
-
     pub(super) fn expand_on_hover(&self, enabled: bool) -> Result<()> {
         self.submit(vec![edit(&["expand_on_hover"], false, enabled)])
     }

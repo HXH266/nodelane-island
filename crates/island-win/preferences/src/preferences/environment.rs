@@ -25,8 +25,6 @@ mod home_icon {
         outline!("M5 4h14q3 0 3 3v8q0 2-3 2H5q-3 0-3-2V7q0-3 3-3ZM12 17v4m-4 0h8");
     pub const SCALE: &[u8] = outline!("M4 20 20 4M14 4h6v6M4 14v6h6");
     pub const COMPACT: &[u8] = outline!("M2 12h7m-4-4 4 4-4 4m17-4h-7m4-4-4 4 4 4");
-    pub const AVOID: &[u8] =
-        outline!("M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM2 11h20m-6-5 3 3m0-3-3 3");
     pub const HOVER: &[u8] = outline!("M8 8l13 6-6 1-2 6ZM3 3l2 2m4-3v2M2 9h2m9-4 2-2");
     pub const MOTION: &[u8] = outline!("M8 6h13M4 12h14M2 18h12");
     pub const HIDE: &[u8] = outline!("M6 17a5 5 0 0 1 1-10h10a5 5 0 0 1 1 10M9 17h1m4 0h1");
@@ -931,14 +929,6 @@ impl Panel {
             .child(display);
 
         let behavior = group(c)
-            .child(switch(
-                home_icon::AVOID,
-                "避让窗口关闭按钮",
-                Some("停靠在顶部时，为窗口和标签页按钮留出空间。"),
-                env.avoid_close_buttons,
-                Command::AvoidCloseButtons,
-            ))
-            .child(setting_divider(c))
             .child(switch(
                 home_icon::HOVER,
                 "悬停展开",

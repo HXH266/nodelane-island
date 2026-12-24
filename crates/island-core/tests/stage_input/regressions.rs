@@ -52,9 +52,9 @@ fn dock_positions_keep_the_selected_edge_and_expand_inward() {
     let dock = BlobId::Anchor(Anchor::Dock);
     let card = BlobId::Expanded(Anchor::Dock);
     for (position, bottom, edge) in [
-        (TopLeft, false, work.x + 144.),
+        (TopLeft, false, work.x + 8.),
         (TopCenter, false, work.midpoint().x),
-        (TopRight, false, work.right() - 144.),
+        (TopRight, false, work.right() - 8.),
         (BottomLeft, true, work.x + 8.),
         (BottomCenter, true, work.midpoint().x),
         (BottomRight, true, work.right() - 8.),

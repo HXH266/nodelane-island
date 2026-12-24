@@ -831,9 +831,6 @@ fn run_demo(
     events: Weak<mpsc::SyncSender<StageEvent>>,
 ) -> anyhow::Result<()> {
     use anyhow::Context;
-    if !fixture {
-        out.send(Input::AvoidCloseButtons(true))?;
-    }
     let controls = Arc::new(tray::Tray::new(out.clone()));
     let window = demo_preferences(controls.clone());
     // Only the UI owns the sender. Its drop also releases an idle producer and the icon.

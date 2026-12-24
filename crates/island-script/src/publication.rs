@@ -218,10 +218,9 @@ impl UserData for Handle<Activity> {
     }
 }
 
-fn own_activity(
-    handle: &mlua::AnyUserData,
-    plugin: &str,
-) -> Result<(ActivityId, std::sync::Weak<()>)> {
+type ActivityTarget = (ActivityId, std::sync::Weak<()>);
+
+fn own_activity(handle: &mlua::AnyUserData, plugin: &str) -> Result<ActivityTarget> {
     let activity = handle.borrow::<Handle<Activity>>()?;
     let live = activity
         .live
@@ -232,38 +231,42 @@ fn own_activity(
     Ok((activity.id.clone(), token))
 }
 
+#[derive(Default)]
+struct Expansion {
+    grant: Cell<Option<TransientStart>>,
+    activity: Cell<Option<ActivityTarget>>,
+}
+
+impl Expansion {
+    fn request(&self, handle: &mlua::AnyUserData, plugin: &str) -> Result<()> {
+        let target = own_activity(handle, plugin)?;
+        if self.grant.take().is_none() {
+            return Err(Error::runtime("每次岛上操作或快捷命令只能请求展开一次"));
+        }
+        self.activity.set(Some(target));
+        Ok(())
+    }
+}
+
 impl Publications {
-    /// 回调返回前若已结束或同 ID 被替换，撤销本次请求。
     pub(crate) fn command(&self, lua: &Lua, callback: &Function, serial: u64) -> Result<()> {
         let out = &self.activities.out;
-        let request = RefCell::new(None);
         let result = lua.scope(|scope| {
             let ctx = lua.create_table()?;
             ctx.set(
                 "expand",
                 scope.create_function(|_, (_, handle): (Table, mlua::AnyUserData)| {
-                    let activity = own_activity(&handle, &out.state.plugin)?;
-                    if self.expansion.take().is_none() {
-                        return Err(Error::runtime("一次命令只能请求展开一次"));
-                    }
-                    request.replace(Some(activity));
-                    Ok(())
+                    self.expansion.request(&handle, &out.state.plugin)
                 })?,
             )?;
-            self.expansion.set(Some(TransientStart::Command {
+            self.expansion.grant.set(Some(TransientStart::Command {
                 generation: out.state.handle,
                 serial,
             }));
             callback.call::<()>(ctx)
         });
-        self.finish_transient(result.is_ok());
-        result?;
-        if let Some((id, live)) = request.into_inner()
-            && live.strong_count() > 0
-        {
-            out.expand(id, serial, live);
-        }
-        Ok(())
+        self.finish_expansion(result.is_ok(), serial, true);
+        result
     }
 }
 
@@ -500,7 +503,7 @@ pub(crate) struct Publications {
     activities: Rc<Registry<Activity>>,
     transients: Rc<Registry<Transient>>,
     pending: PendingTransient,
-    expansion: Rc<Cell<Option<TransientStart>>>,
+    expansion: Rc<Expansion>,
     alerts: Rc<Registry<Alert>>,
     pub(crate) user_action: Rc<Cell<bool>>,
 }
@@ -588,16 +591,25 @@ impl Publications {
 
     fn invoke(&self, callback: Function, serial: u64, args: impl mlua::IntoLuaMulti) -> Result<()> {
         // 仅限岛上用户操作，回调报错也要收回，避免后台唤起窗口。
-        self.expansion.set(Some(TransientStart::Expanded(serial)));
+        self.expansion
+            .grant
+            .set(Some(TransientStart::Expanded(serial)));
         self.user_action.set(true);
         let result = callback.call(args);
         self.user_action.set(false);
-        self.finish_transient(result.is_ok());
+        self.finish_expansion(result.is_ok(), serial, false);
         result
     }
 
-    fn finish_transient(&self, success: bool) {
-        self.expansion.set(None);
+    fn finish_expansion(&self, success: bool, serial: u64, command: bool) {
+        self.expansion.grant.set(None);
+        // 等回调成功再投递；结束或同 ID 重发后旧句柄不能唤起新活动。
+        if let Some((id, live)) = self.expansion.activity.take()
+            && success
+            && live.strong_count() > 0
+        {
+            self.activities.out.expand(id, serial, live, command);
+        }
         let Some(snapshot) = self.pending.take() else {
             return;
         };
@@ -728,8 +740,14 @@ pub(crate) fn install(
 
     let pending = PendingTransient::default();
     let draft = pending.clone();
-    let expansion = Rc::new(Cell::new(None));
-    let grant = expansion.clone();
+    let expansion = Rc::new(Expansion::default());
+    let request = expansion.clone();
+    let plugin = activities.out.state.plugin.clone();
+    island.set(
+        "expand",
+        lua.create_function(move |_, handle: mlua::AnyUserData| request.request(&handle, &plugin))?,
+    )?;
+    let direct_start = expansion.clone();
     let registry = Rc::downgrade(&transients);
     island.set(
         "transient",
@@ -757,7 +775,8 @@ pub(crate) fn install(
                 anchor,
                 initial: match spec.get::<Option<String>>("initial")?.as_deref() {
                     None | Some("compact") => TransientStart::Compact,
-                    Some("expanded") => grant
+                    Some("expanded") => direct_start
+                        .grant
                         .get()
                         .ok_or_else(|| Error::runtime("直接展开需要本次岛上操作或快捷命令"))?,
                     _ => return Err(Error::runtime("initial must be compact or expanded")),
@@ -771,9 +790,9 @@ pub(crate) fn install(
             if registry.live.borrow().len() >= CAPACITY {
                 return Err(Error::runtime("too many pending Transient requests"));
             }
-            // 校验完成才消费本次操作。快捷键与 ctx:expand 共用一次授权。
+            // 校验完成才消费本次操作，临时岛与 Activity 共用一次授权。
             let direct = transient.initial != TransientStart::Compact;
-            if draft.borrow().is_some() || direct && grant.take().is_none() {
+            if draft.borrow().is_some() || direct && direct_start.grant.take().is_none() {
                 return Err(Error::runtime("一次操作只能请求展开一次"));
             }
             let handle = registry.track(id, transient, actions, Some(identity));

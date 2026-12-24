@@ -329,6 +329,13 @@ pub struct Display {
 }
 
 impl Display {
+    pub(crate) fn origin(self) -> Point {
+        Point::new(
+            self.rect.left as f32 / self.scale,
+            self.rect.top as f32 / self.scale,
+        )
+    }
+
     pub fn primary() -> Result<Self> {
         Self::on(primary_monitor())
     }

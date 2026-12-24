@@ -13,6 +13,7 @@ pub mod managed;
 mod native;
 mod notifications;
 pub mod package;
+mod positioning;
 mod prefs;
 mod publication;
 pub mod publisher;

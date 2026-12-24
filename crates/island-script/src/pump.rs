@@ -215,6 +215,7 @@ impl Worker {
         let commands = spec.commands.clone();
         let activity_prefix = spec.activity_key_prefix();
         let handlers = install_commands(lua, &island, &spec, &self.state)?;
+        let positioning = crate::positioning::Positioning::install(lua, &island, &self.out)?;
         let script = spec.script.clone();
         let name = format!("@{}", spec.source.display());
         let prefs = Preferences::install(
@@ -235,6 +236,7 @@ impl Worker {
             http,
             publications,
             handlers,
+            positioning,
             prefs,
         };
         // 顶层完整返回后才接收回调。失败也要走下方的卸载路径，让已启动的原生线程退出。
@@ -329,6 +331,7 @@ struct Pump<'a> {
     http: Rc<Http>,
     publications: Publications,
     handlers: CommandHandlers,
+    positioning: Rc<crate::positioning::Positioning>,
     prefs: Preferences,
 }
 
@@ -475,6 +478,9 @@ impl Pump<'_> {
     fn dispatch(&self, event: PluginEvent) -> mlua::Result<Flow> {
         let publications = &self.publications;
         Ok(match event {
+            PluginEvent::PositionContext(version, context) => self
+                .worker
+                .call(|| self.positioning.notify(self.lua, version, &context)),
             PluginEvent::Command(id, serial) => self.worker.call(|| {
                 if let Some(callback) = self.handlers.get().and_then(|h| h.get(id.as_ref())) {
                     publications.command(self.lua, callback, serial)?;

@@ -783,6 +783,19 @@ fn shortcuts_open_on_demand_without_activating_keyboard_navigation() -> Result<(
             assert!(app.stage.focused_button().is_none() && app.keyboard_focus.is_none());
             assert_eq!(keyboard::foreground_window(), external.window);
 
+            // 岛上点击无需快捷键授权；已展开时再次请求保持展开。
+            for _ in 0..2 {
+                tx.send(Input::ExpandActivity(
+                    ActivityId::new("region", "first"),
+                    app.stage.next_interaction(),
+                    Default::default(),
+                ))?;
+                app.messages(&rx, start, &mut |_| {})?;
+                assert_eq!(
+                    app.stage.arbiter().decision().expanded(Anchor::Dock),
+                    Some(&first)
+                );
+            }
             // 原注册从宿主转给插件，不用释放再抢占组合键。
             let action: Arc<str> = "region.play@test".into();
             tx.send(Input::Commands(

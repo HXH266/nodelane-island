@@ -722,6 +722,40 @@
 ---@field tags fun(spec: {id?: string, visible?: boolean, disabled?: boolean, font?: string, font_size?: number, selectable?: boolean, value: (string|number)[], label?: string, on_change: IslandActionId}): IslandPrefsNode
 ---@field color fun(spec: {id?: string, visible?: boolean, disabled?: boolean, font?: string, font_size?: number, selectable?: boolean, value: string, presets?: string[], label?: string, on_change: IslandActionId}): IslandPrefsNode
 
+---@class IslandPositionRect
+---@field x number
+---@field y number
+---@field width number
+---@field height number
+
+---@class IslandPositionTarget
+---@field id integer # Session-local. 0 is the Dock.
+---@field kind "dock"|"detached"
+---@field home IslandPositionRect # Host layout before temporary positioning, in monitor-local DIP.
+---@field work_area IslandPositionRect # Monitor-local DIP.
+---@field monitor IslandPositionRect # Desktop pixel bounds divided by this monitor's scale.
+---@field scale number # Physical pixels per DIP.
+---@field edge? "top"|"bottom"|"left"|"right" # Absent for free placement.
+---@field pinned boolean
+---@field compact boolean
+---@field hovered boolean
+---@field dragging boolean
+---@field movable boolean # Submit only if true, even when compact.
+
+---@class IslandPositionContext
+---@field revision integer
+---@field targets IslandPositionTarget[]
+
+---@class IslandTemporaryPosition
+---@field id integer
+---@field x number # Top left in monitor-local DIP.
+---@field y number
+
+---@class IslandPositioning
+---@field on_context fun(callback: fun(context: IslandPositionContext)): boolean # Exclusive until retirement or watchdog revocation.
+---@field place fun(revision: integer, positions: IslandTemporaryPosition[]): boolean # Queue a full snapshot. Omitted movable targets return home.
+---@field restore fun(revision: integer): boolean # Same as place(revision, {}).
+
 ---A failed top-level load, require or execution stops this generation. Reload to retry.
 ---Ordinary callback errors are recoverable. A C++ exception reaching the host as
 ---LuaJIT's bare runtime error stops the generation, even during a preview.
@@ -730,6 +764,7 @@
 ---@field prefs IslandPrefs
 ---@field secrets IslandSecrets
 ---@field notifications IslandNotifications
+---@field positioning IslandPositioning # Host 0.4.13+.
 ---@field log IslandLog
 ---@field settings table<string, any> # Only declared keys, with validated overrides applied to Header defaults.
 island = {}
@@ -750,6 +785,11 @@ function island.preview(callback) end
 ---@param spec IslandActivitySpec
 ---@return IslandActivity
 function island.activity(spec) end
+
+---0.4.13 起，在岛上控件、提醒 on_click 或快捷命令的同步回调中展开本插件正在发布的活动。
+---与 ctx:expand 和直达临时岛共用一次展开机会，已展开时不会收起。
+---@param activity IslandActivity
+function island.expand(activity) end
 
 ---在入口初始化期间一次注册 Header 中的全部自定义操作。切换活动无需注册。
 ---@param callbacks table<string, fun(ctx: IslandCommandContext)>

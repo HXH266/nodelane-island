@@ -1,7 +1,6 @@
 //! UI-thread entry point. Commands, pointer input and deadlines use one monotonic
 //! clock. After handling input, call advance; present only when it returns true.
 mod auto_hide;
-mod avoidance;
 mod button;
 mod composition;
 mod menu;
@@ -9,6 +8,7 @@ mod navigation;
 mod pager;
 mod parking;
 mod pointer;
+mod positioning;
 mod presentations;
 pub mod preview;
 mod scroll;
@@ -26,6 +26,7 @@ pub use menu::MenuAction;
 use navigation::Navigation;
 pub use navigation::NavigationKey;
 pub use pager::PageChange;
+pub use positioning::PositionTarget;
 use presentations::Presentations;
 use selector::Selector;
 pub use visibility::{Foreground, HidePolicy, WindowMode};
@@ -187,11 +188,18 @@ pub enum Input {
     Commands(Arc<str>, u64, Arc<crate::hotkey::CommandTargets>),
     /// 操作回调申请展开；窗口线程核对代次、触发序号和发布身份。
     ExpandCommand(ActivityId, u64, u64, PublicationLifetime),
+    /// 岛上操作没有快捷键授权，仍须核销操作序号和发布身份。
+    ExpandActivity(ActivityId, u64, PublicationLifetime),
     /// 自动入口切换展开状态，插件操作只展开；两者都不启动键盘导航。
     OpenActivity(ActivityId, bool),
     Viewport(Viewport),
-    /// 当前 Dock 屏幕的关闭和新建标签页按钮快照，与 Viewport.work 同坐标系的 DIP；空列表清除。
-    CloseButtons(Vec<Rect>),
+    /// 每次定位权交接都撤销旧代的临时落点。
+    PositionProvider(Option<(Arc<str>, u64)>),
+    TemporaryPositions {
+        generation: u64,
+        revision: u64,
+        points: Vec<(u64, Point)>,
+    },
     /// The current Windows animation setting, retained under either override.
     ReducedMotion(bool),
     ReducedMotionPolicy(ReducedMotionPolicy),
@@ -202,7 +210,6 @@ pub enum Input {
     HidePolicy(HidePolicy, Option<Foreground>),
     AutoHideDock(bool),
     AutoHideDelay(AutoHideDelay),
-    AvoidCloseButtons(bool),
     ExpandOnHover(bool),
     BeginNavigation,
     EndNavigation,
@@ -226,6 +233,12 @@ pub enum Input {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum StageEvent {
+    PositionContext {
+        plugin: Arc<str>,
+        generation: u64,
+        revision: u64,
+        context: Arc<[PositionTarget]>,
+    },
     Command {
         plugin: Arc<str>,
         generation: u64,
@@ -362,6 +375,7 @@ enum Flight {
 }
 #[derive(Default)]
 struct Park {
+    temporary: Option<Point>,
     members: Vec<ActivityId>,
     slot: Option<(DockPosition, Rect)>,
     hide: AutoHide,
@@ -477,8 +491,7 @@ pub struct Stage<M> {
     dock_position: DockPosition,
     taskbars: Vec<Taskbar>,
     top_bars: Vec<Rect>,
-    avoid_close_buttons: bool,
-    avoidance: avoidance::Avoidance,
+    positioning: positioning::Positioning,
     minimal_threshold: MinimalThreshold,
     /// 主屏在首位。只有 Dock 使用 viewport；各工作区共享互不重叠的桌面 DIP 坐标。
     monitors: Vec<(u32, Viewport)>,
@@ -561,8 +574,7 @@ impl<M: TextMeasurer> Stage<M> {
             dock_position: DockPosition::default(),
             taskbars: Vec::new(),
             top_bars: Vec::new(),
-            avoid_close_buttons: false,
-            avoidance: avoidance::Avoidance::default(),
+            positioning: Default::default(),
             minimal_threshold: MinimalThreshold::default(),
             monitors: Vec::new(),
             arbiter: Arbiter::default(),
@@ -644,7 +656,8 @@ impl<M: TextMeasurer> Stage<M> {
             .any(|e| matches!(e, StageEvent::Menu(MenuAction::Preferences(_))))
     }
     pub fn drain_events(&mut self) -> impl Iterator<Item = StageEvent> + '_ {
-        self.events.drain(..)
+        let context = self.changed_position_context();
+        self.events.drain(..).chain(context)
     }
 
     /// 窗口线程收到的快捷命令和同批按钮点击按输入顺序分发。
@@ -782,7 +795,7 @@ impl<M: TextMeasurer> Stage<M> {
         self.canvas_synced = false;
         self.handle_input(input, at, free_move);
         // 菜单、捕获和键盘导航可能提前消费输入，退出时也要重新计时。
-        self.schedule_auto_hide();
+        self.update_auto_hide();
         let synced = std::mem::take(&mut self.canvas_synced);
         if !is_move || !synced {
             self.sync_canvas_hover();
@@ -904,7 +917,7 @@ impl<M: TextMeasurer> Stage<M> {
                 self.dock_drag = None;
                 self.density_hover = None;
                 self.peek_origin = None;
-                self.avoidance.reset_position();
+                self.reset_positions();
                 self.dock_position = position;
                 self.sync_parking();
                 // 只保留待呈现的改动和需要避让的簇。
@@ -929,12 +942,17 @@ impl<M: TextMeasurer> Stage<M> {
             | Input::Scale(_)
             | Input::Hotkeys(_)
             | Input::Commands(..)
-            | Input::ExpandCommand(..) => {}
-            Input::AvoidCloseButtons(enabled) => self.avoid_close_buttons = enabled,
-            Input::CloseButtons(buttons) => self.avoidance.observe(buttons),
+            | Input::ExpandCommand(..)
+            | Input::ExpandActivity(..) => {}
+            Input::PositionProvider(owner) => self.set_position_provider(owner),
+            Input::TemporaryPositions {
+                generation,
+                revision,
+                points,
+            } => self.apply_positions(generation, revision, &points),
             Input::Viewport(viewport) => {
                 if self.viewport.monitor != viewport.monitor {
-                    self.avoidance = Default::default();
+                    self.reset_positions();
                 }
                 let slot = self.taskbar_slot();
                 let top_bar = self.has_top_bar(self.viewport);
@@ -1105,7 +1123,6 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Input::CaptureLost => self.release(false),
             Input::OutsideDown => {
-                self.avoidance.reveal_hold = false;
                 self.exit_interaction();
                 self.leave();
                 self.close_user_expansion();
@@ -1319,7 +1336,6 @@ impl<M: TextMeasurer> Stage<M> {
             self.dwell.map(|(_, at)| at),
             self.collapse_deadline(),
             self.auto_hide_deadline(),
-            self.avoidance.return_at,
             // 禁用的策略仍记住观测时刻，重新启用时无需等下一次窗口事件。
             self.foreground_edge
                 .filter(|(next, _)| {
@@ -1365,7 +1381,7 @@ impl<M: TextMeasurer> Stage<M> {
             let is_move = point.is_some();
             self.canvas_synced = false;
             self.handle_input(point.map_or(Input::Leave, Input::Move), now, false);
-            self.schedule_auto_hide();
+            self.update_auto_hide();
             let synced = std::mem::take(&mut self.canvas_synced);
             if !is_move || !synced {
                 self.sync_canvas_hover();
@@ -1402,9 +1418,6 @@ impl<M: TextMeasurer> Stage<M> {
         let through = self.now.min(self.input_through);
         if self.dwell.take_if(|(_, at)| *at <= through).is_some() {
             self.finish_dwell();
-        }
-        if self.avoidance.return_at.is_some_and(|at| at <= through) {
-            self.review_avoidance(true);
         }
         self.expire_auto_hide(through);
     }
@@ -1724,7 +1737,7 @@ impl<M: TextMeasurer> Stage<M> {
         {
             self.scrub_slider(p);
         } else if self.track_pointer() {
-            self.schedule_auto_hide();
+            self.update_auto_hide();
         }
         self.flush_canvas_hover();
         true

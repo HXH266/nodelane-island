@@ -133,6 +133,12 @@ impl<M: TextMeasurer> Stage<M> {
             }
         }
         if changed {
+            // 黑条始终回原边，唤出后再由新版快照决定是否移动。
+            for park in self.parks.values_mut().filter(|p| p.hide.is_bar()) {
+                if park.temporary.take().is_some() {
+                    self.positioning.sent = None;
+                }
+            }
             self.sync(None);
         }
     }
@@ -178,11 +184,6 @@ impl<M: TextMeasurer> Stage<M> {
         }
     }
 
-    pub(super) fn schedule_auto_hide(&mut self) {
-        self.update_auto_hide();
-        self.review_avoidance(false);
-    }
-
     pub(super) fn wake_anchor(&mut self, anchor: Anchor) {
         if let Some(state) = self.auto_hide_mut(anchor.parent()) {
             *state = AutoHide::Visible;
@@ -193,9 +194,6 @@ impl<M: TextMeasurer> Stage<M> {
         let Some(point) = self.cursor else { return };
         if let Some(state) = self.auto_hide_mut(anchor) {
             *state = AutoHide::Revealed(point);
-            if anchor == Anchor::Dock {
-                self.avoidance.reveal_hold = true;
-            }
             self.sync(None);
         }
     }

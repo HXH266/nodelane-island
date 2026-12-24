@@ -58,7 +58,7 @@ fn side_overflow_stays_reachable_when_focus_leaves_the_expanded_slot() {
     let more = h.stage.segments(&DOCK).last().unwrap();
     assert_eq!(more.kind, SegmentKind::Overflow(1));
     let dock = h.blob(&DOCK).contour.rect();
-    assert!(dock.y >= 48. && dock.bottom() <= 232., "{dock:?}");
+    assert!(dock.y >= 8. && dock.bottom() <= 232., "{dock:?}");
     assert_eq!(
         h.stage
             .hit_test(more.rect.midpoint())
