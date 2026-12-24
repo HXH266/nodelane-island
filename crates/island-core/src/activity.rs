@@ -191,7 +191,7 @@ impl ChannelPolicy {
     }
 }
 
-/// Discrete Expanded tier a plugin may request. The host owns the dimensions.
+/// 分栏展开体的视觉档位，决定默认尺寸、圆角和控件度量。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ExpandedSize {
     /// No `bottom` Slot.
@@ -206,21 +206,40 @@ pub enum ExpandedSize {
 impl ExpandedSize {
     /// `(width, height, radius)` in DIP from visual spec §1.1, with narrow-monitor fallback.
     pub fn dimensions(self, monitor_width_dip: f32) -> (f32, f32, f32) {
-        let (max_width, height, radius) = match self {
+        let (width, height, radius) = match self {
             Self::S => (380.0_f32, 84.0, 36.0),
             Self::M => (380.0, 144.0, 38.0),
             Self::L => (380.0, 204.0, 38.0),
             Self::Xl => (480.0, 260.0, 40.0),
         };
-        let width = max_width.min((monitor_width_dip - 32.0).max(0.0));
-        (width, height, radius)
+        (
+            width.min(Self::width_limit(monitor_width_dip)),
+            height,
+            radius,
+        )
+    }
+
+    pub(crate) fn width_limit(monitor_width: f32) -> f32 {
+        (monitor_width - 32.).max(0.)
+    }
+
+    /// 分栏至少容纳一个标准按钮，纵向沿用矮屏下限。静态背景滤镜也按这份设计尺寸计算。
+    pub fn preferred_size(self, width: Option<f32>, height: Option<f32>) -> Size {
+        let (w, h, _) = self.dimensions(f32::MAX);
+        Size::new(
+            width.unwrap_or(w).max(36.),
+            height.unwrap_or(h).max(h.min(100.)),
+        )
     }
 }
 
-/// The Expanded Slots and the height tier.
+/// 分栏展开体的 Slot、视觉档位和首选尺寸。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExpandedViews {
     pub size: ExpandedSize,
+    /// Activity 和分栏 Transient 可按轴覆盖外形尺寸（DIP），省略的轴沿用档位。
+    pub width: Option<f32>,
+    pub height: Option<f32>,
     /// M/L/XL 的首选顶行高度（DIP）。省略沿用档位，零让 bottom 独占内边距以内的空间。
     pub header_height: Option<f32>,
     pub leading: Option<View>,

@@ -269,13 +269,13 @@ fn filled_slots() -> ActivityViews {
 
 #[test]
 fn every_expanded_tier_reserves_the_four_slot_budgets() {
-    let views = filled_slots();
     for (tier, w, h, r, x, y, row, gap, bottom_h) in [
         (ExpandedSize::S, 380., 84., 36., 18., 16., 52., 0., 0.),
         (ExpandedSize::M, 380., 144., 38., 20., 18., 56., 12., 40.),
         (ExpandedSize::L, 380., 204., 38., 20., 18., 56., 14., 98.),
         (ExpandedSize::Xl, 480., 260., 40., 24., 20., 64., 16., 140.),
     ] {
+        let mut views = filled_slots();
         let l = expanded(&views, tier, 1920., &Monospace);
         assert_eq!((l.size, l.radius), (Size::new(w, h), r));
         let lead = slot(&l, Slot::Leading).rect;
@@ -301,6 +301,27 @@ fn every_expanded_tier_reserves_the_four_slot_budgets() {
                 && p.rect.right() <= l.size.width
                 && p.rect.bottom() <= h));
         }
+        views.expanded.width = Some(560.);
+        views.expanded.height = Some(320.);
+        let l = expanded(&views, tier, 1920., &Monospace);
+        assert_eq!((l.size, l.radius), (Size::new(560., 320.), r));
+        if tier == ExpandedSize::S {
+            assert_eq!(slot(&l, Slot::Leading).rect.midpoint().y, 160.);
+            assert!(!l.primitives.iter().any(|p| p.path.slot == Slot::Bottom));
+        } else {
+            assert_eq!(slot(&l, Slot::Leading).rect, lead);
+            assert_eq!(
+                slot(&l, Slot::Bottom).rect,
+                Rect::new(x, y + row + gap, 560. - 2. * x, bottom_h + 320. - h)
+            );
+        }
+
+        views.expanded.width = Some(1.);
+        views.expanded.height = Some(1.);
+        let tiny = expanded(&views, tier, 1920., &Monospace);
+        let height = if tier == ExpandedSize::S { 84. } else { 100. };
+        assert_eq!((tiny.size, tiny.radius), (Size::new(36., height), 18.));
+        assert!(tiny.primitives.iter().all(|p| p.rect.bottom() <= height));
     }
 }
 

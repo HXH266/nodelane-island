@@ -554,7 +554,7 @@ fn image_background_is_a_separate_cover_target_and_never_takes_input() {
         end
         assert(not pcall(island.alert, {view={compact={leading=art}, expanded={background=art}}}))
         island.activity {view=function() return {compact={leading=art}, expanded={
-            size="xl", background=ui.zstack{art, shade, opacity=.75}, center=art
+            size={tier="xl", w=1100, h=560}, background=ui.zstack{art, shade, opacity=.75}, center=art
         }} end}
         "##,
     );
@@ -579,13 +579,15 @@ fn image_background_is_a_separate_cover_target_and_never_takes_input() {
     stage.draw_commands(|c| {
         if c.path.slot == Slot::Background {
             assert!(!c.blocks_input && !c.interactive && !c.migrating);
-            assert_eq!((c.rect.width, c.rect.height, c.radius), (480., 260., 0.));
+            assert_eq!((c.rect.width, c.rect.height, c.radius), (1100., 560., 0.));
             assert_eq!(c.opacity, 0.75);
             match (layers, c.paint) {
                 (0, layout::Paint::Image(pixels, ImageFit::Cover)) => {
                     assert_eq!((pixels.width, pixels.height), (192, 96));
                     assert!(pixels.opaque);
                     assert!(pixels.bgra[4 * 95] > 0);
+                    // 按首选尺寸换算后半径为 1 像素，蓝色不会像默认 XL 那样扩散至第 92 列。
+                    assert_eq!(pixels.bgra[4 * 92], 0);
                 }
                 (1, layout::Paint::Canvas(_)) => {}
                 _ => panic!("unexpected background layer"),

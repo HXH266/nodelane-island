@@ -218,7 +218,7 @@ function p.timeline(spec)
 end
 
 ---@class IslandPresentationSpec
----@field size "s"|"m"|"l"|"xl" # "xl" is for activities only.
+---@field size IslandExpandedTier|IslandSlotSize # "xl" 和分栏尺寸表仅用于 p.activity。
 ---@field header_height? number # M/L/XL 顶行高度（DIP）；0 时只显示 bottom。
 ---@field icon IslandSymbolName
 ---@field color IslandColor

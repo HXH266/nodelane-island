@@ -29,6 +29,7 @@ act:set { pct = 19 }
 - 宿主自动提供「展开或收起」[快捷命令](commands.md)。同一活动保持稳定的 `id`，以便结束再发布、换布局或重载后沿用用户绑定。
 - [侧边竖排](views/index.md#侧边竖排)使用 `compact.vertical`，无可见内容时依次回退到 `minimal` 和插件图标。鼠标在精简单元上停稳后向内显示横向 Compact，报告 `compact`；开启「鼠标停留时展开」后直接进入 Expanded。插件仍只处理三种呈现。
 - 三种发布均可用 `accent` 指定强调色，如 `"#0A84FF"`。
+- `@min_host 0.4.13` 起，Activity 可用 `expanded.size = { tier = "l", w = 560, h = 320 }` [自定义展开体尺寸](views/index.md#自定义展开体尺寸)。
 - 读 `act.state` 获取当前状态。`act:set(patch)` 浅合并后重新求值 `view`；`act:finish()` 结束 Activity。
 - 在内容或活跃状态变化时更新。`view` 在插件线程根据状态构建[不可变快照](views/index.md)，不做阻塞操作。
 - `active` 是 Activity 的 `view(state)` 返回表中的可选布尔值，每次省略均为 `false`。宿主不读取 `state` 中的同名字段。类型错误时更新失败，保留原状态、快照和动作。
@@ -94,7 +95,7 @@ a:update { view = warning(10) }
 
 `island.transient` 返回一次发布的句柄。默认在指针旁显示胶囊，点按后原地展开。也可在用户操作中直接展开，省去胶囊。锚点、初始形态和展开布局可独立选择。
 
-指针旁胶囊要求 `@min_host 0.2.0`，全幅画布背景和滚动正文要求 `0.3.0`。使用[主体背景](views/canvas.md#主体背景)、`anchor`、`initial`、`expanded.root`、尺寸表或 `on_layout` 时保留 `@api 1`，声明 `@min_host 0.4.10`。
+指针旁胶囊要求 `@min_host 0.2.0`，全幅画布背景和滚动正文要求 `0.3.0`。使用[主体背景](views/canvas.md#主体背景)、`anchor`、`initial`、`expanded.root`、单根 View 的尺寸表或 `on_layout` 时保留 `@api 1`，声明 `@min_host 0.4.10`。
 
 ```lua
 local function detail(text)
@@ -144,7 +145,7 @@ anchor = { pivot_x = 0 }                 -- 左沿固定在工作区中线，向
 
 `view.expanded` 必须有内容，两种布局任选其一：
 
-- **分栏**：沿用 `size = "s" | "m" | "l" | "xl"`、四个 [Slot](views/index.md#呈现与-slot) 和可选[全幅背景](views/canvas.md#全幅背景)。M / L / XL 可指定[顶行高度](views/index.md#展开体顶行高度)。
+- **分栏**：沿用 `size = "s" | "m" | "l" | "xl"`、四个 [Slot](views/index.md#呈现与-slot) 和可选[全幅背景](views/canvas.md#全幅背景)。M / L / XL 可指定[顶行高度](views/index.md#展开体顶行高度)。`@min_host 0.4.13` 起可用[分栏尺寸表](views/index.md#自定义展开体尺寸)覆盖宽高。首发指定 `h` 时，指针或矩形旁的胶囊和展开体都选上下空间较大的一侧。更新时省略 `h` 会恢复档位高度，保留展开方向。
 - **单根 View**：`root` 独占展开体，与 `header_height`、`leading`、`center`、`trailing`、`bottom`、`expanded.background` 互斥。收起胶囊仍可使用顶层 `background`。可用栈组合控件和画布，按需给根加 `padding`，给圆角留出空间。`size` 省略或使用下表，控件默认度量沿用 XL。
 
 | `expanded.size` 字段 | 含义 |
@@ -181,7 +182,7 @@ end)
 
 - 请求含 `kind`、`channel`，Alert 另含 `level`。返回 `{view = ..., accent = ...}`，`accent` 可省略；未实现返回 `nil`。
 - 从入队起限时 **300 ms**。预览可能早于偏好页挂载。只用当前状态或示例数据，不发请求、不执行动作。
-- 切换 Activity 呈现复用快照。切换打扰等级会保存并应用渠道策略、更新预览，不会自动试发。点「试发」才重新请求 Alert 并提交仲裁。
+- 切换 Activity 呈现复用快照。自定义展开体按首选宽高排版后等比缩小，预览的排版上限为 `3840 × 2160 DIP`，桌面以实际可用空间为准。切换打扰等级会保存并应用渠道策略、更新预览，不会自动试发。点「试发」才重新请求 Alert 并提交仲裁。
 - 未运行、未实现、超时和调用失败分别报告。普通错误只影响本次预览，不触发桌面 Alert，不记录异常原文或堆栈。原生异常停代后按未运行处理。
 
 [API 目录](index.md) · [桌面 View](views/index.md)

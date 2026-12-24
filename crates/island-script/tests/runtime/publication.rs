@@ -201,6 +201,52 @@ fn activity_active_comes_from_the_view_and_a_bad_update_keeps_the_live_state() {
 }
 
 #[test]
+fn custom_slot_sizes_validate_before_replacing_state_and_actions() {
+    use island_core::{activity::ExpandedSize, view::Size};
+
+    let f = Fixture::new();
+    f.plugin(
+        "sizing",
+        r#"
+        local ui, p, act = island.ui, require "island.presentation"
+        local function view(s)
+            return p.activity {
+                size=s.size, icon="Download", color=p.color.accent, title="资料",
+                bottom=ui.button(ui.text("展开"), function()
+                    assert(s.size.w == 520.5)
+                    act:set {size={tier="l", h=310}}
+                end),
+            }
+        end
+        act = island.activity {state={size={w=520.5}}, view=view}
+        for _, bad in ipairs {
+            {}, {tier="l"}, {tier="bad", w=420}, {w=0}, {h=-1}, {w=1e-60}, {h=1e60},
+            {w=0/0}, {h=math.huge}, {w="240"}, {w=false}, {h="fit"}, {w="50%"},
+            {w=420, max_h=300}, {420,300},
+        } do
+            assert(not pcall(act.set, act, {size=bad}))
+            assert(act.state.size.w == 520.5)
+        end
+        local custom = view {size={tier="xl", w=560, h=320}}
+        island.transient {view=custom}
+        assert(not pcall(island.alert, {view=view {size={tier="m", w=420}}}))
+        "#,
+    );
+    let host = f.start();
+    let first = activity(&host);
+    let size = |views: &ActivityViews| {
+        layout::expanded(views, views.expanded.size, 1280., &Monospace).size
+    };
+    assert_eq!(first.views.expanded.size, ExpandedSize::M);
+    assert_eq!(size(&first.views), Size::new(520.5, 144.));
+    assert_eq!(size(&transient(&host).views), Size::new(560., 320.));
+    assert!(host.route(button(Owner::Activity(first.id), &first.views, 0)));
+    let second = activity(&host);
+    assert_eq!(second.views.expanded.size, ExpandedSize::L);
+    assert_eq!(size(&second.views), Size::new(380., 310.));
+}
+
+#[test]
 fn countdown_rounds_up_only_the_published_seconds_and_keeps_its_numeric_key() {
     let f = Fixture::new();
     f.plugin(

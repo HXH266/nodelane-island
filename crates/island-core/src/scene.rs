@@ -489,7 +489,12 @@ impl Body {
                 self.geom.rewind(r, expanded);
                 r.shape.apply(&mut self.exponent);
             } else {
-                self.geom.advance(shape_dt, shape, position);
+                let remaining = if expanded {
+                    self.geom.remaining()
+                } else {
+                    Size::default()
+                };
+                self.geom.advance(shape_dt, shape, position, remaining);
                 self.exponent.advance_phase(
                     self.exponent.target,
                     shape_dt,
@@ -525,7 +530,7 @@ impl Body {
                 if let Some(r) = rewind {
                     s.geom.rewind(r, false);
                 } else {
-                    s.geom.advance(morph_dt, shape, shape);
+                    s.geom.advance(morph_dt, shape, shape, Size::default());
                 }
                 s.feedback.advance(dt, preset, Limits::NORMALIZED);
                 s.scale.advance(dt, preset, Limits::NORMALIZED);

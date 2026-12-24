@@ -852,15 +852,69 @@ fn compact_waits_twenty_ms_for_idle_and_a_new_activity_cancels_that_shrink() {
 }
 
 #[test]
+fn custom_expansion_keeps_the_bridge_during_speed_limited_travel() {
+    use island_core::DockPosition::*;
+    for position in [TopCenter, BottomCenter, LeftCenter, RightCenter] {
+        let mut h = Host::new(false);
+        h.input(Input::DockPosition(position));
+        let mut main = snapshot("main", 1);
+        main.views.expanded.width = Some(f32::MAX);
+        main.views.expanded.height = Some(f32::MAX);
+        h.upsert(main.clone());
+        h.ticks(180);
+        let connected = |h: &Host| {
+            let card = h.blob(&CARD).contour;
+            let gap = contour_gap(h.blob(&DOCK).contour, card);
+            let k = coupling(h, &DOCK, &CARD).unwrap();
+            assert!(gap * 2. < k, "{position:?} gap={gap} k={k} card={card:?}");
+        };
+        for frames in [15, 42] {
+            for input in [Input::OpenActivity(id("main"), false), Input::OutsideDown] {
+                h.input(input);
+                for _ in 0..frames {
+                    connected(&h);
+                    advance_by(&mut h, Duration::from_millis(10));
+                }
+            }
+            assert_eq!(h.stage.frame().blobs.len(), 1);
+        }
+        h.input(Input::OpenActivity(id("main"), false));
+        h.ticks(180);
+        let card = h.blob(&CARD).contour.rect();
+        if position == TopCenter {
+            near(card.width, viewport().monitor.width - 32.);
+            near(card.height, viewport().work.height - 56.);
+        }
+        main.views.expanded.width = None;
+        main.views.expanded.height = None;
+        h.upsert(main);
+        assert_eq!(h.blob(&CARD).contour.rect(), card);
+        for _ in 0..180 {
+            h.tick();
+            connected(&h);
+        }
+        near(h.blob(&CARD).contour.rect().width, 380.);
+        assert_eq!(h.ticks(144), 0);
+    }
+}
+
+#[test]
 fn collapse_retraces_expansion_even_when_interrupted() {
-    for (sibling, duration, ms) in [
-        (false, 420, 10),
-        (true, 420, 10),
-        (true, 150, 10),
-        (true, 420, 20),
+    for (sibling, duration, ms, custom) in [
+        (false, 420, 10, false),
+        (true, 420, 10, false),
+        (true, 150, 10, false),
+        (true, 420, 20, false),
+        (false, 150, 10, true),
+        (true, 300, 10, true),
     ] {
         let mut h = Host::new(false);
         let mut main = keyed_snapshot("main", 2);
+        if custom {
+            main.views.expanded.height = Some(900.);
+            main.views.expanded.width = Some(1400.);
+            main.views.compact_trailing = Some(View::symbol("Play"));
+        }
         main.views.expanded.bottom = Some(View::button(View::symbol("Clock")).key("button"));
         h.upsert(main);
         if sibling {

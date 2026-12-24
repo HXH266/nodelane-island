@@ -18,17 +18,36 @@
 
 Activity 的各呈现可选。`expanded.size` 取 `s`（仅顶行，高 52 DIP）、`m`（默认）、`l` 或 `xl`。
 
+### 自定义展开体尺寸
+
+保留 `@api 1`，声明 `@min_host 0.4.13`。Activity 和分栏 Transient 可以把 `expanded.size` 写成表，按需覆盖宽或高：
+
+```lua
+local ui = island.ui
+local expanded = {
+  size = { tier = "l", w = 560, h = 320 },
+  center = ui.text("旅行相册", { style = "title" }),
+  bottom = ui.scroll_text("已同步 216 项，剩余 84 项。", { key = "summary" }),
+}
+-- 只改宽：{ w = 420 }                    → M，420 × 144
+-- 只改高：{ tier = "l", h = 280 }       → L，380 × 280
+```
+
+- `tier` 可选，取 `s`、`m`（默认）、`l` 或 `xl`。档位决定圆角、留白、顶行和控件规则。S 加高后唯一一行居中，仍无 `bottom`；M / L / XL 把新增高度分给 `bottom`，也可设 `header_height = 0` 让正文独占内容区。
+- `w`、`h` 是包含内边距的首选外形尺寸，至少指定一项，值为有限正数 DIP。省略的轴沿用档位。宽度至少 36，高度至少 100（S 为 84），可超过 XL。宿主按屏幕、工作区和锚点限制尺寸，在实际空间内重排。`fit`、`fill`、百分比和上下限仅供[临时岛单根 View](../publication.md#展开布局)使用。
+- `act:set` 或 `t:update` 可改变尺寸。宿主从当前轮廓续接形变，保留同 Key 元素的迁移；插件只提交新快照。尺寸无效时更新失败，保留原快照和动作。
+
 ### 展开体顶行高度
 
 声明 `@min_host 0.4.12` 后，分栏展开体可用 `expanded.header_height` 设置 `leading`、`center`、`trailing` 共用的顶行高度。单位 DIP，取非负有限数。省略时即使顶行为空也保留默认高度。S 没有 `bottom`，单根 `expanded.root` 没有分栏，两者都不能设置此项。
 
-| 档位 | 展开体宽 × 高 | 默认顶行 + 行距 + `bottom` | `header_height = 0` 时的 `bottom` |
+| 档位 | 默认宽 × 高 | 默认顶行 + 行距 + `bottom` | 默认外形、`header_height = 0` 时的 `bottom` |
 | --- | --- | --- | --- |
 | M | 380 × 144 | 56 + 12 + 40 | 340 × 108 |
 | L | 380 × 204 | 56 + 14 + 98 | 340 × 168 |
 | XL | 480 × 260 | 64 + 16 + 140 | 432 × 220 |
 
-正值只在顶行和 `bottom` 之间重新分配高度，列宽和外形由档位决定。例如 L 设为 `36` 时，`bottom` 高 `168 − 36 − 14 = 118`。有 `bottom` 时宿主会限制顶行高度，通常至少给正文留 20 DIP；小工作区以实际可用空间为准。
+正值只在顶行和 `bottom` 之间重新分配高度，不改变列宽和外形。例如默认 L 设为 `36` 时，`bottom` 高 `168 − 36 − 14 = 118`。有 `bottom` 时宿主会限制顶行高度，通常至少给正文留 20 DIP；小工作区以实际可用空间为准。
 
 设为 `0` 时忽略三个顶行 Slot 及其回调，取消行距，必须提供有内容的 `bottom`。例如[整页翻页](navigation.md#分页)时，可以让第一页有标题，第二页只显示读数：
 
@@ -74,7 +93,7 @@ local compact = { leading = ui.hstack {
 
 宿主 0.3.0 起，`expanded.background` 可在四个 Slot 下方铺满画布，0.4.7 起也支持图像。它不占排版空间，也不计入有效内容。宿主 0.4.10 起，顶层 `background` 可按相同规则铺满 Activity 所在的收起胶囊，见[主体背景](canvas.md#主体背景)。Activity 和 Transient 可在 M / L / XL 的 `bottom` 放置滚动正文。
 
-Alert 不能声明 `xl`。强提醒由宿主强制使用 XL，即使声明 `s`，此时 `bottom` 也可交互。切回 S 后，迟到的调整会被丢弃。
+Alert 不能声明 `xl` 或尺寸表。强提醒由宿主强制使用 XL，即使声明 `s`，此时 `bottom` 也可交互。切回 S 后，迟到的调整会被丢弃。
 
 ## 栈布局
 

@@ -17,7 +17,7 @@ island.activity {
 }
 ```
 
-`p.activity` 和 `p.alert` 接收 `size, icon, color, title`，可加 `background, subtitle, compact_title, status, trailing, bottom`。`status` 放在 Compact 右侧，`trailing` 和 `bottom` 属于 Expanded。Activity 还提供 Minimal。
+`p.activity` 和 `p.alert` 接收 `size, icon, color, title`，可加 `background, subtitle, compact_title, status, trailing, bottom`。`status` 放在 Compact 右侧，`trailing` 和 `bottom` 属于 Expanded。Activity 还提供 Minimal。宿主 0.4.13 起，`p.activity` 可以用 `size = { tier = "l", w = 560, h = 320 }` [自定义展开体尺寸](index.md#自定义展开体尺寸)。
 
 M / L / XL 可传 [`header_height`](index.md#展开体顶行高度) 调整顶行高度。带 `subtitle` 时建议至少留 40 DIP（标题 20、间距 2、副标题 18）。设为 `0` 时，展开后只显示 `bottom`，收起时仍使用模板的图标和读数。
 

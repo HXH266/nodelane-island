@@ -391,9 +391,8 @@ impl Track {
                 && let Some((_, _, center)) = &mut self.return_route
                 && let Some(body) = bodies.iter().find(|b| b.id == self.blob)
             {
-                r.horizontal
-                    .migrate(&mut self.geom.x, center.x, &body.geom.x);
-                r.shape.migrate(&mut self.geom.y, center.y, &body.geom.y);
+                r.migration[0].migrate(&mut self.geom.x, center.x, &body.geom.x);
+                r.migration[1].migrate(&mut self.geom.y, center.y, &body.geom.y);
                 r.horizontal.apply(&mut self.geom.width);
                 r.shape.apply(&mut self.geom.height);
                 r.shape.apply(&mut self.geom.radius);
@@ -403,7 +402,14 @@ impl Track {
             }
             r.shape.apply(&mut self.font);
         } else {
-            self.geom.advance(morph_dt, morph, morph);
+            let expansion =
+                motion.filter(|_| self.migrating && matches!(self.blob, BlobId::Expanded(_)));
+            self.geom.advance(
+                morph_dt,
+                morph,
+                morph,
+                expansion.map(|m| m.migration).unwrap_or_default(),
+            );
             self.font
                 .advance_phase(self.font.target, morph_dt, morph, Limits::DIP);
         }
@@ -1839,7 +1845,7 @@ impl Content {
                     .iter()
                     .find(|m| !reduced && m.anchor == *p.blob.anchor())
                     .map_or(frame_dt, |m| m.dt);
-                p.viewport.advance(phase, morph, morph);
+                p.viewport.advance(phase, morph, morph, Size::default());
             }
         }
         // 合成器停帧时不补时；用有界双精度相位，长时间运行不损失高刷分辨率。

@@ -50,7 +50,7 @@ _Avoid_: 模式、布局、尺寸
 同一胶囊 **Blob** 超过精简触发长度时，低 **Priority** 单元逐个收窄成的 `22 × 22` 精简呈现。侧边没有竖排设计时也使用它，缺失时以插件图标代替。悬停时横排原地舒展，竖排向内侧显示横向 Compact。
 
 **Expanded**:
-**Activity** 默认点按展开，可开启「鼠标停留时展开」。**Transient** 可点按或直接展开，**Alert** 按打扰等级展开。分栏展开体提供 leading、trailing、center、bottom 四个 **Slot**。Activity 和 Transient 可选 S / M / L / XL，banner 可选 S / M / L，prominent 固定使用 XL。Transient 也可用单根 **View** 独占展开体并声明首选尺寸。
+**Activity** 默认点按展开，可开启「鼠标停留时展开」。**Transient** 可点按或直接展开，**Alert** 按打扰等级展开。分栏展开体提供 leading、trailing、center、bottom 四个 **Slot**。Activity 和 Transient 可选 S / M / L / XL 视觉档位并分别指定首选宽高，banner 可选 S / M / L，prominent 固定使用 XL。Transient 也可用单根 **View** 独占展开体并声明首选尺寸。
 
 **全幅背景**
 铺满**展开体**内轮廓的一层或多层装饰画布或图像。它位于四个 **Slot** 的下方，不占布局空间，不接收输入。

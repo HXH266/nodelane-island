@@ -1676,7 +1676,8 @@ impl<M: TextMeasurer> Stage<M> {
                 // 提醒交接先等同组接管轮廓，再推进共用相位。
                 motion.advance(
                     card.shape_dt(frame_dt, now),
-                    (card.presence == Presence::Retiring).then_some(&card.geom),
+                    &card.geom,
+                    card.presence == Presence::Retiring,
                 );
             }
             true

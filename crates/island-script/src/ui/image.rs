@@ -9,7 +9,6 @@ use super::{
 };
 use crate::native::handle_value;
 use island_core::{
-    activity::ExpandedSize,
     layout::Slot,
     view::{Color, DecodedImage, Image, ImageFit, Key, Size, View, ViewKind},
 };
@@ -305,14 +304,14 @@ pub(super) fn layer(
     element: &AnyUserData,
     image: &Image,
     slot: Slot,
-    tier: ExpandedSize,
+    design_size: Size,
 ) -> Result<ViewKind> {
     let mut image = image.clone();
     let size = if slot.is_background() {
         image.fit = ImageFit::Cover;
-        slot.image_size(tier)
+        design_size
     } else {
-        image.size.unwrap_or_else(|| slot.image_size(tier))
+        image.size.unwrap_or(design_size)
     };
     if let Some(data) = element.user_value::<Option<AnyUserData>>()? {
         let settings = data.borrow::<(Effects, Rc<RefCell<Decoder>>)>()?;

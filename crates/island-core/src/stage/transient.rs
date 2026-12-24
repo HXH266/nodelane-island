@@ -7,6 +7,7 @@ pub(super) struct Pin {
     work_area: Option<(Point, Point)>,
     attached: bool,
     side: bool,
+    reserve_height: f32,
     pub(super) direct: bool,
     notify_layout: bool,
     reported: Option<Size>,
@@ -86,15 +87,10 @@ impl Pin {
             let left = center.x < work.midpoint().x;
             return viewport.side_rect(r, center.y, size, left, false);
         }
-        // 旧版先为 XL 预留空间；自由根始终向更宽裕的一侧生长，异步换尺寸不翻面。
         let gap = self.gap();
         let below = work.bottom() - r.bottom();
         let above = below < r.y - work.y
-            && (self.root.is_some()
-                || below
-                    < ExpandedSize::Xl.dimensions(viewport.monitor.width).1
-                        + gap
-                        + crate::TOP_MARGIN);
+            && (self.root.is_some() || below < self.reserve_height + gap + crate::TOP_MARGIN);
         let y = if above {
             r.y - gap - size.height
         } else {
@@ -213,12 +209,22 @@ impl<M: TextMeasurer> Stage<M> {
                 },
                 attached: source.is_some(),
                 side: source.is_some_and(|a| self.vertical(a)),
+                // 自定义高度首发就选更宽裕的一侧；旧分栏仍先为 XL 预留空间。
+                reserve_height: if snapshot.views.expanded.height.is_some() {
+                    f32::INFINITY
+                } else {
+                    ExpandedSize::Xl.dimensions(f32::MAX).1
+                },
                 direct: snapshot.initial != TransientStart::Compact,
                 notify_layout: snapshot.notify_layout,
                 reported: None,
             });
         }
         let pin = child.pin.as_mut().expect("已锁定锚点");
+        // 同一次发布只扩大预留，切回默认高度时不把胶囊和展开体翻到另一侧。
+        if let Some(height) = snapshot.views.expanded.height {
+            pin.reserve_height = pin.reserve_height.max(height);
+        }
         pin.root = snapshot.root.take();
         // 子窗口复用单元的内容轨道和输入路由；首次直达在布局前确定展开位，绝不提交胶囊帧。
         let content = Box::new(ActivitySnapshot {

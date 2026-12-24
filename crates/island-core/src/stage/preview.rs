@@ -22,8 +22,14 @@ pub fn settled<M: TextMeasurer>(
     level: Option<InterruptionLevel>,
     measurer: M,
 ) -> Option<Stage<M>> {
-    // 按能完整容纳 XL 的工作区排版，缩略时不触发窄屏重排或向上展开。
-    let (width, height, _) = ExpandedSize::Xl.dimensions(f32::MAX);
+    // 模拟工作区至少容纳 XL。自定义尺寸可扩大到 4K，避免极端请求撑爆离屏纹理。
+    let (mut width, mut height, _) = ExpandedSize::Xl.dimensions(f32::MAX);
+    let presentation = presentation.into();
+    if level.is_none() && presentation == Mode::Standard(Presentation::Expanded) {
+        let v = &response.views.expanded;
+        width = v.width.unwrap_or(width).clamp(width, 3840.);
+        height = v.height.unwrap_or(height).clamp(height, 2160.);
+    }
     let width = width + 32.;
     let area = Rect::new(-width * 0.5, 0., width, 2. * TOP_MARGIN + 34. + 6. + height);
     let mut stage = Stage::new(
@@ -34,7 +40,7 @@ pub fn settled<M: TextMeasurer>(
         false,
         measurer,
     );
-    let presentation = match presentation.into() {
+    let presentation = match presentation {
         Mode::Standard(p) => p,
         Mode::Vertical => {
             if level.is_none() {

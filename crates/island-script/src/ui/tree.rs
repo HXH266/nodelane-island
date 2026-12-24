@@ -458,6 +458,7 @@ impl Actions {
 #[derive(Default)]
 struct Snapshot {
     actions: Actions,
+    expanded_background_size: Size,
     path: Vec<usize>,
     keys: HashSet<Key>,
     pager: Option<Slot>,
@@ -663,9 +664,14 @@ impl Snapshot {
             Ok(children)
         };
         let kind = match &element.kind {
-            // 同一张图用作全幅背景时以展开档位校验目标，不能沿用正文的 size 和 fit。
+            // 同一张图用作全幅背景时按展开体首选尺寸处理，不能沿用正文的 size 和 fit。
             Kind::Built(ViewKind::Image(image)) => {
-                super::image::layer(&value, image, slot, self.actions.expanded_size)?
+                let size = if slot == Slot::Background {
+                    self.expanded_background_size
+                } else {
+                    slot.image_size(self.actions.expanded_size)
+                };
+                super::image::layer(&value, image, slot, size)?
             }
             Kind::Built(kind @ ViewKind::TextEditor { options, .. }) if slot == Slot::Root => {
                 if options.style.multiline
@@ -810,6 +816,39 @@ pub(crate) fn views(table: Table) -> Result<(ActivityViews, Actions)> {
     slot_views(table, &compact, &expanded)
 }
 
+fn slot_size(expanded: &Options) -> Result<(ExpandedSize, Option<f32>, Option<f32>)> {
+    let (tier, width, height) = match expanded.get::<Value>("size")? {
+        Some(Value::Table(t)) => {
+            // 单根 View 的 fit、百分比和上下限没有分栏语义，不能静默忽略。
+            t.for_each(|key: Value, _: Value| match key {
+                Value::String(k) if k == "tier" || k == "w" || k == "h" => Ok(()),
+                _ => Err(Error::runtime(
+                    "expanded.size only accepts tier, w and h for Slots",
+                )),
+            })?;
+            let size = Options(Some(t));
+            let (w, h) = (size.number("w")?, size.number("h")?);
+            if (w.is_none() && h.is_none())
+                || w.is_some_and(|n| n <= 0.)
+                || h.is_some_and(|n| n <= 0.)
+            {
+                return Err(Error::runtime("expanded.size requires positive DIP w or h"));
+            }
+            (size.get::<Value>("tier")?, w, h)
+        }
+        tier => (tier, None, None),
+    };
+    let tier = match tier {
+        None => ExpandedSize::M,
+        Some(Value::String(s)) if s == "s" => ExpandedSize::S,
+        Some(Value::String(s)) if s == "m" => ExpandedSize::M,
+        Some(Value::String(s)) if s == "l" => ExpandedSize::L,
+        Some(Value::String(s)) if s == "xl" => ExpandedSize::Xl,
+        _ => return Err(Error::runtime("expanded.size tier must be s, m, l or xl")),
+    };
+    Ok((tier, width, height))
+}
+
 fn slot_views(
     table: Table,
     compact: &Options,
@@ -822,21 +861,14 @@ fn slot_views(
     tree.keys.clear();
     views.minimal = tree.slot(&table, "minimal", Slot::Minimal)?;
     tree.keys.clear();
-    tree.actions.expanded_size = match expanded.get::<String>("size")?.as_deref() {
-        None | Some("m") => ExpandedSize::M,
-        Some("s") => ExpandedSize::S,
-        Some("l") => ExpandedSize::L,
-        Some("xl") => ExpandedSize::Xl,
-        _ => return Err(Error::runtime("expanded.size must be s, m, l or xl")),
-    };
+    let (size, width, height) = slot_size(expanded)?;
+    tree.actions.expanded_size = size;
+    tree.expanded_background_size = size.preferred_size(width, height);
     let header_height = if let Some(value) = expanded.get("header_height")? {
         // 只有显式的零才隐藏顶行，不能把下溢到零的 Lua 数值当成整页排版。
         let height = super::options::number(value)?;
         let dip = height as f32;
-        if tree.actions.expanded_size == ExpandedSize::S
-            || !dip.is_finite()
-            || (height != 0. && dip <= 0.)
-        {
+        if size == ExpandedSize::S || !dip.is_finite() || (height != 0. && dip <= 0.) {
             return Err(Error::runtime(
                 "expanded.header_height requires a nonnegative DIP value in M, L or XL",
             ));
@@ -852,7 +884,9 @@ fn slot_views(
         expanded
     };
     views.expanded = ExpandedViews {
-        size: tree.actions.expanded_size,
+        size,
+        width,
+        height,
         header_height,
         background: tree.background(expanded, Slot::Background)?,
         leading: tree.slot(header, "leading", Slot::Leading)?,
@@ -890,6 +924,11 @@ fn content(view: &View) -> bool {
 // 用户可随时切换打扰等级；发布和预览都必须有对应内容，不能从另一种呈现拼凑。
 pub(crate) fn validate_alert(views: &ActivityViews) -> Result<()> {
     let expanded = &views.expanded;
+    if expanded.width.is_some() || expanded.height.is_some() {
+        return Err(Error::runtime(
+            "Alert does not support custom expanded.size",
+        ));
+    }
     if expanded.size == ExpandedSize::Xl {
         return Err(Error::runtime(
             "Alert does not support expanded.size = 'xl'",

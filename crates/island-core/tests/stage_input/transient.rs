@@ -793,23 +793,34 @@ fn reduced_expansion_keeps_new_labels_and_actions_inside_the_moving_contour() {
 
 #[test]
 fn a_short_first_view_grows_upwards_in_place_when_the_result_arrives() {
-    let (mut h, mut child) = (Host::new(false), Host::new(false));
-    let point = Point::new(720., viewport().work.bottom() - 170.);
-    let mut a = transient("a");
-    a.views.expanded.size = ExpandedSize::S;
-    h.input(Input::Command(HostCommand::Transient(a.clone())));
-    assert!(sync(&mut h, &mut child, point));
-    child.ticks(180);
-    let chip = child.blob(&DOCK).contour.rect();
-    near(chip.bottom(), point.y - 12.);
-    child.click(chip.midpoint());
-    for tier in [ExpandedSize::S, ExpandedSize::Xl] {
-        a.views.expanded.size = tier;
-        h.input(Input::Command(HostCommand::UpdateTransient(a.clone())));
+    // 自定义高度即使下方放得下 XL，也从空间更大的一侧展开，恢复档位时不翻面。
+    for (below, height) in [(170., None), (320., Some(144.))] {
+        let (mut h, mut child) = (Host::new(false), Host::new(false));
+        let point = Point::new(720., viewport().work.bottom() - below);
+        let mut a = transient("a");
+        a.views.expanded.size = ExpandedSize::S;
+        a.views.expanded.height = height;
+        h.input(Input::Command(HostCommand::Transient(a.clone())));
+        assert!(sync(&mut h, &mut child, point));
+        child.ticks(180);
+        let chip = child.blob(&DOCK).contour.rect();
+        near(chip.bottom(), point.y - 12.);
+        child.click(chip.midpoint());
+        for tier in [ExpandedSize::S, ExpandedSize::Xl] {
+            a.views.expanded.size = tier;
+            a.views.expanded.height = None;
+            h.input(Input::Command(HostCommand::UpdateTransient(a.clone())));
+            assert!(sync(&mut h, &mut child, point));
+            let card = settled_card(&mut child);
+            near(card.bottom(), chip.bottom());
+            near(card.height, tier.dimensions(viewport().monitor.width).1);
+        }
+        a.views.expanded.height = Some(900.);
+        h.input(Input::Command(HostCommand::UpdateTransient(a)));
         assert!(sync(&mut h, &mut child, point));
         let card = settled_card(&mut child);
         near(card.bottom(), chip.bottom());
-        near(card.height, tier.dimensions(viewport().monitor.width).1);
+        near(card.y, viewport().work.y + 8.);
     }
 }
 

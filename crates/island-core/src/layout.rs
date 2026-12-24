@@ -1893,13 +1893,19 @@ pub(crate) fn expanded_with_scroll(
     previous_scroll: Option<&Primitive>,
 ) -> Layout {
     let v = &views.expanded;
-    let (w, height, r) = tier.dimensions(limits.width);
-    let h = height.min(limits.height.max(1.));
+    let (_, height, r) = tier.dimensions(f32::MAX);
+    let preferred = tier.preferred_size(v.width, v.height);
+    let w = preferred.width.min(ExpandedSize::width_limit(limits.width));
+    let h = preferred.height.min(limits.height.max(1.));
     let mut spec = tier_metrics(tier);
-    // 矮屏先收紧内边距和行距，再按剩余高度排版正文，不能仅裁掉底部控件。
-    let trim = ((height - h) * 0.5).min(spec.y - 12.);
+    // 相对档位压缩时先收紧留白；加高只扩展正文，S 没有正文，唯一一行居中。
+    let shortage = (height - h).max(0.);
+    let trim = (shortage * 0.5).min(spec.y - 12.);
     spec.y -= trim;
-    spec.gap = (spec.gap - (height - h - 2. * trim)).max(4.);
+    spec.gap = (spec.gap - (shortage - 2. * trim)).max(4.);
+    if tier == ExpandedSize::S && h > height {
+        spec.y = (h - spec.row) * 0.5;
+    }
     // 极矮的来源侧可能不足最小分栏高度。等比压缩纵向度量，保留底栏且不越过锚点。
     let ratio = (h / height.min(100.)).min(1.);
     spec.row *= ratio;

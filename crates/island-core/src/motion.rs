@@ -6,6 +6,11 @@ use crate::{
     view::{Rect, Size},
 };
 
+// 从静止起步的速度上界为 ω·行程，达不到上限时直接沿用原弹簧。
+fn may_limit(length: f32, preset: SpringPreset) -> bool {
+    length * std::f32::consts::TAU > Limits::DIP.max_speed * preset.response as f32
+}
+
 /// 展开和收起共用一条时间轴。记录实际走过的时间和迁移让行，反向不保存帧或旧视图。
 pub(crate) struct Expansion {
     pub anchor: Anchor,
@@ -15,6 +20,7 @@ pub(crate) struct Expansion {
     pub rewind: Option<Rewind>,
     pub time: f32,
     held: f32,
+    pub migration: Size,
     expanded: [f32; 4],
 }
 
@@ -31,6 +37,7 @@ impl Expansion {
             rewind: None,
             time: 0.,
             held: 0.,
+            migration: Size::default(),
             expanded: [0.; 4],
         }
     }
@@ -49,9 +56,11 @@ impl Expansion {
         }
     }
 
-    pub fn advance(&mut self, dt: f32, closing: Option<&BoxMotion>) {
+    pub fn advance(&mut self, dt: f32, geom: &BoxMotion, closing: bool) {
         let start = Self::phase(self.time);
-        if let Some(geom) = closing {
+        let preset = SpringPreset::MORPH_EXPAND;
+        let speed = f64::from(Limits::DIP.max_speed);
+        if closing {
             self.time -= dt;
             // 消除逐帧相减的舍入残差，末帧直接交还槽位。
             if self.time < 1e-6 {
@@ -62,27 +71,48 @@ impl Expansion {
                 let delay = f64::from(delay);
                 Travel::new(preset, start - delay, end - delay, f64::INFINITY)
             };
-            let preset = SpringPreset::MORPH_EXPAND;
             let shape = travel(preset, 0.);
-            // 大尺寸临时岛可能触发限速。按完整行程换算单位阶跃的速度上限，途中收起也用原行程。
-            let mut card = [shape; 4];
-            let speed = f64::from(Limits::DIP.max_speed);
-            for ((axis, open), origin) in card.iter_mut().zip(self.expanded).zip(geom.targets()) {
-                let distance = f64::from((open - origin).abs());
-                if distance * std::f64::consts::TAU / preset.response > speed {
-                    *axis = Travel::new(preset, start, end, speed / distance);
-                }
-            }
             let horizontal = if self.held == 0. {
                 shape
             } else {
                 travel(preset, self.held)
+            };
+            // 以整段行程换算限速，途中收起仍沿原路。中心与同轴尺寸共享较慢的进度。
+            let origin = geom.targets();
+            let distance = |i: usize| (self.expanded[i] - origin[i]).abs();
+            let limited = |length, delay: f32, fallback| {
+                if may_limit(length, preset) {
+                    let delay = f64::from(delay);
+                    Travel::new(
+                        preset,
+                        start - delay,
+                        end - delay,
+                        speed / f64::from(length),
+                    )
+                } else {
+                    fallback
+                }
+            };
+            let mut card = [shape; 4];
+            for (center, extent) in [(0, 2), (1, 3)] {
+                card[extent] = limited(distance(extent), 0., shape);
+                card[center] = if distance(center) > distance(extent) {
+                    limited(distance(center), 0., shape)
+                } else {
+                    card[extent]
+                };
+            }
+            let migration_x = if self.held == 0. {
+                card[0]
+            } else {
+                limited(self.expanded[2], self.held, horizontal)
             };
             self.dt = dt;
             self.rewind = Some(Rewind {
                 card,
                 shape,
                 horizontal,
+                migration: [migration_x, card[1]],
                 anchor: if self.narrow {
                     travel(SpringPreset::MORPH_ANCHOR, self.held)
                 } else {
@@ -96,8 +126,17 @@ impl Expansion {
             return;
         }
         self.rewind = None;
+        // 在推进轮廓之前取同一帧的剩余行程，迁移墨迹也要和轮廓同步限速。
+        self.migration = geom.remaining();
         if self.departing.is_some() {
             self.held += dt;
+        } else if self.held > 0. && !geom.width.is_settled() && may_limit(geom.width.target, preset)
+        {
+            // 让行时轮廓已经展开，横向墨迹从解除冻结才起算，按整幅宽度采样。
+            let elapsed = start - f64::from(self.held);
+            self.migration.width = -preset
+                .step(-f64::from(geom.width.target), 0., elapsed, speed)
+                .0 as f32;
         }
         self.time = (self.time + dt).min(Self::END);
         self.dt = dt.max((Self::phase(self.time) - start) as f32);
@@ -112,6 +151,7 @@ impl Expansion {
 
 pub(crate) struct Rewind {
     card: [Travel; 4],
+    pub migration: [Travel; 2],
     pub shape: Travel,
     pub horizontal: Travel,
     anchor: Travel,
@@ -261,12 +301,35 @@ impl BoxMotion {
         }
     }
 
-    pub fn advance(&mut self, dt: f32, shape: SpringPreset, position: SpringPreset) {
+    pub fn remaining(&self) -> Size {
+        Size::new(
+            (self.width.target - self.width.value).abs(),
+            (self.height.target - self.height.value).abs(),
+        )
+    }
+    pub fn advance(
+        &mut self,
+        dt: f32,
+        shape: SpringPreset,
+        position: SpringPreset,
+        remaining: Size,
+    ) {
         let (x, width) = self.held_x.unwrap_or((self.x.target, self.width.target));
-        self.x.advance_phase(x, dt, position, Limits::DIP);
+        for (to, center, length) in [
+            (x, &mut self.x, remaining.width),
+            (self.y.target, &mut self.y, remaining.height),
+        ] {
+            let mut limits = Limits::DIP;
+            if may_limit(length, position) {
+                // 尺寸触发限速时，中心若先到会拉断液桥。按位移比例限速，改目标时保留已有速度。
+                let shift = (to - center.value).abs();
+                limits.max_speed = (limits.max_speed * shift / length)
+                    .max(center.velocity().abs())
+                    .min(limits.max_speed);
+            }
+            center.advance_phase(to, dt, position, limits);
+        }
         self.width.advance_phase(width, dt, shape, Limits::DIP);
-        self.y
-            .advance_phase(self.y.target, dt, position, Limits::DIP);
         for s in [&mut self.height, &mut self.radius] {
             s.advance_phase(s.target, dt, shape, Limits::DIP);
         }
