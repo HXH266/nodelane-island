@@ -8,15 +8,12 @@ mod transport;
 
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, de::DeserializeOwned};
-use ureq::{
-    Agent, Body,
-    http::{HeaderValue, Method, Response, StatusCode},
-};
 use url::Position;
 
 pub use catalog::Cursor;
+use island_http::Response;
 pub use portal::{Portal, Submission};
-use transport::{Network, address, bytes};
+use transport::{Network, address, authorized};
 pub use transport::{public_download, public_file, screenshot};
 
 const INDEX: &str = "/v3/index.json";
@@ -26,12 +23,13 @@ const FLAT: &str = "/v3/flatcontainer";
 const PUBLISH: &str = "/api/v2/package";
 const ASSETS: &str = "/api/packages";
 const MIB: u64 = 1024 * 1024;
+const JSON_LIMIT: u64 = 4 * MIB;
 const PACKAGE_LIMIT: u64 = 64 * MIB;
 
 #[derive(Clone)]
 pub struct Feed {
     base: String,
-    agent: Agent,
+    network: Network,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -69,6 +67,10 @@ fn published<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D
 
 /// 根站、命名源和完整索引地址统一用完整的服务索引 URL 标识。
 pub fn normalize(input: &str) -> Result<String> {
+    Ok(service_index(input)?.0)
+}
+
+fn service_index(input: &str) -> Result<(String, Network)> {
     let input = input.trim();
     let url = address(input)?;
     let path = url.path().strip_suffix('/').unwrap_or(url.path());
@@ -89,7 +91,10 @@ pub fn normalize(input: &str) -> Result<String> {
             }),
         "请输入 NuShelf 根站或命名源的服务索引地址"
     );
-    Ok(format!("{}{prefix}{INDEX}", &url[..Position::BeforePath]))
+    Ok((
+        format!("{}{prefix}{INDEX}", &url[..Position::BeforePath]),
+        Network::feed(&url),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -106,8 +111,14 @@ struct Resource {
     url: String,
 }
 
-fn json<T: DeserializeOwned>(response: Response<Body>) -> Result<T> {
-    Ok(serde_json::from_slice(&bytes(response, 4 * MIB)?)?)
+fn json<T: DeserializeOwned>(response: Response) -> Result<T> {
+    Ok(serde_json::from_slice(&response.bytes()?)?)
+}
+
+fn query_value(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20")
 }
 
 // 只约束路径段，版本语义由包校验层判定。命名源会二次分派请求，不能接受转义分隔符。
@@ -125,9 +136,17 @@ fn segment(value: &str) -> Result<String> {
 
 impl Feed {
     pub fn connect(index: &str) -> Result<Self> {
-        let index = normalize(index)?;
-        let agent = Network::Feed.agent();
-        let service: Index = json(agent.get(&index).call()?)?;
+        let (index, network) = service_index(index)?;
+        Self::open(&index, network)
+    }
+
+    /// CLI 发布和下架的索引读取、回读确认也走直连。
+    pub fn publisher(index: &str) -> Result<Self> {
+        Self::open(&normalize(index)?, Network::Direct)
+    }
+
+    fn open(index: &str, network: Network) -> Result<Self> {
+        let service: Index = json(network.get(index, JSON_LIMIT)?)?;
         ensure!(service.version == "3.0.0", "不支持的服务索引版本");
         let base = index.strip_suffix(INDEX).expect("已规范化索引");
         // 同站点的不同命名源也有独立归属。逐项核对固定端点，绝不直接请求索引给出的链接。
@@ -152,7 +171,7 @@ impl Feed {
         }
         Ok(Self {
             base: base.to_owned(),
-            agent,
+            network,
         })
     }
 
@@ -161,14 +180,12 @@ impl Feed {
             query.len() <= 256 && skip <= 100_000 && take <= 100,
             "超出 NuShelf 搜索参数限制"
         );
-        let response = self
-            .agent
-            .get(format!("{}{SEARCH}", self.base))
-            .query("q", query)
-            .query("skip", skip.to_string())
-            .query("take", take.to_string())
-            .call()?;
-        let page: Page = json(response)?;
+        let url = format!(
+            "{}{SEARCH}?q={}&skip={skip}&take={take}",
+            self.base,
+            query_value(query)
+        );
+        let page: Page = json(self.network.get(&url, JSON_LIMIT)?)?;
         ensure!(
             page.items.len() <= take && page.items.len() <= page.total,
             "搜索结果超出分页范围"
@@ -177,6 +194,24 @@ impl Feed {
     }
 
     pub fn versions(&self, id: &str) -> Result<Vec<Release>> {
+        self.versions_batch([id])?.next().expect("单个注册页")
+    }
+
+    pub fn versions_batch<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<impl Iterator<Item = Result<Vec<Release>>>> {
+        let requests = ids.into_iter().map(|id| {
+            let id = segment(id)?;
+            let url = format!("{}{REGISTRATION}/{id}/index.json", self.base);
+            self.network.prepare(&url, JSON_LIMIT)
+        });
+        Ok(transport::batch(requests, None)?
+            .into_iter()
+            .map(|response| response.and_then(Self::releases)))
+    }
+
+    fn releases(response: Response) -> Result<Vec<Release>> {
         #[derive(Deserialize)]
         struct Items<T> {
             items: Vec<T>,
@@ -187,12 +222,7 @@ impl Feed {
             entry: Release,
         }
 
-        let id = segment(id)?;
-        let response = self
-            .agent
-            .get(format!("{}{REGISTRATION}/{id}/index.json", self.base))
-            .call()?;
-        if response.status() == StatusCode::NOT_FOUND {
+        if response.status == 404 {
             return Ok(Vec::new());
         }
         // NuShelf 每 64 版内嵌一页；页 @id 是 #page/... 锚点，不是要再请求的 URL。
@@ -209,19 +239,19 @@ impl Feed {
     pub fn manifest(&self, id: &str, version: &str) -> Result<Vec<u8>> {
         let (id, version) = (segment(id)?, segment(version)?);
         let url = format!("{}{FLAT}/{id}/{version}/{id}.nuspec", self.base);
-        bytes(self.agent.get(url).call()?, 256 * 1024)
+        self.network.bytes(&url, 256 * 1024)
     }
 
     pub fn download(&self, id: &str, version: &str) -> Result<Vec<u8>> {
         let (id, version) = (segment(id)?, segment(version)?);
         let url = format!("{}{FLAT}/{id}/{version}/{id}.{version}.nupkg", self.base);
-        bytes(self.agent.get(url).call()?, PACKAGE_LIMIT)
+        self.network.bytes(&url, PACKAGE_LIMIT)
     }
 
     pub fn icon(&self, id: &str, version: &str) -> Result<Vec<u8>> {
         let (id, version) = (segment(id)?, segment(version)?);
         let url = format!("{}{ASSETS}/{id}/{version}/icon", self.base);
-        bytes(self.agent.get(url).call()?, MIB)
+        self.network.bytes(&url, MIB)
     }
 
     pub fn readme(&self, id: &str, version: &str) -> Result<Option<String>> {
@@ -232,7 +262,7 @@ impl Feed {
         }
         let (id, version) = (segment(id)?, segment(version)?);
         let url = format!("{}{ASSETS}/{id}/{version}/assets", self.base);
-        let assets: Assets = json(self.agent.get(url).call()?)?;
+        let assets: Assets = json(self.network.get(&url, JSON_LIMIT)?)?;
         Ok(assets.readme)
     }
 
@@ -242,42 +272,36 @@ impl Feed {
             !data.is_empty() && data.len() as u64 <= PACKAGE_LIMIT,
             "插件包为空或过大"
         );
-        let response = self
-            .agent
-            .put(format!("{}{PUBLISH}", self.base))
-            .header("X-NuGet-ApiKey", key(api_key)?)
-            .header("Content-Type", "application/octet-stream")
-            .send(data)?;
-        write_result(Method::PUT, response)
+        write(&format!("{}{PUBLISH}", self.base), api_key, Some(data))
     }
 
     pub fn unlist(&self, id: &str, version: &str, api_key: &str) -> Result<()> {
         let (id, version) = (segment(id)?, segment(version)?);
-        let response = self
-            .agent
-            .delete(format!("{}{PUBLISH}/{id}/{version}", self.base))
-            .header("X-NuGet-ApiKey", key(api_key)?)
-            .call()?;
-        write_result(Method::DELETE, response)
+        write(
+            &format!("{}{PUBLISH}/{id}/{version}", self.base),
+            api_key,
+            None,
+        )
     }
 }
 
-fn key(api_key: &str) -> Result<HeaderValue> {
+fn write(url: &str, api_key: &str, data: Option<&[u8]>) -> Result<()> {
     ensure!(
         !api_key.is_empty() && api_key.bytes().all(|c| c.is_ascii_graphic()),
         "无效的 API 密钥"
     );
-    let mut value = HeaderValue::from_str(api_key)?;
-    value.set_sensitive(true);
-    Ok(value)
-}
-
-fn write_result(method: Method, response: Response<Body>) -> Result<()> {
-    let status = response.status();
+    let response = authorized(
+        url,
+        if data.is_some() { "PUT" } else { "DELETE" },
+        &format!("X-NuGet-ApiKey: {api_key}"),
+        data.map(|bytes| ("application/octet-stream", bytes)),
+        4096,
+    )?;
+    let status = response.status;
     match status {
-        s if s.is_success() => return Ok(()),
-        StatusCode::UNAUTHORIZED => bail!("HTTP 401：API 密钥无效"),
-        StatusCode::FORBIDDEN | StatusCode::CONFLICT => {}
+        200..=299 => return Ok(()),
+        401 => bail!("HTTP 401：API 密钥无效"),
+        403 | 409 => {}
         _ => bail!("请求失败：HTTP {status}"),
     }
     // 409 还可能是配额耗尽或上游锁定。只识别已知错误，避免把可能回显密钥的响应带进日志。
@@ -285,25 +309,20 @@ fn write_result(method: Method, response: Response<Body>) -> Result<()> {
     struct Failure {
         error: String,
     }
-    let failure = response
-        .into_body()
-        .into_with_config()
-        .limit(4096)
-        .read_to_vec()
-        .ok()
-        .and_then(|data| serde_json::from_slice::<Failure>(&data).ok());
+    let failure = serde_json::from_slice::<Failure>(&response.body).ok();
     match (status, failure.as_ref().map(|f| f.error.as_str())) {
-        (
-            StatusCode::CONFLICT,
-            Some("This package version already exists; versions are immutable"),
-        ) if method == Method::PUT => Ok(()),
-        (StatusCode::CONFLICT, Some("Publication quota exceeded")) => {
+        (409, Some("This package version already exists; versions are immutable"))
+            if data.is_some() =>
+        {
+            Ok(())
+        }
+        (409, Some("Publication quota exceeded")) => {
             bail!("HTTP 409：发布配额已用尽")
         }
-        (StatusCode::FORBIDDEN, Some("Package belongs to another profile")) => {
+        (403, Some("Package belongs to another profile")) => {
             bail!("HTTP 403：此包 ID 已归其他发布者所有")
         }
-        (StatusCode::FORBIDDEN, _) => bail!("HTTP 403：没有此源或此包的操作权限"),
+        (403, _) => bail!("HTTP 403：没有此源或此包的操作权限"),
         _ => bail!("请求失败：HTTP {status}"),
     }
 }

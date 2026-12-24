@@ -118,14 +118,6 @@ fn offered(kind: Kind) -> Result<(Arc<Service>, Installer)> {
 
 #[test]
 fn blocked_reads_keep_only_the_latest_retry() -> Result<()> {
-    struct Blocked(mpsc::Sender<()>, mpsc::Receiver<()>);
-    impl Read for Blocked {
-        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-            self.0.send(()).unwrap();
-            self.1.recv_timeout(Duration::from_secs(5)).unwrap();
-            Ok(0)
-        }
-    }
     let (service, setup) = offered(Kind::Setup)?;
     let mut blocked = Vec::new();
     for _ in 0..2 {
@@ -135,7 +127,9 @@ fn blocked_reads_keep_only_the_latest_retry() -> Result<()> {
         let mut state = service.lock();
         let id = state.begin_download(&setup)?;
         service.start(&mut state, move |s| {
-            s.receive(id, &setup, Blocked(entered, wait))
+            entered.send(())?;
+            wait.recv_timeout(Duration::from_secs(5))?;
+            s.finish_download(id, &setup, &[])
         });
         drop(state);
         reading.recv_timeout(Duration::from_secs(3))?;
@@ -185,9 +179,9 @@ fn only_the_active_download_can_publish_and_schedule_the_signed_zip() -> Result<
     let retry = service.lock().begin_download(&setup)?;
     // 旧读取和旧按钮回执迟到时，新任务仍可完成。
     service.cancel(first);
-    assert!(service.receive(first, &setup, &b"abc"[..]).is_err());
+    assert!(service.finish_download(first, &setup, b"abc").is_err());
     assert!(!path.exists());
-    service.receive(retry, &setup, &b"abc"[..])?;
+    service.finish_download(retry, &setup, b"abc")?;
     assert!(matches!(
         service.snapshot(),
         AppUpdate::Available(_, _, UpdateStage::Ready)

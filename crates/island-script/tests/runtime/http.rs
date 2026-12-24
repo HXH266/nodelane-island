@@ -88,7 +88,10 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 }
 
 fn request(server: &TcpListener, line: &str, body: &[u8]) -> (TcpStream, String) {
-    let s = accept(server);
+    read_request(accept(server), line, body)
+}
+
+fn read_request(s: TcpStream, line: &str, body: &[u8]) -> (TcpStream, String) {
     let mut input = BufReader::new(&s);
     let mut head = String::new();
     while !head.ends_with("\r\n\r\n") {
@@ -141,6 +144,29 @@ fn invalid_arguments_schemes_and_userinfo_never_connect() {
     "#,
     );
     expect(&host, "validated");
+    assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+#[test]
+fn pooled_reads_isolate_headers_and_a_lost_post_is_not_replayed() {
+    let (_f, host, server) = start(
+        r#"
+        assert(http.get(url, {proxy="", headers={Authorization="Bearer demo", Cookie="id=1"}}))
+        assert(http.get(url .. "/reuse", {proxy=""}))
+        local result, err = http.post(url, "once", {proxy=""})
+        assert(not result and err)
+        mark("done")
+    "#,
+    );
+    let keep = b"HTTP/1.1 200 OK\r\nSet-Cookie: id=2\r\nContent-Length: 0\r\n\r\n";
+    let mut peer = get(&server);
+    peer.write_all(keep).unwrap();
+    let (mut peer, head) = read_request(peer, "GET /reuse", b"");
+    assert!(header(&head, "Authorization").is_none() && header(&head, "Cookie").is_none());
+    peer.write_all(keep).unwrap();
+    // 读连接仍可用，POST 应走新连接；服务端收到正文即断开，不得再次提交。
+    drop(request(&server, "POST /", b"once"));
+    expect(&host, "done");
     assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
 

@@ -627,7 +627,7 @@ fn plugins() {
         cx.notify();
     });
     settle(&prefs);
-    click(&prefs, 909., 47.);
+    click(&prefs, 966., 47.);
     shot(&prefs, "sources");
     assert!(drive(&prefs, |p, _, _| p.market.open()));
     click(&prefs, 1035., 188.);
@@ -921,7 +921,7 @@ fn discover_open() {
     assert_eq!(drive(&prefs, |p, _, _| p.scroll.offset()), offset);
     drive(&prefs, |_, w, _| w.resize(layout::DEFAULT));
     settle(&prefs);
-    click(&prefs, 783., 102.);
+    click(&prefs, 308., 102.);
     keypress(&prefs, "down");
     keypress(&prefs, "enter");
     store_receipt(&prefs);
@@ -2142,7 +2142,9 @@ fn interactive_preview() {
     if std::env::var_os("ISLAND_PREFS_SHOTS").is_some() {
         shot(&prefs, "interactive");
     }
-    while prefs.state.lock().unwrap().signals.is_some() {
-        thread::sleep(Duration::from_millis(200));
+    // 关窗时工作线程也要锁住状态，先释放锁再等待退出。
+    let worker = prefs.state.lock().unwrap().worker.take();
+    if let Some(worker) = worker {
+        worker.join().unwrap();
     }
 }

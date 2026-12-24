@@ -626,6 +626,7 @@ impl State {
             .collect();
         // 各源并行；全部未变时不重建快照、不唤醒偏好窗口。
         let changed = &AtomicBool::new(false);
+        let single = self.origins.len() == 1;
         thread::scope(|scope| {
             for (url, origin) in &mut self.origins {
                 // 新搜索同时作废筛选外的旧结果；热停用当前源后不能沿用别的词的页码。
@@ -649,7 +650,7 @@ impl State {
                     .find(|s| &s.url == url)
                     .expect("enabled source");
                 let installed = &installed;
-                scope.spawn(move || {
+                let mut check_source = move || {
                     if !keep() {
                         return;
                     }
@@ -662,7 +663,13 @@ impl State {
                             _ => {}
                         }
                     }
-                });
+                };
+                // 默认单源沿用商店后台线程及其连接池，多源才并行分派。
+                if single {
+                    check_source();
+                } else {
+                    scope.spawn(check_source);
+                }
             }
         });
         if interrupted.load(Ordering::Relaxed) {

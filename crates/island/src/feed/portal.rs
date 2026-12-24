@@ -1,12 +1,8 @@
-//! 邀请制平台只收待审包，沿用插件源的直连、系统证书、超时和禁跳转策略。
-use super::{MIB, Network, address};
+//! 邀请制平台只收待审包，携带令牌的请求始终直连且禁止跳转。
+use super::{JSON_LIMIT, MIB, Response, address, authorized, query_value};
 use anyhow::{Context, Result, bail, ensure};
 use island_script::package;
 use serde::{Deserialize, de::DeserializeOwned};
-use ureq::{
-    Body,
-    http::{HeaderValue, Response, StatusCode},
-};
 use url::Position;
 
 pub struct Portal(String);
@@ -23,7 +19,7 @@ pub struct Submission {
     source_digest: Option<String>,
 }
 
-fn bearer(token: &str) -> Result<HeaderValue> {
+fn bearer(token: &str) -> Result<String> {
     ensure!(
         token.starts_with("kfr_")
             && token.len() == 44
@@ -32,29 +28,22 @@ fn bearer(token: &str) -> Result<HeaderValue> {
                 .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
         "请输入开发者平台生成的投稿令牌"
     );
-    let mut value = HeaderValue::from_str(&format!("Bearer {token}"))?;
-    value.set_sensitive(true);
-    Ok(value)
+    Ok(format!("Authorization: Bearer {token}"))
 }
 
-fn reply<T: DeserializeOwned>(response: Response<Body>, expected: StatusCode) -> Result<T> {
+fn reply<T: DeserializeOwned>(response: Response, expected: u32) -> Result<T> {
     // 不把可能回显凭据的错误响应写进终端。
-    match response.status() {
+    match response.status {
         s if s == expected => {}
-        StatusCode::UNAUTHORIZED => bail!("投稿令牌无效或已撤销，请重新登录"),
-        StatusCode::FORBIDDEN => bail!("请使用开发者账号生成带发布权限的 API 令牌，或核对插件归属"),
-        StatusCode::CONFLICT => bail!("请核对版本号、签名，或先处理已有的待审版本"),
-        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+        401 => bail!("投稿令牌无效或已撤销，请重新登录"),
+        403 => bail!("请使用开发者账号生成带发布权限的 API 令牌，或核对插件归属"),
+        409 => bail!("请核对版本号、签名，或先处理已有的待审版本"),
+        400 | 422 => {
             bail!("平台拒绝上传，请核对签名包、截图归属及源码 ZIP")
         }
         s => bail!("开发者平台请求失败：HTTP {s}"),
     }
-    let bytes = response
-        .into_body()
-        .into_with_config()
-        .limit(4 * MIB)
-        .read_to_vec()?;
-    serde_json::from_slice(&bytes).context("开发者平台返回的记录格式无效")
+    serde_json::from_slice(&response.body).context("开发者平台返回的记录格式无效")
 }
 
 impl Portal {
@@ -77,14 +66,12 @@ impl Portal {
     }
 
     pub fn submissions(&self, token: &str, before: Option<u64>) -> Result<Vec<Submission>> {
-        let mut request = Network::Feed
-            .agent()
-            .get(format!("{}/api/submissions", self.0));
+        let mut url = format!("{}/api/submissions", self.0);
         if let Some(id) = before {
-            request = request.query("before", id.to_string());
+            url.push_str(&format!("?before={id}"));
         }
-        let response = request.header("Authorization", bearer(token)?).call()?;
-        let items: Vec<Submission> = reply(response, StatusCode::OK)?;
+        let response = authorized(&url, "GET", &bearer(token)?, None, JSON_LIMIT)?;
+        let items: Vec<Submission> = reply(response, 200)?;
         // 拒绝重复页，避免错误的游标导致 status 永远打印同一批记录。
         ensure!(
             items.len() <= Self::PAGE_SIZE
@@ -99,10 +86,11 @@ impl Portal {
     pub fn submit(&self, token: &str, data: &[u8], source: Option<&[u8]>) -> Result<Submission> {
         let release = package::verify_package(data)?.release;
         let digest = package::sha256(data);
-        let request = Network::Feed
-            .agent()
-            .post(format!("{}/api/submissions", self.0))
-            .header("Authorization", bearer(token)?);
+        let url = format!("{}/api/submissions", self.0);
+        let authorization = bearer(token)?;
+        let send = |mime: &str, body: &[u8]| {
+            authorized(&url, "POST", &authorization, Some((mime, body)), JSON_LIMIT)
+        };
         let mut source_digest = None;
         let response = if let Some(zip) = source {
             ensure!(
@@ -121,18 +109,11 @@ impl Portal {
                 zip,
                 format!("\r\n--{boundary}--\r\n").as_bytes(),
             ].concat();
-            request
-                .header(
-                    "Content-Type",
-                    format!("multipart/form-data; boundary={boundary}"),
-                )
-                .send(body.as_slice())?
+            send(&format!("multipart/form-data; boundary={boundary}"), &body)?
         } else {
-            request
-                .header("Content-Type", "application/octet-stream")
-                .send(data)?
+            send("application/octet-stream", data)?
         };
-        let item: Submission = reply(response, StatusCode::CREATED)?;
+        let item: Submission = reply(response, 201)?;
         // 回执绑定整个 .island（包括商店资料），不能用内层 plugin.zip 的摘要代替。
         ensure!(
             item.id > 0
@@ -156,14 +137,15 @@ impl Portal {
             (1..=160).contains(&alt.chars().count()) && !alt.contains(char::is_control),
             "请输入 1–160 字的截图说明"
         );
-        let response = Network::Feed
-            .agent()
-            .post(format!("{}/api/screenshots", self.0))
-            .query("alt", alt)
-            .header("Authorization", bearer(token)?)
-            .header("Content-Type", "image/png")
-            .send(png)?;
-        let [link]: [serde_json::Value; 1] = reply(response, StatusCode::CREATED)?;
+        let url = format!("{}/api/screenshots?alt={}", self.0, query_value(alt));
+        let response = authorized(
+            &url,
+            "POST",
+            &bearer(token)?,
+            Some(("image/png", png)),
+            JSON_LIMIT,
+        )?;
+        let [link]: [serde_json::Value; 1] = reply(response, 201)?;
         // 比较时规范化主机名和默认端口，写清单时保留平台要求逐字匹配的原始直链。
         let url = link["url"].as_str().context("截图回执缺少直链")?;
         let expected = format!("{}/screenshots/{}.png", self.0, package::sha256(png));

@@ -51,7 +51,7 @@ foreach ($p in $metadata.packages) {
     if (!$wanted.ContainsKey($id)) { continue }
     if (!$wanted[$id]) { throw "Ambiguous package: $id" }
     $wanted[$id] = $false
-    if ($metadata.workspace_members -contains $p.id -and $p.name -in 'island', 'island-core', 'island-script', 'island-win', 'island-preferences') { continue }
+    if ($metadata.workspace_members -contains $p.id -and $p.name -in 'island', 'island-core', 'island-http', 'island-script', 'island-win', 'island-preferences') { continue }
     if ($p.source -ne 'registry+https://github.com/rust-lang/crates.io-index' -or !$p.license) {
         throw "Review package source and license: $id"
     }
@@ -148,7 +148,7 @@ foreach ($id in $packages.Keys) {
         $file = [IO.Path]::GetFileName($path)
         if ($file -notmatch '^((UN)?LICEN[CS]E|COPYRIGHT|COPYING|NOTICE|AUTHORS|THIRD[-_]PARTY)([-._]|$)') { continue }
         # OR 分支优先随附 MIT、BSD 或 Boost；AND 分支及独立声明须全部保留。
-        if ($file -like 'LICENSE-APACHE*' -and $p.license -ne 'Apache-2.0' -and $p.name -ne 'native-tls') {
+        if ($file -like 'LICENSE-APACHE*' -and $p.license -ne 'Apache-2.0') {
             $audit.Add($file)
             continue
         }
@@ -183,7 +183,6 @@ foreach ($id in $packages.Keys) {
         '^gpui-pre-d3d11$' {
             Add-Notice 'Slug - SlugPixelShader.hlsl adaptation (MIT)' "Copyright (c) 2017 Eric Lengyel`n`n$mit"
         }
-        '^base64ct$'        { Add-Excerpt 'src/lib.rs' 66 71 }
         '^color_quant$'     { Add-Excerpt 'src/lib.rs' 1 51 }
         '^curl-sys$' {
             # 根 LICENSE 只覆盖绑定。两个 ISC 文件的署名和条款措辞不同，分别保留。
@@ -202,7 +201,6 @@ foreach ($id in $packages.Keys) {
             Add-Excerpt 'curl/lib/vtls/schannel.c' 9 10
             Add-Excerpt 'curl/lib/vtls/schannel.h' 10 10
         }
-        '^der$'             { Add-Excerpt 'src/datetime.rs' 4 6 }
         '^futures-channel$' { Add-Excerpt 'src/mpsc/queue.rs' 1 26 }
         '^granit-parser$' {
             foreach ($name in 'ChenYuheng-MIT', 'ChenYuheng-Apache', 'Ethiraric-MIT', 'Ethiraric-Apache') {
@@ -236,8 +234,6 @@ contain material derived from BSD and use the BSD 3-clause license.
             Add-Excerpt 'src/zlib/zlib.h' 1 29
             Add-Excerpt 'src/zlib/trees.c' 3 3
         }
-        # native-tls 的 README 另提 BSD-like，包内未给出具体条款；保留原声明及其指向的两份许可。
-        '^native-tls$' { Add-Excerpt 'README.md' 103 107 }
         '^option-ext$' {
             # MPL 2.0 §3.2：直接附上可构建的源码，离线收件人也能取得原件。
             $index.Add("  Unmodified source under MPL-2.0 below; archive: https://crates.io/api/v1/crates/option-ext/$($p.version)/download")
@@ -314,7 +310,7 @@ try {
 } finally {
     $sha.Dispose()
 }
-if ($digest -ne '42CC16231BD79EA34776C26FFBE00816BAD72F0D1C37D25AE57220C3AEB36E74') {
+if ($digest -ne 'D72B679B1E8D060970EE8C11D2E3B26FC1A967905E8788B2AC037F28B8F50C4E') {
     throw "Release dependencies or notices changed. Check missing files and review docs/third-party.md. Input SHA256: $digest"
 }
 

@@ -198,13 +198,17 @@ impl Origin {
         self.search.total_hits = Some(page.total);
         self.search.skip += page.items.len();
         self.search.more = !page.items.is_empty() && self.search.skip < page.total;
+        let mut hits = Vec::new();
         for hit in page.items {
             let id = hit.id.to_ascii_lowercase();
             if package::validate_id(&id).is_ok() && self.search.visible.insert(id.clone()) {
-                self.lookup(source, &id, hit.downloads, false, &keep);
-                self.search.page.push(id);
+                hits.push((id, hit.downloads));
             }
         }
+        if let Err(e) = self.lookup(source, &hits, false, &keep) {
+            self.search.error = Some(format!("搜索「{}」失败：{e:#}", source.name));
+        }
+        self.search.page.extend(hits.into_iter().map(|(id, _)| id));
         if self.search.skip != skip {
             self.persist();
         }
@@ -249,18 +253,19 @@ impl Origin {
             self.checked.clear();
         }
         // 按本机 ID 查一次即可去重。304 也要补查新装和上次失败的项。
-        let mut dirty = false;
-        for &id in installed {
-            if self.checked.contains(id) {
-                continue;
-            }
-            let downloads = self.items.get(id).and_then(|v| v.first()?.downloads);
-            ensure!(
-                self.lookup(source, id, downloads, silent, &keep),
-                "检查已中断"
-            );
-            dirty = true;
-        }
+        let pending: Vec<_> = installed
+            .iter()
+            .copied()
+            .filter(|id| !self.checked.contains(*id))
+            .map(|id| {
+                (
+                    id.to_owned(),
+                    self.items.get(id).and_then(|v| v.first()?.downloads),
+                )
+            })
+            .collect();
+        self.lookup(source, &pending, silent, &keep)?;
+        let dirty = !pending.is_empty();
         self.cursor = Some(next);
         if dirty {
             self.persist();
@@ -271,40 +276,43 @@ impl Origin {
     fn lookup(
         &mut self,
         source: &Source,
-        id: &str,
-        downloads: Option<u64>,
+        hits: &[(String, Option<u64>)],
         silent: bool,
         keep: &impl Fn() -> bool,
-    ) -> bool {
-        if !keep() {
-            return false;
-        }
+    ) -> Result<()> {
         let feed = self.feed.as_ref().expect("已连接插件源");
-        let cached = self.items.get(id).map_or(&[][..], Vec::as_slice);
-        let result = candidates(feed, source, id, downloads, cached, keep);
-        if !keep() {
-            return false;
-        }
-        // 单项失败保留签名缓存，继续检查同源其他插件。只有中断才停止推进游标。
-        match result {
-            Ok(candidates) => {
-                self.lookup_errors.remove(id);
-                self.checked.insert(id.to_owned());
-                if candidates.is_empty() {
-                    self.items.remove(id);
-                } else {
-                    self.items.insert(id.to_owned(), candidates);
+        // 按商店分页并发读取注册页，批间仍允许前台操作抢占。
+        for batch in hits.chunks(PAGE) {
+            ensure!(keep(), "检查已中断");
+            let versions = feed.versions_batch(batch.iter().map(|(id, _)| id.as_str()))?;
+            for ((id, downloads), versions) in batch.iter().zip(versions) {
+                let cached = self.items.get(id).map_or(&[][..], Vec::as_slice);
+                let result = versions.and_then(|versions| {
+                    candidates(feed, source, id, *downloads, cached, versions, keep)
+                });
+                ensure!(keep(), "检查已中断");
+                // 单项失败保留签名缓存，继续检查同源其他插件。只有中断才停止推进游标。
+                match result {
+                    Ok(candidates) => {
+                        self.lookup_errors.remove(id);
+                        self.checked.insert(id.to_owned());
+                        if candidates.is_empty() {
+                            self.items.remove(id);
+                        } else {
+                            self.items.insert(id.to_owned(), candidates);
+                        }
+                    }
+                    Err(error) => {
+                        self.checked.remove(id);
+                        if !silent {
+                            let message = format!("检查「{}」的 {id} 失败：{error:#}", source.name);
+                            self.lookup_errors.insert(id.to_owned(), message);
+                        }
+                    }
                 }
             }
-            Err(error) => {
-                self.checked.remove(id);
-                if !silent {
-                    let message = format!("检查「{}」的 {id} 失败：{error:#}", source.name);
-                    self.lookup_errors.insert(id.to_owned(), message);
-                }
-            }
         }
-        true
+        Ok(())
     }
 }
 
@@ -314,10 +322,10 @@ fn candidates(
     id: &str,
     downloads: Option<u64>,
     cached: &[Candidate],
+    versions: Vec<feed::Release>,
     keep_going: impl Fn() -> bool,
 ) -> Result<Vec<Candidate>> {
-    let mut versions: Vec<_> = feed
-        .versions(id)?
+    let mut versions: Vec<_> = versions
         .into_iter()
         .filter_map(|v| Some((version(&v.version).ok()?, v)))
         .collect();

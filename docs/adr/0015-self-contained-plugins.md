@@ -6,7 +6,8 @@
 
 - 宿主只提供通用机制：Island 外形、弹簧与液态融合，Placement、View 布局与 Transition，Arbiter、Channel 策略与系统上下文，输入、事件、偏好、安装与插件运行时。内核不依赖业务 WinRT 命名空间，不推断业务意图或改写作者选色。
 - 作者在 Slot 内自由组织 View。[内核 API](../plugin-api/index.md) 按 Header `@api` 版本化；可选的 [island.presentation](../../sdk/lua/island/presentation.lua) 只用公开 `island.ui` 组合普通 View，不参与仲裁。
-- 宿主 0.4.2（内核 API 1、原生 ABI 2）用 libcurl 为所有插件提供[通用 HTTP 请求](../plugin-api/http.md)，避免各包重复携带网络库。默认异步查询 Windows 系统代理，不读取代理环境变量；插件可按请求直连或指定代理。默认不跟随重定向，插件间不共享 Cookie。宿主商店与应用升级独立配置网络。
+- 宿主 0.4.2（内核 API 1、原生 ABI 2）用 libcurl 为所有插件提供[通用 HTTP 请求](../plugin-api/http.md)，避免各包重复携带网络库。默认异步查询 Windows 系统代理，不读取代理环境变量；插件可按请求直连或指定代理。默认不跟随重定向，插件间不共享 Cookie。
+- [商店、应用升级与 CLI](../design/updates-and-store.md#网络与代理) 通过 `island-http` 复用同一份静态 libcurl、Schannel 和系统代理路由，避免维护两套传输和代理策略。宿主后台线程与插件传输线程分别持有 Multi 连接池，按请求创建 Easy 句柄，复用连接而不共享请求头或 Cookie。回环开发源和发布流程强制直连，发布凭据使用独立连接。
 - 插件负责业务协议、授权、事件订阅、数据聚合、状态判断和动作执行。[Windows 系统通知](0016-system-notifications.md)由宿主按来源统一订阅和分发。插件自有的原生模块及其依赖随包交付，保留相对路径。`package.cpath` 只查该插件本代影子目录，`island.native` 返回其中的 DLL 路径。Lua C 模块动态链接[同一份 `lua51.dll`](0002-luajit-dynamic-lua51-dll.md)。
 - 所有插件使用相同的[验签、选版与更新规则](../design/updates-and-store.md#客户端插件检查)。签名校验发行内容，公钥指纹隔离凭据。宿主启动时默认自动更新符合条件的同签插件，也支持手动更新。[安装记录](0014-managed-plugin-installations.md)决定生效版本。
 

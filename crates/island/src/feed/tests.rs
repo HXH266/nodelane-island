@@ -292,20 +292,24 @@ fn only_the_immutable_version_conflict_can_be_verified_as_a_retry() -> Result<()
         let exists = r#"{"error":"This package version already exists; versions are immutable"}"#;
         vec![
             reply(200, &index(origin)),
+            reply(201, &"a".repeat(4097)),
             reply(409, exists),
             reply(409, r#"{"error":"Publication quota exceeded"}"#),
             reply(403, r#"{"error":"Package belongs to another profile"}"#),
             reply(401, r#"{"error":"secret"}"#),
             reply(409, exists),
+            b"HTTP/1.1 204 No Content\r\ninvalid header\r\n".to_vec(),
         ]
     });
     let feed = Feed::connect(&origin)?;
+    feed.publish(b"pkg", "secret")?;
     feed.publish(b"pkg", "secret")?;
     for reason in ["409", "其他发布者", "401"] {
         let error = feed.publish(b"pkg", "secret").unwrap_err();
         assert!(error.to_string().contains(reason));
         assert!(!format!("{error:?}").contains("secret"));
     }
+    assert!(feed.unlist("timer", "1.0.0", "secret").is_err());
     assert!(feed.unlist("timer", "1.0.0", "secret").is_err());
     Ok(())
 }
@@ -360,28 +364,36 @@ fn https_starts_with_tls_on_loopback_too() -> Result<()> {
 }
 
 #[test]
-fn only_anonymous_downloads_follow_the_environment_proxy() -> Result<()> {
+fn loopback_and_publishing_ignore_environment_proxies() -> Result<()> {
     const CHILD: &str = "ISLAND_TEST_ENV_PROXY";
     if std::env::var_os(CHILD).is_some() {
-        let (base, _requests) = server(|base| vec![reply(200, &index(base)), reply(201, "")]);
-        Feed::connect(&base)?.publish(b"pkg", "publisher")?;
-        assert!(screenshot("https://img.example.invalid/1.png?v=2").is_err());
+        let (base, _requests) = server(|base| {
+            vec![
+                reply(200, &index(base)),
+                reply(200, &index(base)),
+                reply(201, ""),
+            ]
+        });
+        Feed::connect(&base)?;
+        Feed::publisher(&base)?.publish(b"pkg", "publisher")?;
         return Ok(());
     }
-    // 只在子进程设置代理。拒绝隧道即可验证目标，不必安装测试证书或访问外网。
+    // 只在子进程设置代理；错误使用环境代理将命中 502。
     let (proxy, requests) = server(|_| vec![reply(502, "")]);
     let child = std::process::Command::new(std::env::current_exe()?)
         .args(["--exact", thread::current().name().unwrap()])
         .env(CHILD, "1")
-        .env_remove("ALL_PROXY")
-        .env_remove("HTTP_PROXY")
+        .env("ALL_PROXY", &proxy)
+        .env("HTTP_PROXY", &proxy)
         .env_remove("NO_PROXY")
         .env("HTTPS_PROXY", proxy)
         .output()?;
-    assert!(child.status.success());
-    let (headers, _) = requests.try_recv()?;
-    assert!(headers.starts_with("CONNECT img.example.invalid:443 HTTP/1.1\r\n"));
-    assert!(!headers.to_ascii_lowercase().contains("x-nuget-apikey"));
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stdout)
+    );
+    assert!(requests.try_recv().is_err());
     Ok(())
 }
 

@@ -132,7 +132,7 @@ fn run(command: Command) -> Result<()> {
             let data = publish_data(&input, key.as_deref())?;
             let local = package::verify_package(&data)?;
             let (id, version) = (&local.release.id, &local.release.version);
-            let feed = Feed::connect(&source)?;
+            let feed = Feed::publisher(&source)?;
             feed.publish(&data, &api_key)?;
             // 源端判定账号归属。首次上传和同版本重试都必须回读，不能仅凭 HTTP 成功确认。
             let xml = feed
@@ -148,7 +148,7 @@ fn run(command: Command) -> Result<()> {
             source,
         } => {
             let api_key = api_key(&source)?;
-            Feed::connect(&source)?.unlist(&id, &version, &api_key)?;
+            Feed::publisher(&source)?.unlist(&id, &version, &api_key)?;
             println!("已下架：{id} {version}");
         }
     }

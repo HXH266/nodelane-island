@@ -1,12 +1,11 @@
-use super::{Feed, address, json};
+use super::{Feed, JSON_LIMIT, address, json};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Deserializer, de::Error};
 use toml::value::Datetime;
-use ureq::http::{HeaderValue, StatusCode, header};
 
 #[derive(Clone)]
 pub struct Cursor {
-    etag: HeaderValue,
+    etag: String,
     time: Datetime,
 }
 
@@ -53,19 +52,24 @@ impl Feed {
         mut invalidate: impl FnMut(&str),
     ) -> Result<Cursor> {
         let root = format!("{}/v3/catalog", self.base);
-        let mut request = self.agent.get(format!("{root}/index.json"));
+        let mut request = self
+            .network
+            .prepare(&format!("{root}/index.json"), JSON_LIMIT)?;
         if let Some(old) = since {
-            request = request.header(header::IF_NONE_MATCH, &old.etag);
+            request = request.if_none_match(&old.etag)?;
         }
-        let response = request.call()?;
-        if response.status() == StatusCode::NOT_MODIFIED {
+        let response = request.send(None)?;
+        if response.status == 304 {
             return since.cloned().context("首次读取 Catalog 返回 304");
         }
-        let etag = response.headers().get(header::ETAG).cloned();
+        let etag = response
+            .headers()
+            .find(|(name, _)| name.eq_ignore_ascii_case(b"etag"))
+            .map(|(_, value)| str::from_utf8(value).map(str::to_owned))
+            .transpose()?;
         let index: Batch<Page> = json(response)?;
         let etag = etag.context("Catalog 缺少 ETag")?;
-        let tag = etag.to_str()?;
-        let tag = tag.strip_prefix("W/").unwrap_or(tag);
+        let tag = etag.strip_prefix("W/").unwrap_or(&etag);
         ensure!(
             tag.strip_prefix('"')
                 .and_then(|s| s.strip_suffix('"'))
@@ -102,7 +106,7 @@ impl Feed {
                 "无效的 Catalog 页地址"
             );
             ensure!(keep(), "检查已中断");
-            let batch: Batch<Event> = json(self.agent.get(url.as_str()).call()?)?;
+            let batch: Batch<Event> = json(self.network.get(url.as_str(), JSON_LIMIT)?)?;
             // 读页时可能又有追加。必须读到摘要对应的提交，只处理本次索引覆盖的范围。
             ensure!(
                 batch.items.len() == batch.count

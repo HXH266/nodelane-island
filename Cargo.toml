@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/island-core",
+    "crates/island-http",
     "crates/island-win",
     "crates/island-win/preferences",
     "crates/island-script",

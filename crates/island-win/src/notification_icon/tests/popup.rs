@@ -5,10 +5,9 @@ fn tray_menu_keyboard_dismiss_and_reopen() -> Result<(), Error> {
     on_private_desktop(|desktop| {
         let _apartment = init_desktop()?;
         let (tx, rx) = mpsc::channel();
-        let mut native = std::env::var_os("ISLAND_TRAY_SHOTS").is_some();
         let icon = private_icon(
             desktop,
-            move || {
+            || {
                 let mut rows = vec![NotificationMenuItem::Banner { paused: false }];
                 for (i, label) in [
                     "插件与偏好",
@@ -27,35 +26,14 @@ fn tray_menu_keyboard_dismiss_and_reopen() -> Result<(), Error> {
                         default: i == 0,
                     });
                 }
-                if native {
-                    native = false;
-                    rows.remove(0);
-                    rows.swap(1, 2);
-                    if let NotificationMenuItem::Command { label, .. } = &mut rows[0] {
-                        *label = "打开插件与偏好".into()
-                    }
-                    for i in [4, 3, 1] {
-                        rows.insert(i, NotificationMenuItem::Separator);
-                    }
-                }
                 rows
             },
             move |event| tx.send(event).unwrap(),
         )?;
         let activation = icon.activation();
         let owner = HWND(activation.target().unwrap() as _);
-        if let Some(dir) = std::env::var_os("ISLAND_TRAY_SHOTS") {
-            wait_for_popup(owner)?;
-            // SAFETY: 只查找私有桌面上测试线程创建的系统菜单。
-            let menu = unsafe { FindWindowW(w!("#32768"), None)? };
-            capture(menu, &Path::new(&dir).join("before.png"))?;
-            activation.activate()?;
-            assert_eq!(
-                rx.recv_timeout(TIMEOUT).unwrap(),
-                NotificationEvent::Activate
-            );
-        }
         if super::super::popup::high_contrast() {
+            wait_for_popup(owner)?;
             return icon.stop();
         }
         let open = || -> Result<HWND, Error> {
@@ -76,6 +54,18 @@ fn tray_menu_keyboard_dismiss_and_reopen() -> Result<(), Error> {
                         };
                         GetGUIThreadInfo(GetWindowThreadProcessId(owner, None), &mut info)?;
                         if info.hwndActive == hwnd && info.hwndFocus == GetDlgItem(Some(hwnd), 1)? {
+                            // WM_PRINT 能画出不可见的分层窗口，另查首显状态和实际客户区。
+                            assert!(IsWindowVisible(hwnd).as_bool());
+                            assert_eq!(
+                                GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0,
+                                0
+                            );
+                            let mut outer = RECT::default();
+                            let mut client = RECT::default();
+                            GetWindowRect(hwnd, &mut outer)?;
+                            GetClientRect(hwnd, &mut client)?;
+                            assert_eq!(client.right, outer.right - outer.left);
+                            assert_eq!(client.bottom, outer.bottom - outer.top);
                             return Ok(hwnd);
                         }
                     }
@@ -115,13 +105,15 @@ fn capture(hwnd: HWND, path: &Path) -> Result<(), Error> {
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         assert!(w > 0 && h > 0);
         let dc = CreateCompatibleDC(None);
-        let mut info = BITMAPINFO::default();
-        info.bmiHeader = BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as _,
-            biWidth: w,
-            biHeight: -h,
-            biPlanes: 1,
-            biBitCount: 32,
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as _,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut bits = std::ptr::null_mut();
@@ -140,7 +132,7 @@ fn capture(hwnd: HWND, path: &Path) -> Result<(), Error> {
         let mut bgra = std::slice::from_raw_parts(bits.cast::<u8>(), (w * h * 4) as usize).to_vec();
         let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(dc);
-        for p in bgra.chunks_exact_mut(4) {
+        for p in bgra.as_chunks_mut::<4>().0 {
             p[3] = 255;
         }
         crate::probe::write_png(

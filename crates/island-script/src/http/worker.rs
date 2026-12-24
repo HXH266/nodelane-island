@@ -1,17 +1,18 @@
 //! 所有代次共用一个按需启动的线程。只有它持有 curl 句柄；撤销方只删任务并唤醒。
 use super::{Outcome, Request, Response};
 use crate::{GenerationState, PluginEvent, mailbox::wait_ms, pump::Apartment};
-use curl::{
-    easy::{Easy2, Handler, List, WriteError},
-    multi::{Easy2Handle, Multi, MultiWaker},
+use island_http::curl::{
+    self,
+    easy::{Easy2, List},
+    multi::{Multi, MultiWaker},
 };
 use std::{
     collections::{BTreeMap, VecDeque},
+    ops::ControlFlow,
     sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak},
     thread,
     time::{Duration, Instant},
 };
-use windows::{Foundation::Uri, Networking::Connectivity::NetworkInformation, core::HSTRING};
 
 const FAILED: &str = "HTTP request failed";
 const STOPPED: &str = "plugin stopped";
@@ -32,7 +33,7 @@ struct Queue {
 
 enum Transfer {
     Resolving(Box<Request>, Box<dyn Fn()>),
-    Sending(Easy2Handle<Response>, VecDeque<String>),
+    Sending(island_http::Transfer),
 }
 
 impl Transfer {
@@ -270,29 +271,18 @@ fn run(multi: &Multi) -> Result<(), curl::MultiError> {
         multi.messages(|msg| {
             let Some(result) = msg.result() else { return };
             let id = msg.token().expect("每个在途句柄都设置了请求号");
-            let Some((deadline, Transfer::Sending(handle, routes))) = active.remove(&id) else {
+            let Some((deadline, Transfer::Sending(transfer))) = active.remove(&id) else {
                 return;
             };
-            // 仅代理解析或建连失败且未发出请求时尝试下一项，避免重发 POST 或重放跳转。
-            if !routes.is_empty()
-                && result
-                    .as_ref()
-                    .is_err_and(|e| e.is_couldnt_resolve_proxy() || e.is_couldnt_connect())
-                && handle.request_size().ok() == Some(0)
-                && handle.redirect_count().ok() == Some(0)
-            {
-                let retry = multi
-                    .remove2(handle)
-                    .map_err(|_| FAILED)
-                    .and_then(|easy| send(multi, id, easy, routes));
-                match retry {
-                    Ok(transfer) => {
-                        active.insert(id, (deadline, transfer));
-                    }
-                    Err(reason) => complete(id, Err(reason)),
+            if deadline.is_some_and(|at| at <= Instant::now()) {
+                return complete(id, Err(TIMEOUT));
+            }
+            match transfer.finish(multi, id, result) {
+                Ok(ControlFlow::Continue(next)) => {
+                    active.insert(id, (deadline, Transfer::Sending(next)));
                 }
-            } else {
-                complete(id, finish(handle, deadline, result));
+                Ok(ControlFlow::Break(response)) => complete(id, Ok(response)),
+                Err(error) => complete(id, Err(reason(error))),
             }
         });
         if !active.is_empty() {
@@ -319,60 +309,36 @@ fn start(
     let routes = match resolved {
         Some(routes) => routes,
         None if request.proxy.is_none() && request.no_proxy.as_deref() != Some("*") => {
-            let cancel = resolve_proxy(id, request.url.as_str()).map_err(|_| FAILED)?;
+            let cancel = island_http::resolve_proxy(request.url.as_str(), move |routes| {
+                let mut q = queue();
+                if q.jobs.get(&id).is_some_and(|job| job.result.is_none()) {
+                    q.resolved.push((id, routes));
+                    q.wake();
+                }
+            })
+            .map_err(|_| FAILED)?;
             return Ok(Transfer::Resolving(Box::new(request), cancel));
         }
         None => VecDeque::from([request.proxy.take().unwrap_or_default()]),
     };
-    send(multi, id, easy(request).map_err(|_| FAILED)?, routes)
+    island_http::Transfer::start(multi, id, easy(request).map_err(|_| FAILED)?, routes)
+        .map(Transfer::Sending)
+        .map_err(reason)
 }
 
-fn send(
-    multi: &Multi,
-    id: usize,
-    mut easy: Easy2<Response>,
-    mut routes: VecDeque<String>,
-) -> Result<Transfer, &'static str> {
-    // 空列表表示查询失败或系统禁止连接；只有明确的空字符串才允许直连。
-    easy.proxy(&routes.pop_front().ok_or(FAILED)?)
-        .map_err(|_| FAILED)?;
-    let mut handle = multi.add2(easy).map_err(|_| FAILED)?;
-    handle.set_token(id).map_err(|_| FAILED)?;
-    Ok(Transfer::Sending(handle, routes))
-}
-
-fn resolve_proxy(id: usize, url: &str) -> windows::core::Result<Box<dyn Fn()>> {
-    // Windows 按目标地址处理系统例外和自动配置脚本。异步查询，避免阻塞其他插件的传输。
-    let uri = Uri::CreateUri(&HSTRING::from(url))?;
-    let query = NetworkInformation::GetProxyConfigurationAsync(&uri)?;
-    query.when(move |config| {
-        let routes = config.and_then(|config| {
-            let proxies = config.ProxyUris()?;
-            let mut routes = VecDeque::new();
-            for index in 0..proxies.Size()? {
-                routes.push_back(proxies.GetAt(index)?.RawUri()?.to_string_lossy());
-            }
-            if config.CanConnectDirectly()? {
-                routes.push_back(String::new());
-            }
-            Ok(routes)
-        });
-        let mut q = queue();
-        if q.jobs.get(&id).is_some_and(|job| job.result.is_none()) {
-            q.resolved.push((id, routes.unwrap_or_default()));
-            q.wake();
-        }
-    })?;
-    Ok(Box::new(move || {
-        let _ = query.Cancel();
-    }))
+fn reason(error: island_http::Error) -> &'static str {
+    // curl 的详细错误可能含地址和凭据，Lua 只接收固定摘要。
+    match error {
+        island_http::Error::Curl(e) if e.is_operation_timedout() => TIMEOUT,
+        _ => FAILED,
+    }
 }
 
 fn easy(mut request: Request) -> Result<Easy2<Response>, curl::Error> {
-    let mut easy = Easy2::new(Response::default());
-    easy.url(request.url.as_str())?;
-    // 即使指定了代理，libcurl 仍会读取 NO_PROXY，必须显式覆盖。
-    easy.noproxy(request.no_proxy.as_deref().unwrap_or_default())?;
+    let mut easy = island_http::request(
+        request.url.as_str(),
+        request.no_proxy.as_deref().unwrap_or_default(),
+    )?;
     if let Some(user) = request.proxy_username {
         easy.proxy_username(&user)?;
     }
@@ -395,9 +361,7 @@ fn easy(mut request: Request) -> Result<Easy2<Response>, curl::Error> {
     if let Some(max) = request.max_redirects {
         easy.max_redirections(max)?;
     }
-    // 每次独立握手，授权头、Cookie 和 TLS 会话不跨请求。
-    easy.forbid_reuse(true)?;
-    easy.ssl_sessionid_cache(false)?;
+    // 只复用传输连接。请求头随独立的 Easy 句柄释放，不启用 Cookie 引擎。
     easy.useragent(
         request
             .headers
@@ -406,6 +370,16 @@ fn easy(mut request: Request) -> Result<Easy2<Response>, curl::Error> {
             .unwrap_or("NodeLane Island"),
     )?;
     let mut fields = List::new();
+    // libcurl 可能重发失效连接上的请求。仅非幂等操作避开旧连接及默认的 417 重试。
+    if !["GET", "HEAD", "OPTIONS", "PUT", "DELETE", "TRACE"]
+        .iter()
+        .any(|m| request.method.eq_ignore_ascii_case(m))
+    {
+        easy.fresh_connect(true)?;
+        if !request.headers.contains_key("expect") {
+            fields.append("Expect:")?;
+        }
+    }
     for (key, value) in request.headers {
         // libcurl 将 "Name:" 解释为移除字段，"Name;" 才会发送空值。
         if value.trim_ascii().is_empty() {
@@ -429,42 +403,4 @@ fn easy(mut request: Request) -> Result<Easy2<Response>, curl::Error> {
         }
     }
     Ok(easy)
-}
-
-fn finish(
-    mut handle: Easy2Handle<Response>,
-    deadline: Option<Instant>,
-    result: Result<(), curl::Error>,
-) -> Outcome {
-    // curl 的详细错误可能含地址和凭据，Lua 只接收固定摘要。
-    if deadline.is_some_and(|at| at <= Instant::now())
-        || result
-            .as_ref()
-            .is_err_and(curl::Error::is_operation_timedout)
-    {
-        return Err(TIMEOUT);
-    }
-    result.map_err(|_| FAILED)?;
-    let status = handle.response_code().map_err(|_| FAILED)?;
-    let mut response = std::mem::take(handle.get_mut());
-    response.status = status;
-    Ok(response)
-}
-
-impl Handler for Response {
-    fn header(&mut self, data: &[u8]) -> bool {
-        if data.starts_with(b"HTTP/") {
-            // CONNECT、1xx 和重定向都可能带来多段响应，只交付最后一段。
-            self.headers.clear();
-            self.body.clear();
-        } else {
-            self.headers.extend_from_slice(data);
-        }
-        true
-    }
-
-    fn write(&mut self, data: &[u8]) -> Result<usize, WriteError> {
-        self.body.extend_from_slice(data);
-        Ok(data.len())
-    }
 }

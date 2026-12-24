@@ -2,6 +2,7 @@
 mod worker;
 
 use crate::{GenerationState, pump::native_exception};
+use island_http::Response;
 use mlua::{BorrowedStr, Error, Function, Lua, Table, Value};
 use std::{
     cell::RefCell,
@@ -28,13 +29,6 @@ struct Request {
     accept_encoding: Option<String>,
     follow_redirects: Option<bool>,
     max_redirects: Option<u32>,
-}
-
-#[derive(Default)]
-struct Response {
-    status: u32,
-    headers: Vec<u8>,
-    body: Vec<u8>,
 }
 
 type Outcome = Result<Response, &'static str>;
@@ -177,16 +171,14 @@ fn reply(lua: &Lua, outcome: Outcome) -> mlua::Result<Reply> {
     };
     let headers = lua.create_table()?;
     let cookies = lua.create_table()?;
-    for line in response.headers.split(|&b| b == b'\n') {
-        if let Some(colon) = line.iter().position(|&b| b == b':') {
-            let name = line[..colon].to_ascii_lowercase();
-            let value = lua.create_string(line[colon + 1..].trim_ascii())?;
-            // 普通头保留末值；Set-Cookie 不能按逗号拆分或折叠。
-            if name == b"set-cookie" {
-                cookies.raw_push(&value)?;
-            }
-            headers.raw_set(lua.create_string(name)?, value)?;
+    for (name, value) in response.headers() {
+        let name = name.to_ascii_lowercase();
+        let value = lua.create_string(value)?;
+        // 普通头保留末值；Set-Cookie 不能按逗号拆分或折叠。
+        if name == b"set-cookie" {
+            cookies.raw_push(&value)?;
         }
+        headers.raw_set(lua.create_string(name)?, value)?;
     }
     let table = lua.create_table()?;
     table.raw_set("status", response.status)?;

@@ -25,6 +25,7 @@ crates/
   island-core/    纯逻辑，零 Windows 依赖，任何平台可 cargo test
                   Activity、Alert 与 Transient · Channel 策略 · Arbiter · View 树 · 布局 · 弹簧 ·
                   场景差分与迁移 · 多 Blob 几何、附着展开与拖动脱离/融合 · 偏好值契约与校验
+  island-http/    宿主与插件共用的 libcurl Multi 传输、响应收集、Windows 系统代理解析与备用路由规则
   island-script/  mlua + LuaJIT：插件包与安装记录、插件发现、Header 与 Channel 解析、每插件线程、
                   Lua 表 ↔ View / 偏好页转换、island.http、island.secrets、热重载、Safe Mode、island.h ABI
   island-win/     Win32 窗口 · DirectComposition · D3D11/D2D/DirectWrite 渲染 ·
@@ -38,7 +39,7 @@ sdk/
   include/island.h   原生模块回调宿主的 C ABI
 ```
 
-依赖方向：`island → island-win, island-script → island-core`；`island-preferences → island-win, island-core`。`island-win` 与 `island-script` 互不依赖。宿主独立构建和测试。插件及其原生模块使用公开契约，各自随包交付（[ADR-0015](adr/0015-self-contained-plugins.md)）。
+依赖方向：`island → island-win, island-script → island-core`；`island` 和 `island-script` 共用 `island-http`；`island-preferences → island-win, island-core`。`island-win` 与 `island-script` 互不依赖。宿主独立构建和测试。插件及其原生模块使用公开契约，各自随包交付（[ADR-0015](adr/0015-self-contained-plugins.md)）。
 
 **接缝（seam）**：
 
@@ -184,7 +185,8 @@ core 的 Arbiter 按常驻胶囊分别决定锚点层与展开层。Dock 是未�
 
 ## NodeLane Island 插件与偏好
 
-- 托盘、紧凑菜单、宿主 Alert、快捷键和二次启动（含双击 `.island`）都向同一窗口投递打开目标。首次打开才启动同目录的 `island-preferences.exe`。六个一级页面、商店浮层与已安装插件详情共用 [GPUI 组件](design/preferences.md)；关窗退出偏好进程，宿主释放服务订阅、偏好会话和请求。
+- 托盘右键菜单在托盘线程直接显示，按消息重绘，不设动画定时器。高对比度或自绘弹窗创建失败时使用系统菜单。
+- 托盘、紧凑菜单、宿主 Alert、快捷键和二次启动（含双击 `.island`）都向同一窗口投递打开目标。首次打开才启动同目录的 `island-preferences.exe`。一级页面、商店浮层与已安装插件详情共用 [GPUI 组件](design/preferences.md)；关窗退出偏好进程，宿主释放服务订阅、偏好会话和请求。
 - 后台服务同时等待命令、诊断、选中插件的页面和预览事件。快照携带已处理的末条命令序号；托管 Settings 每键只保留最新的待确认值，避免旧快照覆盖连续编辑。诊断生产者只置位，列表只取摘要；选中详情才读取待保存的 Settings、查询凭据状态并格式化日志。页面和预览回包共享 `Arc<[Plugin]>`。仅在安装记录与加载状态完整且无错误时允许清理 Placement。离线 `@icon` 在服务线程复用 WIC 解码。
 - 全局渠道、全屏穿透计数及总览只纳入正在运行的插件（含告警）；离线治理保留在插件详情。可见卡片在原 VM 线程独立请求 `preview`，无需挂载插件偏好页。后台服务通过独立 Stage 与桌面 SDF 渲染并读回静态快照；手动试发另行请求并交给桌面 Arbiter。
 - 偏好窗口打开且静止时要求 0 新增绘制，单独计量官方 Windows 后端的垂直同步唤醒。关窗释放后端，桌面 Island 的空闲预算和零唤醒约束照常执行。

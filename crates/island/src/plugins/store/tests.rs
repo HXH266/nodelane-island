@@ -793,11 +793,11 @@ fn failed_lookups_keep_their_cache_and_do_not_block_other_updates() -> Result<()
             ),
             reply(502, ""),
             registration("2.0.0"),
-            reply(503, ""),
             reply(
                 200,
                 r#"{"items":[{"items":[{"catalogEntry":{"version":"0.1.0","listed":true,"published":"2026-12-15T08:00:00Z"}}]}]}"#,
             ),
+            reply(503, ""),
             catalog(url, 1),
             changes(),
             reply(404, ""),
