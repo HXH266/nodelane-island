@@ -638,7 +638,11 @@ variants!(
     Color { value, presets },
     Textarea { value, placeholder },
     TimePicker { value, placeholder },
-    FilePicker { value, placeholder }
+    FilePicker {
+        value,
+        placeholder,
+        directory
+    }
 );
 
 record!(PreviewResponse, views, accent);
@@ -670,6 +674,7 @@ record!(
     plugin_icon,
     minimal,
     background,
+    background_vertical,
     expanded
 );
 record!(Size, width, height);

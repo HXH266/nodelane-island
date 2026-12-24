@@ -153,11 +153,15 @@ struct FileTarget {
     binding: Binding,
     original: SharedString,
     shown: SharedString,
+    directory: bool,
 }
 
 impl FileTarget {
     fn accepts(&self, next: &Self) -> bool {
-        if self.binding.id != next.binding.id || self.shown != next.shown {
+        if self.binding.id != next.binding.id
+            || self.shown != next.shown
+            || self.directory != next.directory
+        {
             return false;
         }
         let (Source::Action(session, old), Source::Action(current, new)) =
@@ -192,7 +196,7 @@ impl FileButton {
         // GPUI 按钮默认阻止鼠标移焦，先结束原输入，再让对话框归还焦点给按钮。
         self.focus.focus(w, cx);
         self.open = true;
-        let selection = prompt_file(cx);
+        let selection = prompt_file(cx, target.directory);
         cx.spawn(async move |weak, cx| {
             let result = selection.await.transpose();
             let _ = weak.update(cx, |state, cx| {
@@ -380,12 +384,17 @@ impl Form<'_, '_> {
             PrefsInput::TimePicker { value, placeholder } => {
                 self.time_picker(b, label, text.unwrap_or(value), placeholder.as_deref())
             }
-            PrefsInput::FilePicker { value, placeholder } => self.file_picker(
+            PrefsInput::FilePicker {
+                value,
+                placeholder,
+                directory,
+            } => self.file_picker(
                 b,
                 label,
                 value,
                 text.map(String::as_str),
                 placeholder.as_deref(),
+                *directory,
             ),
             PrefsInput::Tags(items) => {
                 let values = match pending {
@@ -483,9 +492,10 @@ impl Form<'_, '_> {
         value: &str,
         pending: Option<&str>,
         hint: Option<&str>,
+        directory: bool,
     ) -> Control {
         let locked = self.locked();
-        let id = key((b.id, "file", locked));
+        let id = key((b.id, "file", directory, locked));
         let trigger = self
             .window
             .use_keyed_state(id, self.cx, |_, cx| FileButton::new(cx));
@@ -495,6 +505,7 @@ impl Form<'_, '_> {
             binding: b.clone(),
             original,
             shown: shown.clone(),
+            directory,
         };
         // 回执可能先于新快照的排版到达。由原按钮取走，排版完成后再核对焦点和当前绑定。
         if trigger.read(self.cx).reply.is_some()
@@ -522,8 +533,9 @@ impl Form<'_, '_> {
                 }
             });
         }
-        let pick = button(b.id, "选择文件")
-            .accessibility_label(format!("为“{label}”选择文件"))
+        let noun = if directory { "文件夹" } else { "文件" };
+        let pick = button(b.id, format!("选择{noun}"))
+            .accessibility_label(format!("为“{label}”选择{noun}"))
             .track_focus(&trigger.read(self.cx).focus)
             .disabled(locked)
             .when(!shown.is_empty(), |btn| btn.tooltip(shown.clone()))
@@ -539,7 +551,12 @@ impl Form<'_, '_> {
                 trigger.update(cx, |state, cx| state.pick(target.clone(), w, cx));
             }));
         let preview = if shown.is_empty() {
-            hint.unwrap_or("未选择文件").into()
+            hint.unwrap_or(if directory {
+                "未选择文件夹"
+            } else {
+                "未选择文件"
+            })
+            .into()
         } else {
             shown
         };
@@ -1124,10 +1141,13 @@ impl Form<'_, '_> {
     }
 }
 
-fn prompt_file(cx: &App) -> impl Future<Output = Result<Option<String>, &'static str>> + use<> {
+fn prompt_file(
+    cx: &App,
+    directory: bool,
+) -> impl Future<Output = Result<Option<String>, &'static str>> + use<> {
     let selection = cx.prompt_for_paths(PathPromptOptions {
-        files: true,
-        directories: false,
+        files: !directory,
+        directories: directory,
         multiple: false,
         prompt: None,
     });
@@ -1139,7 +1159,11 @@ fn prompt_file(cx: &App) -> impl Future<Output = Result<Option<String>, &'static
         };
         // Lua 路径必须原样传递，不能以替代字符悄悄指向另一个文件。
         let [path] = paths.as_slice() else {
-            return Err("请选择一个文件");
+            return Err(if directory {
+                "请选择一个文件夹"
+            } else {
+                "请选择一个文件"
+            });
         };
         let path = path
             .to_str()
@@ -1165,6 +1189,7 @@ mod tests {
             },
             original: original.into(),
             shown: shown.into(),
+            directory: false,
         };
         let trigger = cx.new(FileButton::new);
         let cx = cx.add_empty_window();
@@ -1208,6 +1233,9 @@ mod tests {
         assert!(!reply.accepts(&changed));
         changed.binding.source = Source::Action(2, ActionId::Inline(7));
         assert!(!reply.accepts(&changed));
+        let mut folder = target(3, 0, "a", "a");
+        folder.directory = true;
+        assert!(!reply.accepts(&folder));
     }
 
     #[test]
@@ -1230,16 +1258,23 @@ mod tests {
 
     #[gpui::test]
     async fn file_prompt_distinguishes_cancel_from_a_single_path(cx: &mut TestAppContext) {
-        let cancelled = cx.update(|cx| prompt_file(cx));
+        let cancelled = cx.update(|cx| prompt_file(cx, false));
         cx.simulate_path_prompt_response(|options| {
             assert!(options.files && !options.directories && !options.multiple);
             None
         });
         assert_eq!(cancelled.await, Ok(None));
 
-        let picked = cx.update(|cx| prompt_file(cx));
+        let picked = cx.update(|cx| prompt_file(cx, false));
         let path = r"C:\用户\a b.txt";
         cx.simulate_path_prompt_response(|_| Some(vec![path.into()]));
         assert_eq!(picked.await, Ok(Some(path.to_owned())));
+
+        let folder = cx.update(|cx| prompt_file(cx, true));
+        cx.simulate_path_prompt_response(|options| {
+            assert!(!options.files && options.directories && !options.multiple);
+            Some(vec![r"C:\用户\项目 文件夹".into()])
+        });
+        assert_eq!(folder.await, Ok(Some(r"C:\用户\项目 文件夹".into())));
     }
 }

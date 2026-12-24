@@ -132,7 +132,11 @@ pub(super) fn parse(kind: &str, t: &Table) -> Result<PrefsInput> {
                 .transpose()?;
             match kind {
                 "textarea" => PrefsInput::Textarea { value, placeholder },
-                "file_picker" => PrefsInput::FilePicker { value, placeholder },
+                "file_picker" => PrefsInput::FilePicker {
+                    value,
+                    placeholder,
+                    directory: flag(t, "directory")?.unwrap_or(false),
+                },
                 _ if valid_time(&value) => PrefsInput::TimePicker { value, placeholder },
                 _ => {
                     return Err(Error::runtime(
@@ -228,9 +232,16 @@ mod tests {
         );
         t.raw_set("value", r"C:\用户\a b.txt")?;
         assert!(
-            matches!(parse("file_picker", &t)?, PrefsInput::FilePicker { value, .. }
+            matches!(parse("file_picker", &t)?, PrefsInput::FilePicker { value, directory: false, .. }
                 if value == r"C:\用户\a b.txt")
         );
+        t.raw_set("directory", true)?;
+        assert!(
+            matches!(parse("file_picker", &t)?, PrefsInput::FilePicker { value, directory: true, .. }
+                if value == r"C:\用户\a b.txt")
+        );
+        t.raw_set("directory", "yes")?;
+        assert!(parse("file_picker", &t).is_err());
         for value in ["00:00", "09:05", "23:59"] {
             t.raw_set("value", value)?;
             assert!(

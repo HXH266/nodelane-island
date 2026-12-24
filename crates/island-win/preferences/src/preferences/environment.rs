@@ -15,6 +15,53 @@ use island_core::{
 };
 use std::sync::{Arc, LazyLock};
 
+mod home_icon {
+    macro_rules! outline {
+        ($path:literal) => {
+            concat!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d=""#, $path, r#""/></svg>"#).as_bytes()
+        };
+    }
+    pub const MONITOR: &[u8] =
+        outline!("M5 4h14q3 0 3 3v8q0 2-3 2H5q-3 0-3-2V7q0-3 3-3ZM12 17v4m-4 0h8");
+    pub const SCALE: &[u8] = outline!("M4 20 20 4M14 4h6v6M4 14v6h6");
+    pub const COMPACT: &[u8] = outline!("M2 12h7m-4-4 4 4-4 4m17-4h-7m4-4-4 4 4 4");
+    pub const HOVER: &[u8] = outline!("M8 8l13 6-6 1-2 6ZM3 3l2 2m4-3v2M2 9h2m9-4 2-2");
+    pub const MOTION: &[u8] = outline!("M8 6h13M4 12h14M2 18h12");
+    pub const HIDE: &[u8] = outline!("M6 17a5 5 0 0 1 1-10h10a5 5 0 0 1 1 10M9 17h1m4 0h1");
+    pub const FULL: &[u8] = outline!("M3 9V4h5m8 0h5v5m0 6v5h-5m-8 0H3v-5");
+    pub const MAX: &[u8] = outline!(
+        "M8 9V5q0-2 2-2h10q2 0 2 2v8q0 2-2 2h-4M4 9h10q2 0 2 2v8q0 2-2 2H4q-2 0-2-2v-8q0-2 2-2Z"
+    );
+    pub const CAPTURE: &[u8] =
+        outline!("M2 22 22 2M3 17q-1 0-1-2V8q0-2 2-2h10M8 18h6q2 0 2-2v-5l6-4v10l-6-4");
+    pub const POWER: &[u8] = outline!("M12 2v10M6.5 5.5a9 9 0 1 0 11 0");
+}
+
+fn home_setting(
+    c: Colors,
+    image: &'static [u8],
+    label: &'static str,
+    description: Option<&str>,
+    control: impl IntoElement,
+) -> Div {
+    let size = typography::BODY_LINE;
+    let title = row()
+        .gap(space::MD)
+        .child(
+            svg()
+                .data(image)
+                .size(size)
+                .flex_shrink_0()
+                .text_color(c.accent),
+        )
+        .child(div().min_w_0().child(label));
+    setting_row(
+        title,
+        description.map(|d| caption(c, d.to_owned()).pl(size + space::MD)),
+        control,
+    )
+}
+
 pub(super) const AUTO_HIDE_HINT: &str =
     "适用于停靠区和贴边胶囊。在黑条上停稳 0.2 秒即可恢复。提醒时不隐藏。";
 
@@ -96,9 +143,9 @@ fn dock_position(
         .use_keyed_state("dock-focus", cx, |_, cx| options.map(|_| cx.focus_handle()))
         .read(cx)
         .clone();
-    let (label, marker) = match position {
-        TaskbarLeft => ("任务栏左侧".to_owned(), Some(0.)),
-        TaskbarRight => ("任务栏右侧".to_owned(), Some(1.)),
+    let (label, marker, taskbar) = match position {
+        TaskbarLeft => ("任务栏左侧".to_owned(), None, Some(false)),
+        TaskbarRight => ("任务栏右侧".to_owned(), None, Some(true)),
         Custom { edge, offset } => {
             use island_core::DockEdge::*;
             let side = match edge {
@@ -110,10 +157,12 @@ fn dock_position(
             (
                 format!("{side} · {}%", (offset + 50) / 100),
                 Some(f32::from(offset) / 10000.),
+                None,
             )
         }
         _ => (
             options[selected_index(&options, position)].1.to_owned(),
+            None,
             None,
         ),
     };
@@ -165,36 +214,11 @@ fn dock_position(
     pills.insert(4, div().into_any_element());
     let screen = RadioGroup::new("dock-position")
         .aria_label(format!("停靠区位置，{label}"))
-        .relative()
         .grid()
         .grid_cols(3)
-        .w(control::DOCK_SCREEN)
+        .w_full()
         .p(space::XXS)
-        .rounded(radius::CARD)
-        .bg(c.stage)
-        .border(stroke::LINE)
-        .border_color(c.secondary)
-        .children(pills)
-        .when_some(marker, |screen, t| {
-            use island_core::DockEdge::*;
-            let edge = position.edge();
-            let along = |span: Pixels| {
-                (span * t - control::DOCK_PILL.width / 2.)
-                    .clamp(space::XXS, span - control::DOCK_PILL.width - space::XXS)
-            };
-            let marker = pill(edge.vertical(), true).absolute();
-            let marker = if edge.vertical() {
-                marker.top(along(px(80.) + space::XXS * 2.))
-            } else {
-                marker.left(along(control::DOCK_SCREEN))
-            };
-            screen.child(match edge {
-                Top => marker.top(space::XS),
-                Bottom => marker.bottom(space::XS),
-                Left => marker.left(space::XS),
-                Right => marker.right(space::XS),
-            })
-        });
+        .children(pills);
     // 单选组默认按一维顺序切换；方向键在示意图中按行列移动，边缘不跨行。
     let screen = screen.capture_key_down(cx.listener(move |p, e: &KeyDownEvent, w, cx| {
         if locked || e.keystroke.modifiers.modified() {
@@ -218,6 +242,69 @@ fn dock_position(
         }
     }));
     let stand = |width, height| div().w(width).h(height).rounded_full().bg(c.secondary);
+    // 屏幕底部的任务栏条：停靠任务栏时标记落在条内，否则用中性圆点示意。
+    let mark = |size: Pixels| {
+        div()
+            .size(size)
+            .rounded_full()
+            .bg(c.secondary.opacity(0.45))
+    };
+    let tray = row()
+        .gap(space::XXS)
+        .child(mark(px(3.)))
+        .child(mark(px(3.)));
+    let taskbar = div()
+        .relative()
+        .w_full()
+        .h(control::DOCK_TASKBAR)
+        .flex()
+        .items_center()
+        .justify_between()
+        .px(space::XS)
+        .border_t(stroke::LINE)
+        .border_color(c.line)
+        .bg(c.section)
+        .when(taskbar.is_none(), |bar| bar.child(mark(px(5.))).child(tray))
+        .when_some(taskbar, |bar, right| {
+            let marker = pill(false, true)
+                .absolute()
+                .top((control::DOCK_TASKBAR - control::DOCK_PILL.height) / 2.);
+            if right {
+                bar.child(marker.right(space::XS))
+            } else {
+                bar.child(marker.left(space::XS))
+            }
+        });
+    let frame = div()
+        .relative()
+        .w(control::DOCK_SCREEN)
+        .rounded(radius::CARD)
+        .bg(c.stage)
+        .border(stroke::LINE)
+        .border_color(c.secondary)
+        .overflow_hidden()
+        .child(screen)
+        .child(taskbar)
+        .when_some(marker, |frame, t| {
+            use island_core::DockEdge::*;
+            let edge = position.edge();
+            let along = |span: Pixels| {
+                (span * t - control::DOCK_PILL.width / 2.)
+                    .clamp(space::XXS, span - control::DOCK_PILL.width - space::XXS)
+            };
+            let marker = pill(edge.vertical(), true).absolute();
+            let marker = if edge.vertical() {
+                marker.top(along(px(80.) + space::XXS * 2.))
+            } else {
+                marker.left(along(control::DOCK_SCREEN))
+            };
+            frame.child(match edge {
+                Top => marker.top(space::XS),
+                Bottom => marker.bottom(control::DOCK_TASKBAR + space::XS),
+                Left => marker.left(space::XS),
+                Right => marker.right(space::XS),
+            })
+        });
     focus_target(column())
         .items_center()
         .gap(space::SM)
@@ -226,7 +313,7 @@ fn dock_position(
             column()
                 .gap_0()
                 .items_center()
-                .child(screen)
+                .child(frame)
                 .child(stand(space::XS, space::XS))
                 .child(stand(control::HEIGHT, stroke::STRONG)),
         )
@@ -518,14 +605,16 @@ impl Panel {
         let c = self.colors;
         let policy = &self.snapshot.environment.hide_policy;
         let locked = self.snapshot.config_error.is_some();
-        let (label, hint, enabled, apps) = match mode {
+        let (image, label, hint, enabled, apps) = match mode {
             WindowMode::Fullscreen => (
+                home_icon::FULL,
                 "全屏时隐藏",
                 "白名单应用全屏时，岛照常显示。",
                 policy.fullscreen,
                 &policy.fullscreen_allowlist,
             ),
             WindowMode::Maximized => (
+                home_icon::MAX,
                 "最大化时隐藏",
                 "非白名单应用最大化时，工作区内的停靠区缩成小黑条，悬停即可恢复。任务栏内照常显示。",
                 policy.maximized,
@@ -547,7 +636,7 @@ impl Panel {
         let controls = row().gap(space::LG).child(add).child(switch);
         column()
             .gap_0()
-            .child(setting(c, label, Some(hint), controls))
+            .child(home_setting(c, image, label, Some(hint), controls))
             .when(!apps.is_empty(), |d| {
                 let tags = apps.iter().map(|name| {
                     let name = name.clone();
@@ -749,8 +838,14 @@ impl Panel {
                 cx.listener(move |p, &value, _, cx| p.send(command(value), cx)),
             )
         };
-        let switch = |label, description, checked, command| {
-            setting(c, label, description, control(label, checked, command))
+        let switch = |image, label, description, checked, command| {
+            home_setting(
+                c,
+                image,
+                label,
+                description,
+                control(label, checked, command),
+            )
         };
         let monitor = policy(
             "显示器",
@@ -815,12 +910,13 @@ impl Panel {
         let display = group(c)
             .justify_center()
             .when(split, |d| d.flex_1())
-            .child(setting(c, "显示器", None, monitor))
+            .child(home_setting(c, home_icon::MONITOR, "显示器", None, monitor))
             .child(setting_divider(c))
-            .child(setting(c, "灵动岛大小", None, scale))
+            .child(home_setting(c, home_icon::SCALE, "灵动岛大小", None, scale))
             .child(setting_divider(c))
-            .child(setting(
+            .child(home_setting(
                 c,
+                home_icon::COMPACT,
                 "自动精简",
                 Some("空间不足时简化次要内容。"),
                 threshold,
@@ -834,14 +930,16 @@ impl Panel {
 
         let behavior = group(c)
             .child(switch(
+                home_icon::HOVER,
                 "悬停展开",
                 Some("停留 0.3 秒后展开，单击可立即展开。"),
                 env.expand_on_hover,
                 Command::ExpandOnHover,
             ))
             .child(setting_divider(c))
-            .child(setting(
+            .child(home_setting(
                 c,
+                home_icon::MOTION,
                 "减少动画",
                 Some(&format!("系统动画：{system} · 当前：{effective}")),
                 row()
@@ -863,8 +961,9 @@ impl Panel {
         );
         let auto_hide = "自动隐藏停靠区";
         let hiding = group(c)
-            .child(setting(
+            .child(home_setting(
                 c,
+                home_icon::HIDE,
                 auto_hide,
                 Some(AUTO_HIDE_HINT),
                 row().gap(space::LG).child(delay).child(control(
@@ -879,6 +978,7 @@ impl Panel {
             .child(self.window_hide(WindowMode::Maximized, cx))
             .child(setting_divider(c))
             .child(switch(
+                home_icon::CAPTURE,
                 "截图和录屏时隐藏",
                 None,
                 env.hide_policy.screenshot,
@@ -886,6 +986,7 @@ impl Panel {
             ));
 
         let startup = group(c).child(switch(
+            home_icon::POWER,
             "登录时启动",
             None,
             env.autostart,

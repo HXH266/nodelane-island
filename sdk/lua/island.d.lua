@@ -91,6 +91,7 @@
 ---@field compact? { leading?: IslandView, trailing?: IslandView, vertical?: IslandView } # vertical 为侧边正向单视图，缺省回退 minimal、插件图标。
 ---@field minimal? IslandView
 ---@field background? IslandView # 宿主 0.4.10 起。胶囊主体背景，铺满该 Activity 所在胶囊的实时轮廓；接受画布、图像或一层 zstack，多单元胶囊取首个提供者。
+---@field background_vertical? IslandView # 窄胶囊（侧边竖排、Minimal）专用主体背景，规则同 background；缺省回退 background。
 ---@field expanded? { size?: IslandExpandedTier|IslandSlotSize, header_height?: number, leading?: IslandView, trailing?: IslandView, center?: IslandView, bottom?: IslandView, background?: IslandView } # "xl" 和尺寸表仅限 Activity 和 Transient。0.4.12 起 M/L/XL 可设顶行高度 header_height（DIP），0 时仅显示 bottom。0.3.0 起 background 接受画布或单层 zstack，0.4.7 起也支持图像。
 
 ---@class IslandReadoutSpec
@@ -429,6 +430,7 @@
 ---@class IslandTransientRootViews
 ---@field compact? { leading?: IslandView, trailing?: IslandView }
 ---@field background? IslandView # 宿主 0.4.10 起。仅用于收起胶囊的主体背景。
+---@field background_vertical? IslandView # 窄胶囊（侧边竖排、Minimal）专用主体背景；缺省回退 background。
 ---@field expanded {root: IslandView, size?: IslandTransientSize} # 单根 View 独占展开体，与固定 Slot 和 expanded.background 互斥。
 
 ---@alias IslandTransientViews IslandViews|IslandTransientRootViews
@@ -723,7 +725,7 @@
 ---@field text fun(spec: {id?: string, visible?: boolean, disabled?: boolean, font?: string, font_size?: number, selectable?: boolean, value: string, placeholder?: string, validation_error?: string, label?: string, on_change?: IslandActionId}): IslandPrefsNode # 省略 on_change 时只显示原文；提供后可展开编辑。selectable 控制展示文字。
 ---@field textarea fun(spec: {id?: string, visible?: boolean, disabled?: boolean, font?: string, font_size?: number, selectable?: boolean, value: string, label?: string, placeholder?: string, on_change: IslandActionId}): IslandPrefsNode # Enter 换行，失焦提交。
 ---@field time_picker fun(spec: {id?: string, visible?: boolean, disabled?: boolean, font?: string, font_size?: number, selectable?: boolean, value: string, label?: string, placeholder?: string, on_change: IslandActionId}): IslandPrefsNode # 24 小时制 HH:MM，空串表示未选择。
----@field file_picker fun(spec: {id?: string, visible?: boolean, disabled?: boolean, font?: string, font_size?: number, selectable?: boolean, value: string, label?: string, placeholder?: string, on_change: IslandActionId}): IslandPrefsNode # 选择单个文件后返回路径。同一命名字段可跨失焦重建；取消、曾隐藏或禁用、切换草稿或路径被外部修改后不写入。
+---@field file_picker fun(spec: {id?: string, visible?: boolean, disabled?: boolean, font?: string, font_size?: number, selectable?: boolean, value: string, label?: string, placeholder?: string, directory?: boolean, on_change: IslandActionId}): IslandPrefsNode # 选择单个文件（directory = true 时为文件夹）后返回路径。同一命名字段可跨失焦重建；取消、曾隐藏或禁用、切换草稿或路径被外部修改后不写入。
 ---@field tags fun(spec: {id?: string, visible?: boolean, disabled?: boolean, font?: string, font_size?: number, selectable?: boolean, value: (string|number)[], label?: string, on_change: IslandActionId}): IslandPrefsNode
 ---@field color fun(spec: {id?: string, visible?: boolean, disabled?: boolean, font?: string, font_size?: number, selectable?: boolean, value: string, presets?: string[], label?: string, on_change: IslandActionId}): IslandPrefsNode
 

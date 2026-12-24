@@ -14,7 +14,7 @@
 - **颜色**以黑底为基础。强调色标识对象或主动作，绿色勾表示成功，关闭用 `Dismiss`。用文字或符号说明状态，单靠颜色难以区分。
 - **自绘图形**使用[画布指令](../plugin-api/views/canvas.md)。圆弧外缘和贝塞尔曲线转折处给描边留出半个线宽。局部裁剪不改变画布原点。
 - **全幅背景**使用 [`expanded.background`](../plugin-api/views/canvas.md#全幅背景)。由下至上放置静态底图、可循环滚动的图层和局部压暗层。文字和操作留在原 Slot，动效过程中和静止时都应清晰可辨。
-- **主体背景**使用顶层 `background`，铺满该 Activity 所在的收起胶囊，规则同全幅背景。与 `expanded.background` 独立，可复用同一组画布；胶囊内同样放置压暗层，保证任何滚动相位下文字、图标和悬停浅底可辨。
+- **主体背景**使用顶层 `background`（窄胶囊优先 `background_vertical`，缺省回退 `background`），铺满该 Activity 所在的收起胶囊，规则同全幅背景。与 `expanded.background` 独立，可复用同一组画布；胶囊内同样放置压暗层，保证任何滚动相位下文字、图标和悬停浅底可辨。
 - **滚动正文**使用 [`ui.scroll_text`](../plugin-api/views/content.md#滚动正文)。把标题和切换操作留在顶行。为同一内容的两个版本分别指定稳定 Key，切换后可回到各自的阅读位置。
 
 ## 操作与反馈

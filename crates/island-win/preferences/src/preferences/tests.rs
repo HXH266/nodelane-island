@@ -1736,11 +1736,11 @@ fn environment() {
     }
     keypress(&prefs, "enter");
     assert!(matches!(next(), Ok(Command::MinimalThreshold(t)) if t.percent() == Some(30)));
-    click(&prefs, 1030., 563.);
+    click(&prefs, 1030., 577.);
     assert!(matches!(next(), Ok(Command::ExpandOnHover(true))));
     shot(&prefs, "environment-hover");
     drive(&prefs, |p, _, cx| {
-        p.scroll.set_offset(point(px(0.), px(-354.)));
+        p.scroll.set_offset(point(px(0.), px(-368.)));
         cx.notify();
     });
     settle(&prefs);
