@@ -45,6 +45,7 @@ end
 ---@field step? number
 ---@field unit? string
 ---@field presets? string[]
+---@field directory? boolean|fun(values:table):boolean # 仅 file_picker：选择文件夹
 ---@class IslandField: IslandFieldOptions
 ---@field key string
 ---@field kind string
@@ -174,6 +175,11 @@ local function inputs(ui, model, change)
         input.min, input.max, input.step, input.unit = spec.min, spec.max, spec.step, spec.unit
         input.presets = spec.presets
         if spec.kind == "text" then input.validation_error = problem end
+        if spec.kind == "file_picker" then
+          local directory = spec.directory
+          if type(directory) == "function" then directory = directory(model.values) end
+          input.directory = not not directory
+        end
       end
       local kind = source and spec.kind == "select" and "search_select" or spec.kind
       if kind == "range_pair" then

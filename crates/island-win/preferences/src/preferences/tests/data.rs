@@ -198,6 +198,7 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
                         field: PrefsInput::FilePicker {
                             value: r"C:\Users\Island\Music\Focus\Sounds\专注计划\轻柔钢琴\结束提示音.wav".into(),
                             placeholder: None,
+                            directory: false,
                         },
                         on_change: ActionId::Named("sound".into()),
                     });

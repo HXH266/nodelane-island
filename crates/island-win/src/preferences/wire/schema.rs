@@ -640,7 +640,11 @@ variants!(
     Color { value, presets },
     Textarea { value, placeholder },
     TimePicker { value, placeholder },
-    FilePicker { value, placeholder }
+    FilePicker {
+        value,
+        placeholder,
+        directory
+    }
 );
 
 record!(PreviewResponse, views, accent);
