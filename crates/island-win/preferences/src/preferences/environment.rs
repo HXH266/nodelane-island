@@ -96,9 +96,9 @@ fn dock_position(
         .use_keyed_state("dock-focus", cx, |_, cx| options.map(|_| cx.focus_handle()))
         .read(cx)
         .clone();
-    let (label, marker) = match position {
-        TaskbarLeft => ("任务栏左侧".to_owned(), Some(0.)),
-        TaskbarRight => ("任务栏右侧".to_owned(), Some(1.)),
+    let (label, marker, taskbar) = match position {
+        TaskbarLeft => ("任务栏左侧".to_owned(), None, Some(false)),
+        TaskbarRight => ("任务栏右侧".to_owned(), None, Some(true)),
         Custom { edge, offset } => {
             use island_core::DockEdge::*;
             let side = match edge {
@@ -110,10 +110,12 @@ fn dock_position(
             (
                 format!("{side} · {}%", (offset + 50) / 100),
                 Some(f32::from(offset) / 10000.),
+                None,
             )
         }
         _ => (
             options[selected_index(&options, position)].1.to_owned(),
+            None,
             None,
         ),
     };
@@ -165,36 +167,11 @@ fn dock_position(
     pills.insert(4, div().into_any_element());
     let screen = RadioGroup::new("dock-position")
         .aria_label(format!("停靠区位置，{label}"))
-        .relative()
         .grid()
         .grid_cols(3)
-        .w(control::DOCK_SCREEN)
+        .w_full()
         .p(space::XXS)
-        .rounded(radius::CARD)
-        .bg(c.stage)
-        .border(stroke::LINE)
-        .border_color(c.secondary)
-        .children(pills)
-        .when_some(marker, |screen, t| {
-            use island_core::DockEdge::*;
-            let edge = position.edge();
-            let along = |span: Pixels| {
-                (span * t - control::DOCK_PILL.width / 2.)
-                    .clamp(space::XXS, span - control::DOCK_PILL.width - space::XXS)
-            };
-            let marker = pill(edge.vertical(), true).absolute();
-            let marker = if edge.vertical() {
-                marker.top(along(px(80.) + space::XXS * 2.))
-            } else {
-                marker.left(along(control::DOCK_SCREEN))
-            };
-            screen.child(match edge {
-                Top => marker.top(space::XS),
-                Bottom => marker.bottom(space::XS),
-                Left => marker.left(space::XS),
-                Right => marker.right(space::XS),
-            })
-        });
+        .children(pills);
     // 单选组默认按一维顺序切换；方向键在示意图中按行列移动，边缘不跨行。
     let screen = screen.capture_key_down(cx.listener(move |p, e: &KeyDownEvent, w, cx| {
         if locked || e.keystroke.modifiers.modified() {
@@ -218,6 +195,69 @@ fn dock_position(
         }
     }));
     let stand = |width, height| div().w(width).h(height).rounded_full().bg(c.secondary);
+    // 屏幕底部的任务栏条：停靠任务栏时标记落在条内，否则用中性圆点示意。
+    let mark = |size: Pixels| {
+        div()
+            .size(size)
+            .rounded_full()
+            .bg(c.secondary.opacity(0.45))
+    };
+    let tray = row()
+        .gap(space::XXS)
+        .child(mark(px(3.)))
+        .child(mark(px(3.)));
+    let taskbar = div()
+        .relative()
+        .w_full()
+        .h(control::DOCK_TASKBAR)
+        .flex()
+        .items_center()
+        .justify_between()
+        .px(space::XS)
+        .border_t(stroke::LINE)
+        .border_color(c.line)
+        .bg(c.section)
+        .when(taskbar.is_none(), |bar| bar.child(mark(px(5.))).child(tray))
+        .when_some(taskbar, |bar, right| {
+            let marker = pill(false, true)
+                .absolute()
+                .top((control::DOCK_TASKBAR - control::DOCK_PILL.height) / 2.);
+            if right {
+                bar.child(marker.right(space::XS))
+            } else {
+                bar.child(marker.left(space::XS))
+            }
+        });
+    let frame = div()
+        .relative()
+        .w(control::DOCK_SCREEN)
+        .rounded(radius::CARD)
+        .bg(c.stage)
+        .border(stroke::LINE)
+        .border_color(c.secondary)
+        .overflow_hidden()
+        .child(screen)
+        .child(taskbar)
+        .when_some(marker, |frame, t| {
+            use island_core::DockEdge::*;
+            let edge = position.edge();
+            let along = |span: Pixels| {
+                (span * t - control::DOCK_PILL.width / 2.)
+                    .clamp(space::XXS, span - control::DOCK_PILL.width - space::XXS)
+            };
+            let marker = pill(edge.vertical(), true).absolute();
+            let marker = if edge.vertical() {
+                marker.top(along(px(80.) + space::XXS * 2.))
+            } else {
+                marker.left(along(control::DOCK_SCREEN))
+            };
+            frame.child(match edge {
+                Top => marker.top(space::XS),
+                Bottom => marker.bottom(control::DOCK_TASKBAR + space::XS),
+                Left => marker.left(space::XS),
+                Right => marker.right(space::XS),
+            })
+        });
     focus_target(column())
         .items_center()
         .gap(space::SM)
@@ -226,7 +266,7 @@ fn dock_position(
             column()
                 .gap_0()
                 .items_center()
-                .child(screen)
+                .child(frame)
                 .child(stand(space::XS, space::XS))
                 .child(stand(control::HEIGHT, stroke::STRONG)),
         )

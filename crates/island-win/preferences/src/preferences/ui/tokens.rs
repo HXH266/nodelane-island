@@ -102,6 +102,7 @@ pub mod control {
     pub const COMBO_X: Pixels = px(11.);
     pub const DOCK_SCREEN: Pixels = px(136.);
     pub const DOCK_PILL: Size<Pixels> = size(px(26.), px(8.));
+    pub const DOCK_TASKBAR: Pixels = px(14.);
     pub const SWITCH: Size<Pixels> = size(px(40.), px(20.));
     pub const THUMB_REST: Pixels = px(3.);
     pub const THUMB_HOVER: Pixels = px(2.);
