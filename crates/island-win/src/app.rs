@@ -701,6 +701,11 @@ impl App {
                         self.open_activity(id, false, now);
                     }
                 }
+                Message::Input(Input::ExpandActivity(id, serial, lifetime)) => {
+                    if lifetime.active() && self.stage.take_expansion(serial) {
+                        self.open_activity(id, false, now);
+                    }
+                }
                 Message::Input(Input::Command(HostCommand::Transient(snapshot))) => {
                     self.publish_transient(snapshot, now);
                 }
@@ -765,7 +770,9 @@ impl App {
                 matches!(
                     m,
                     Message::Input(
-                        Input::Command(HostCommand::Transient(_)) | Input::ExpandCommand(..)
+                        Input::Command(HostCommand::Transient(_))
+                            | Input::ExpandCommand(..)
+                            | Input::ExpandActivity(..)
                     )
                 )
             })

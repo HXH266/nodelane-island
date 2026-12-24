@@ -35,6 +35,20 @@ act:set { pct = 19 }
 - `on_demand` 下，`active = true` 自动参与 Dock 排序，不会自动展开，也不随临时单元归还。转为 `false` 后恢复按需唤出；若用户正展开该项，先保留为临时单元，按[原规则归还](../design/visual-and-motion.md#31-dock-按需唤出与更多)。`always`、`off`、Hidden 和已脱离的位置仍优先。
 - `island.on("presentation", function(id, p) ... end)` 在呈现改变时收到 `compact`、`minimal`、`expanded` 或 `nil`（不可见）。不同胶囊内的 Activity 可同时为 `expanded`，请按 `id` 记录。各胶囊的[更多](../design/visual-and-motion.md#31-dock-按需唤出与更多)中可见的行也会收到 `compact`。热重载接管时新代会收到当前呈现。
 
+### 展开已有活动
+
+声明 `@min_host 0.4.13`，保留 `@api 1`。在岛上控件操作、提醒 `on_click` 或快捷命令的同步回调中调用 `island.expand(act)`，原地展开本插件正在发布的 Activity，已展开时保持展开。先给出可读的首帧，网络回调只更新内容。
+
+```lua
+local function read()
+  act:set { page = "detail" }
+  island.expand(act)
+end
+-- 提醒本体用 on_click = read，行按钮用 ui.button(child, read)。
+```
+
+与 `ctx:expand`、直接展开临时岛共用一次机会。重复请求、传入失效句柄或在计时器、HTTP、`on_end` 等回调中调用会报错。回调报错、目标结束或被同 ID 替换、用户已执行其他操作时取消请求。显示仍遵守渠道、隐藏和强提醒规则。
+
 ## Alert
 
 ```lua

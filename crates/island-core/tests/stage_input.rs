@@ -996,6 +996,45 @@ fn a_monitor_disconnect_ends_capture_in_the_original_coordinate_system() {
 }
 
 #[test]
+fn activated_banner_hands_its_outline_to_the_activity_without_collapsing() {
+    use island_core::activity::ExpandedSize;
+    let mut h = Host::new(false);
+    let mut activity = snapshot("main", 1);
+    h.upsert(activity.clone());
+    let mut banner = AlertSnapshot::new(id("banner"), activity.views.clone());
+    banner.clickable = true;
+    banner.views.expanded.size = ExpandedSize::L;
+    h.input(Input::Command(HostCommand::Alert(Box::new(banner))));
+    h.ticks(180);
+    let card = h.blob(&CARD).contour;
+    h.click(card.center);
+    let serial = h
+        .stage
+        .drain_events()
+        .find_map(|event| match event {
+            StageEvent::AlertEnded(_, _, AlertEndReason::Activated(serial)) => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+    // 模拟回调跨过几帧，先送正文快照，再核销本次点击。
+    h.ticks(5);
+    activity.views.expanded.size = ExpandedSize::Xl;
+    activity.views.expanded.center = Some(View::text("正文", TextStyle::Title));
+    h.upsert(activity);
+    assert!(h.stage.take_expansion(serial));
+    h.input(Input::OpenActivity(id("main"), false));
+    for _ in 0..180 {
+        let b = h.blob(&CARD);
+        assert!(b.contour.blob.width >= card.blob.width - 0.1);
+        assert!(b.contour.blob.height >= card.blob.height - 0.1);
+        near(b.opacity, 1.);
+        h.tick();
+    }
+    near(h.blob(&CARD).contour.blob.height, 260.);
+    assert_eq!(h.ticks(144), 0);
+}
+
+#[test]
 fn alert_and_expanded_anchor_cannot_be_dragged_and_clicking_a_banner_button_ends_it() {
     let mut h = Host::new(false);
     h.input(with_peek(PluginPolicy::default()));

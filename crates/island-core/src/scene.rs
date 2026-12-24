@@ -462,12 +462,14 @@ impl Body {
         } else {
             self.position
         };
-        let mut clipped = false;
+        // 轮廓等待交接或仍在遮盖旧内容时，同步暂停退场淡出。
+        let mut retire_dt = 0.;
         if self.wait_shape.is_none_or(|at| at <= now) {
             let shape_dt = self
                 .wait_shape
                 .take()
                 .map_or(dt, |at| dt.min(now.saturating_sub(at).as_secs_f32()));
+            retire_dt = shape_dt;
             let source = fading_ink.map(|ink| {
                 (
                     ink,
@@ -484,7 +486,7 @@ impl Body {
                 // Keep the last covering contour until the stationary source fades.
                 self.geom = geom;
                 self.exponent = exponent;
-                clipped = true;
+                retire_dt = 0.;
             }
         }
         let micro = if reduced {
@@ -546,8 +548,8 @@ impl Body {
             Limits::NORMALIZED,
         );
         self.opacity.advance(
-            if clipped && self.presence == Presence::Retiring {
-                0.
+            if self.presence == Presence::Retiring {
+                retire_dt
             } else {
                 dt
             },

@@ -187,6 +187,8 @@ pub enum Input {
     Commands(Arc<str>, u64, Arc<crate::hotkey::CommandTargets>),
     /// 操作回调申请展开；窗口线程核对代次、触发序号和发布身份。
     ExpandCommand(ActivityId, u64, u64, PublicationLifetime),
+    /// 岛上操作没有快捷键授权，仍须核销操作序号和发布身份。
+    ExpandActivity(ActivityId, u64, PublicationLifetime),
     /// 自动入口切换展开状态，插件操作只展开；两者都不启动键盘导航。
     OpenActivity(ActivityId, bool),
     Viewport(Viewport),
@@ -929,7 +931,8 @@ impl<M: TextMeasurer> Stage<M> {
             | Input::Scale(_)
             | Input::Hotkeys(_)
             | Input::Commands(..)
-            | Input::ExpandCommand(..) => {}
+            | Input::ExpandCommand(..)
+            | Input::ExpandActivity(..) => {}
             Input::AvoidCloseButtons(enabled) => self.avoid_close_buttons = enabled,
             Input::CloseButtons(buttons) => self.avoidance.observe(buttons),
             Input::Viewport(viewport) => {

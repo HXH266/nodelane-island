@@ -627,7 +627,7 @@ impl<M: TextMeasurer> Stage<M> {
         let shape = if flight == Some(Flight::Restoring) {
             Preset::MORPH_ELASTIC
         } else if expanded || target.id.more() {
-            if !existed || b.presence == Presence::Retiring {
+            if !existed || b.presence == Presence::Retiring && b.wait_shape.is_none() {
                 Preset::MORPH_EXPAND
             } else {
                 Preset::MORPH_RETARGET
@@ -767,6 +767,14 @@ impl<M: TextMeasurer> Stage<M> {
                     b.shape = Preset::MORPH_COLLAPSE;
                 }
                 BlobId::Expanded(a) => {
+                    // 点击提醒后旧内容先淡出。沿用换主的 40 ms 入场间隔，让同锚点的新内容直接接管轮廓。
+                    if new_exit
+                        && !self.reduced
+                        && self.interaction_anchor == Some(a)
+                        && matches!(b.owner, Some(Owner::Alert(_)))
+                    {
+                        b.wait_shape = Some(self.now.saturating_add(Duration::from_millis(40)));
+                    }
                     if let Some(anchor) = targets.iter().find(|t| t.id == BlobId::Anchor(a)) {
                         let origin = anchor
                             .segments

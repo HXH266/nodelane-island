@@ -151,6 +151,52 @@ fn documented_counter_runs_in_the_background_and_expands_only_on_reset() {
 }
 
 #[test]
+fn alert_activation_expands_the_updated_activity_only_after_a_successful_callback() {
+    use island_core::activity::AlertEndReason;
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    write_entry(
+        &root.0.join("config/plugins"),
+        "t.lua",
+        "t",
+        r#"
+        local text = island.ui.text("提醒")
+        local view = {compact={leading=text}, expanded={center=text}}
+        local act = island.activity {view=function() return view end}
+        assert(not pcall(island.expand, act))
+        for i = 1, 3 do
+            island.alert {id=tostring(i), view=view, on_click=function()
+                act:set {page=i}
+                island.expand(act)
+                assert(not pcall(island.expand, act))
+                assert(not pcall(island.transient, {initial="expanded", view=view}))
+                if i == 1 then error("abort expansion") end
+                if i == 2 then act = island.activity {} end
+            end, on_end=function() assert(not pcall(island.expand, act)) end}
+        end
+        "#,
+    );
+    let rt = Runtime::open(&root.0);
+    let alerts =
+        rt.until(|i| matches!(i, Input::Command(HostCommand::Alert(a)) if &*a.id.id == "3"));
+    for i in alerts {
+        if let Input::Command(HostCommand::Alert(a)) = i {
+            let serial = a.id.id.parse().unwrap();
+            assert!(rt.routes.route(StageEvent::AlertEnded(
+                a.id,
+                a.revision,
+                AlertEndReason::Activated(serial)
+            )));
+        }
+    }
+    let seen = rt.until(|i| matches!(i, Input::ExpandActivity(..)));
+    assert!(
+        matches!(seen.last(), Some(Input::ExpandActivity(id, 3, life)) if &*id.id == "main" && life.active())
+    );
+    assert!(seen.iter().any(|i| upsert(i, "t", 50)));
+}
+
+#[test]
 fn direct_transient_and_activity_share_one_command_grant_and_abort_on_error() {
     use island_core::activity::{TransientAnchor, TransientStart};
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
@@ -169,6 +215,7 @@ fn direct_transient_and_activity_share_one_command_grant_and_abort_on_error() {
             n = n + 1
             if n == 1 then
                 ctx:expand(act)
+                assert(not pcall(island.expand, act))
                 assert(not pcall(island.transient, spec))
                 return
             end

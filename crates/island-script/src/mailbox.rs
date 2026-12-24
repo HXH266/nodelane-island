@@ -757,13 +757,21 @@ struct Pending {
     dismiss_first: bool,
 }
 
+struct Expansion {
+    id: ActivityId,
+    generation: u64,
+    serial: u64,
+    lifetime: PublicationLifetime,
+    command: bool,
+}
+
 #[derive(Default)]
 struct Outgoing {
     closed: bool,
-    // 每个插件只保留最新的代次声明；全岛只有最后一次按键可请求展开。
+    // 每个插件只保留最新的代次声明；全岛只有最后一次操作可请求展开。
     commands: VecDeque<Input>,
     command_batch: Option<usize>,
-    expansion: Option<(ActivityId, u64, u64, PublicationLifetime)>,
+    expansion: Option<Expansion>,
     // Only the lifecycle coordinator writes here. Policies and retirement must
     // reach the Stage before the first snapshot from a successor.
     controls: VecDeque<Input>,
@@ -788,7 +796,7 @@ impl Outgoing {
     }
 
     fn discard_generation(&mut self, generation: u64, keep_host_alert: bool) {
-        self.expansion.take_if(|(_, g, ..)| *g == generation);
+        self.expansion.take_if(|e| e.generation == generation);
         self.watchdog.retain(|b| b.generation != generation);
         self.order.retain(|key| {
             if !(keep_host_alert && key.is_host())
@@ -806,13 +814,17 @@ impl Outgoing {
     }
 
     fn expansion(&mut self) -> Option<Input> {
-        let (id, ..) = self.expansion.as_ref()?;
+        let id = &self.expansion.as_ref()?.id;
         // 同一次回调可能刚刚创建或更新目标，先送达它的快照。
         if self.pending.contains_key(&Subject::Activity(id.clone())) {
             return None;
         }
-        let (id, generation, serial, lifetime) = self.expansion.take()?;
-        Some(Input::ExpandCommand(id, generation, serial, lifetime))
+        let e = self.expansion.take()?;
+        Some(if e.command {
+            Input::ExpandCommand(e.id, e.generation, e.serial, e.lifetime)
+        } else {
+            Input::ExpandActivity(e.id, e.serial, e.lifetime)
+        })
     }
 
     fn queue_commands(&mut self, plugin: &str, generation: u64, targets: Arc<CommandTargets>) {
@@ -1097,18 +1109,22 @@ impl Sender {
         PublicationLifetime::new(self.retired.clone(), target, source)
     }
 
-    pub(crate) fn expand(&self, id: ActivityId, serial: u64, target: Weak<()>) {
+    pub(crate) fn expand(&self, id: ActivityId, serial: u64, target: Weak<()>, command: bool) {
         if self.commands
             && let Some(out) = self.out.upgrade()
         {
             let mut q = out.queue.lock().expect("outbox lock");
             if !q.closed
                 && !self.retired.load(Ordering::Acquire)
-                && q.expansion
-                    .as_ref()
-                    .is_none_or(|(_, _, last, _)| *last < serial)
+                && q.expansion.as_ref().is_none_or(|last| last.serial < serial)
             {
-                q.expansion = Some((id, self.state.handle, serial, self.lifetime(target, None)));
+                q.expansion = Some(Expansion {
+                    id,
+                    generation: self.state.handle,
+                    serial,
+                    lifetime: self.lifetime(target, None),
+                    command,
+                });
                 signal(&out.ready);
             }
         }
