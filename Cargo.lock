@@ -2598,7 +2598,9 @@ name = "island-http"
 version = "0.4.13"
 dependencies = [
  "curl",
+ "ring",
  "thiserror 2.0.21",
+ "url",
  "windows 0.62.2",
 ]
 
@@ -2619,6 +2621,7 @@ version = "0.4.13"
 dependencies = [
  "anyhow",
  "async-channel",
+ "async-lock",
  "gpui-base",
  "gpui-component",
  "gpui-kit-assets",
@@ -2626,6 +2629,7 @@ dependencies = [
  "gpui-pre-windows",
  "image",
  "island-core",
+ "island-http",
  "island-win",
  "jiff 0.2.46",
  "tracing",

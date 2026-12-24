@@ -1,47 +1,26 @@
 use super::release::Candidate;
-use anyhow::{Context, Result, ensure};
 use html5ever::{parse_document, tendril::TendrilSink};
-use island::feed::{self, Feed};
-use island_core::view::{DecodedImage, Size};
-use island_script::{decode_image, package};
+use island::feed::Feed;
+use island_core::prefs::store::StoreImage;
+use island_script::package;
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
-use std::{fs, path::Path, sync::Arc};
+use std::sync::Arc;
 
-pub(super) fn image(
-    cache: &Path,
+pub(super) fn icon(
     candidate: &Candidate,
     feed: Option<&Feed>,
     local: Option<&[u8]>,
-    index: Option<usize>,
-) -> Result<Arc<DecodedImage>> {
-    let p = &candidate.package;
-    let r = &p.release;
-    let (size, digest) = if let Some(i) = index {
-        let s = r.store.screenshots.get(i).context("截图不存在")?;
-        (s.size, &s.sha256)
-    } else {
-        let asset = r.store.icon.as_ref().context("无商店图标")?;
-        (asset.size, &asset.sha256)
-    };
-    // 缓存名只使用包层已验证的摘要；磁盘命中和网络响应都按签名清单复核。
-    let path = cache.join(digest);
-    let matches = |bytes: &Vec<u8>| bytes.len() as u64 == size && package::sha256(bytes) == *digest;
-    let bytes = if let Some(bytes) = fs::read(&path).ok().filter(matches) {
-        bytes
-    } else {
-        let bytes = if let Some(i) = index {
-            feed::screenshot(&r.store.screenshots[i].url)?
-        } else if let Some(bytes) = local {
-            package::read_store(bytes, p, "store/icon.png")?
-        } else {
-            feed.context("插件源离线")?.icon(&r.id, &r.version)?
-        };
-        ensure!(matches(&bytes), "展示图片与发行清单不一致");
-        let _ = fs::write(path, &bytes);
-        bytes
-    };
-    let size = index.is_none().then(|| Size::new(48., 48.));
-    decode_image(&bytes, size).map_err(anyhow::Error::msg)
+) -> Option<Arc<StoreImage>> {
+    let r = &candidate.package.release;
+    let icon = r.store.icon.as_ref()?;
+    Some(Arc::new(StoreImage {
+        size: icon.size,
+        sha256: icon.sha256.clone(),
+        url: feed.and_then(|f| f.icon_url(&r.id, &r.version).ok()),
+        local: local
+            .and_then(|bytes| package::read_store(bytes, &candidate.package, &icon.path).ok())
+            .map(Vec::into_boxed_slice),
+    }))
 }
 
 pub(super) fn readme(

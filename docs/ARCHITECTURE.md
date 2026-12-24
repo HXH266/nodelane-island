@@ -25,12 +25,12 @@ crates/
   island-core/    纯逻辑，零 Windows 依赖，任何平台可 cargo test
                   Activity、Alert 与 Transient · Channel 策略 · Arbiter · View 树 · 布局 · 弹簧 ·
                   场景差分与迁移 · 多 Blob 几何、附着展开与拖动脱离/融合 · 偏好值契约与校验
-  island-http/    宿主与插件共用的 libcurl Multi 传输、响应收集、Windows 系统代理解析与备用路由规则
+  island-http/    宿主、偏好进程与插件共用的 libcurl Multi 传输、Windows 系统代理解析与备用路由规则
   island-script/  mlua + LuaJIT：插件包与安装记录、插件发现、Header 与 Channel 解析、每插件线程、
                   Lua 表 ↔ View / 偏好页转换、island.http、island.secrets、热重载、Safe Mode、island.h ABI
   island-win/     Win32 窗口 · DirectComposition · D3D11/D2D/DirectWrite 渲染 ·
                   输入与命中测试 · 显示器/DPI/前台窗口检测 · 偏好进程通信与同源离屏预览
-    preferences/  island-preferences.exe：GPUI 窗口、系统文件选择器、预览栅格化
+    preferences/  island-preferences.exe：GPUI 窗口、系统文件选择器、预览栅格化和商店图片加载
   island/         宿主：组装、托盘、NodeLane Island 插件与偏好、商店、配置、Placement 持久化、单实例、日志
                   ZIP 更新程序 island-updater.exe：交接、逐文件更新和中断恢复
                   独立作者工具 island-cli.exe：打包验签、截图托管、提审与进度查询、自管源发布与下架
@@ -39,7 +39,7 @@ sdk/
   include/island.h   原生模块回调宿主的 C ABI
 ```
 
-依赖方向：`island → island-win, island-script → island-core`；`island` 和 `island-script` 共用 `island-http`；`island-preferences → island-win, island-core`。`island-win` 与 `island-script` 互不依赖。宿主独立构建和测试。插件及其原生模块使用公开契约，各自随包交付（[ADR-0015](adr/0015-self-contained-plugins.md)）。
+依赖方向：`island → island-win, island-script → island-core`；`island-preferences → island-win, island-core`。`island`、`island-script` 和 `island-preferences` 共用 `island-http`。`island-win` 与 `island-script` 互不依赖。宿主独立构建和测试。插件及其原生模块使用公开契约，各自随包交付（[ADR-0015](adr/0015-self-contained-plugins.md)）。
 
 **接缝（seam）**：
 

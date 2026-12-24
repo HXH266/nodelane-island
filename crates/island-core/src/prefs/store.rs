@@ -1,5 +1,4 @@
 //! 商店只向窗口发布展示快照；签名、包文件和下载凭据不进入 UI。
-use crate::view::DecodedImage;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -24,11 +23,37 @@ pub enum Status {
     Busy,
 }
 
+/// 宿主只交付已验签的展示资源；离线候选没有 URL，本地导入只携带包内图标。
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct StoreImage {
+    pub url: Option<String>,
+    pub size: u64,
+    pub sha256: String,
+    pub local: Option<Box<[u8]>>,
+}
+
+impl StoreImage {
+    // 打包与展示共用同一上限；16 位 RGBA 解码每像素最多 8 字节。
+    pub const MAX_PIXELS: u64 = 16 * 1024 * 1024;
+    pub const MAX_ALLOC: u64 = 8 * Self::MAX_PIXELS;
+    pub const MAX_SCREENSHOT: u64 = 8 * 1024 * 1024;
+
+    pub fn fits(width: u32, height: u32) -> bool {
+        (1..=Self::MAX_PIXELS).contains(&(u64::from(width) * u64::from(height)))
+    }
+}
+
+impl std::hash::Hash for StoreImage {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // GPUI 每次查资产都会计算键，已知摘要时不再遍历本地图标。
+        (&self.url, self.size, &self.sha256, self.local.is_some()).hash(state);
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Screenshot {
     pub alt: String,
-    pub image: Option<Arc<DecodedImage>>,
-    pub failed: bool,
+    pub image: Arc<StoreImage>,
 }
 
 #[derive(Clone, Default)]
@@ -38,7 +63,7 @@ pub struct Item {
     pub author: Option<String>,
     pub description: Option<String>,
     pub icon: Option<String>,
-    pub image: Option<Arc<DecodedImage>>,
+    pub image: Option<Arc<StoreImage>>,
     pub version: String,
     pub installed: Option<String>,
     pub tags: Vec<String>,
@@ -66,6 +91,7 @@ pub const DEFAULT_AUTO_UPDATE: bool = true;
 
 #[derive(Clone)]
 pub struct Catalog {
+    pub cache: Arc<PathBuf>,
     pub sources: Vec<Source>,
     /// 连接失败或更新检查失败，以规范化地址关联，源名可重复或修改。
     pub source_errors: BTreeMap<String, String>,
@@ -85,6 +111,8 @@ pub struct Catalog {
     /// 更新成功后候选会离开列表，仍须能用提交时的票据确认结果。
     pub last_install: Option<(String, Result<(), String>)>,
     pub more: bool,
+    /// 更新检查和启动自动安装占用变更通道，发现和翻页仍可提交。
+    pub checking: bool,
     pub busy: bool,
     pub error: Option<String>,
 }
@@ -92,6 +120,7 @@ pub struct Catalog {
 impl Default for Catalog {
     fn default() -> Self {
         Self {
+            cache: Arc::default(),
             sources: vec![],
             source_errors: BTreeMap::new(),
             search_errors: vec![],
@@ -106,6 +135,7 @@ impl Default for Catalog {
             detail: None,
             last_install: None,
             more: false,
+            checking: false,
             busy: false,
             error: None,
         }
@@ -126,13 +156,11 @@ pub enum Action {
     },
     EnableSource(String, bool),
     RemoveSource(String),
-    Visible(Vec<String>),
     Detail(String),
     Choose {
         id: String,
         url: String,
     },
-    Screenshot(usize),
     CloseDetail,
     Import(PathBuf),
     Install(String),
@@ -145,11 +173,8 @@ pub enum Action {
 }
 
 impl Action {
-    /// 视口、截图和释放详情不占用商店的交互请求槽。
+    /// 释放详情不占用商店的交互请求槽。
     pub fn quiet(&self) -> bool {
-        matches!(
-            self,
-            Self::Visible(_) | Self::Screenshot(_) | Self::CloseDetail
-        )
+        matches!(self, Self::CloseDetail)
     }
 }

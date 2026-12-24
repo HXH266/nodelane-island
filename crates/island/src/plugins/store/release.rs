@@ -1,6 +1,6 @@
 //! 所有入口共享同一份已验签发行信息。源提供取包位置、下载量和发布时间。
 use anyhow::{Result, ensure};
-use island_core::prefs::store::{Item, Screenshot, Source, Status};
+use island_core::prefs::store::{Item, Source, Status};
 use island_script::{
     managed::{self, Mode, Record},
     package::{self, Verified, version},
@@ -129,15 +129,6 @@ impl Candidate {
             source: self.source.name.clone(),
             status,
             error: self.incompatible.clone(),
-            screenshots: release
-                .store
-                .screenshots
-                .iter()
-                .map(|s| Screenshot {
-                    alt: s.alt.clone(),
-                    ..Default::default()
-                })
-                .collect(),
             ticket: self.ticket.clone(),
             ..Default::default()
         }

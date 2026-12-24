@@ -10,7 +10,7 @@ use gpui_component::{
     live_region::LiveRegion,
 };
 use island_core::prefs::{
-    PluginHealth, PluginIcon,
+    PluginHealth,
     store::{Action, Item, Source, Status},
     window::Plugin,
 };
@@ -50,7 +50,6 @@ pub(super) struct Market {
     layer: Option<(Layer, DrawerState)>,
     pub sources: Sources,
     pub shot: usize,
-    requested: Option<(String, usize)>,
 }
 
 impl Market {
@@ -94,7 +93,6 @@ impl Market {
             layer: None,
             sources: Sources::default(),
             shot: 0,
-            requested: None,
         }
     }
 
@@ -119,11 +117,6 @@ impl Market {
         self.welcome
             .as_ref()
             .is_some_and(|s| s.contains(&item.ticket))
-    }
-
-    pub fn reset_gallery(&mut self) {
-        self.shot = 0;
-        self.requested = None;
     }
 }
 
@@ -218,7 +211,7 @@ impl Panel {
     }
 
     fn discover(&mut self, query: String, cx: &mut Context<Self>) {
-        // 启动检查或上一轮查询未结束时，只保留最后一次明确提交的搜索。
+        // 上一轮查询未结束时，只保留最后一次明确提交的搜索。
         let pending =
             matches!(&self.store_request, Some((_, Action::Discover(q, _))) if q == &query);
         self.market.queued = (!pending).then_some(query);
@@ -226,7 +219,7 @@ impl Panel {
     }
 
     pub fn run_search(&mut self, cx: &mut Context<Self>) {
-        if !self.store_busy()
+        if !self.search_busy()
             && self.page == Page::Store
             && self.detail.is_none()
             && self.market.tab == DISCOVER
@@ -251,7 +244,7 @@ impl Panel {
     fn show_store(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
         if self.post(Command::Store(action), cx).is_some() {
             self.market.layer = Some((Layer::Store, DrawerState::open(w, cx)));
-            self.market.reset_gallery();
+            self.market.shot = 0;
         }
     }
 
@@ -267,33 +260,9 @@ impl Panel {
     }
 
     pub fn set_shot(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(item) = &self.snapshot.store.detail else {
-            return;
-        };
-        let Some(shot) = item.screenshots.get(index) else {
-            return;
-        };
         if self.market.shot != index {
             self.market.shot = index;
             cx.notify();
-        }
-        // 同一帧可能被反复排版；失败后保留替代文字，避免形成请求循环。
-        if shot.image.is_none()
-            && !shot.failed
-            && !self.store_busy()
-            && !self
-                .market
-                .requested
-                .as_ref()
-                .is_some_and(|(t, i)| t == &item.ticket && *i == index)
-        {
-            let ticket = item.ticket.clone();
-            if self
-                .post(Command::Store(Action::Screenshot(index)), cx)
-                .is_some()
-            {
-                self.market.requested = Some((ticket, index));
-            }
         }
     }
 
@@ -431,13 +400,16 @@ impl Panel {
         let snapshot = self.snapshot.clone();
         let catalog = &snapshot.store;
         let busy = self.store_busy();
+        let refreshing = if tab == DISCOVER {
+            self.search_busy()
+        } else {
+            busy
+        };
         let locked = busy || snapshot.config_error.is_some();
         let input = self.market.search[tab].read(cx);
         let composing = tab == DISCOVER && input.is_composing();
         let query = input.text().to_string();
-        let failed = catalog.error.is_some()
-            || !catalog.search_errors.is_empty()
-            || !catalog.check_errors.is_empty();
+        let failed = catalog.error.is_some() || !catalog.search_errors.is_empty();
         let (label, refresh) = if tab == DISCOVER {
             let label = if failed { "重试" } else { "刷新" };
             let search = Action::Discover(query.clone(), catalog.filter.clone());
@@ -486,11 +458,11 @@ impl Panel {
             .child(
                 self.action(
                     "refresh-store",
-                    if busy { "处理中…" } else { label },
+                    if refreshing { "处理中…" } else { label },
                     refresh,
                     cx,
                 )
-                .disabled(busy || composing),
+                .disabled(refreshing || composing),
             );
         let mut filters = row().justify_between();
         if tab != DISCOVER {
@@ -561,7 +533,7 @@ impl Panel {
                 .any(contains)
         };
         let mut cards = grid(width, tile::PLUGIN_MIN);
-        let mut ids = Vec::new();
+        let mut shown = 0;
         let mut tickets = Vec::new();
         if tab == INSTALLED {
             for p in snapshot.plugins.iter().filter(|p| {
@@ -573,7 +545,7 @@ impl Panel {
                 )
             }) {
                 cards = cards.child(self.installed_card(p, cx));
-                ids.push(None);
+                shown += 1;
             }
         } else {
             let items = if tab == UPDATES {
@@ -604,7 +576,7 @@ impl Panel {
                     continue;
                 }
                 cards = cards.child(self.store_card(item, cx));
-                ids.push(Some((item.id.clone(), item.ticket.clone())));
+                shown += 1;
             }
         }
         if tab == UPDATES {
@@ -631,7 +603,6 @@ impl Panel {
             // 预编辑拼音和处理中的 Busy 都是临时状态，等选词或最终回执再裁剪。
             *selected = tickets;
         }
-        let shown = ids.len();
         let searching = self.market.queued.is_some()
             || matches!(self.store_request, Some((_, Action::Discover(..))));
         // 未提交的输入只筛选本地结果，不能触发旧查询的分页。
@@ -667,7 +638,9 @@ impl Panel {
             .iter()
             .filter(|s| tab == INSTALLED || catalog.filter.as_ref().is_none_or(|u| u == &s.url))
         {
-            if let Some(e) = catalog.source_errors.get(&source.url) {
+            if tab != DISCOVER
+                && let Some(e) = catalog.source_errors.get(&source.url)
+            {
                 body = body.child(div().id(key(&source.url)).child(info_bar(
                     c,
                     Severity::Warning,
@@ -675,17 +648,21 @@ impl Panel {
                 )));
             }
         }
-        let search_errors = catalog.search_errors.iter().filter(|_| tab == DISCOVER);
-        for (i, e) in catalog.check_errors.iter().chain(search_errors).enumerate() {
+        let errors = if tab == DISCOVER {
+            &catalog.search_errors
+        } else {
+            &catalog.check_errors
+        };
+        for (i, e) in errors.iter().enumerate() {
             body = body.child(div().id(("check-error", i)).child(info_bar(
                 c,
                 Severity::Warning,
                 e.clone(),
             )));
         }
-        if ids.is_empty() {
+        if shown == 0 {
             let message = match tab {
-                _ if busy => "正在检查插件…",
+                _ if refreshing => "正在检查插件…",
                 DISCOVER if catalog.more || failed => "已加载的插件中没有匹配项",
                 _ if !query.is_empty() => "没有匹配的插件",
                 INSTALLED => "还没有安装插件",
@@ -703,10 +680,8 @@ impl Panel {
                     )
                 });
             body = body.child(placeholder);
-        } else if tab == INSTALLED {
-            body = body.child(cards);
         } else {
-            body = body.child(self.icon_grid(cards, ids, cx));
+            body = body.child(cards);
         }
         if more {
             body = body.child(self.discover_footer(shown, cx));
@@ -725,10 +700,10 @@ impl Panel {
         if self.market.last_auto == Some(page) {
             return footer.child(
                 self.action("more", "加载更多", Command::Store(Action::More), cx)
-                    .disabled(self.store_busy()),
+                    .disabled(self.search_busy()),
             );
         }
-        if self.store_busy() || self.market.open() {
+        if self.search_busy() || self.market.open() {
             return footer;
         }
         footer.on_prepaint(cx.processor(move |p, bounds: Bounds<Pixels>, w, cx| {
@@ -793,7 +768,6 @@ impl Panel {
 
     fn store_card(&self, item: &Item, cx: &Context<Self>) -> Stateful<Div> {
         let c = self.colors;
-        let symbol = item.icon.as_deref().and_then(PluginIcon::parse);
         let id = item.id.clone();
         let size = byte_size(item.size);
         let updated = plugin_updated(item.published.as_deref());
@@ -806,13 +780,7 @@ impl Panel {
             .disabled(self.store_busy())
             .child(identity(
                 c,
-                tile_icon(
-                    c,
-                    &id,
-                    symbol.as_ref(),
-                    item.image.as_deref().and_then(|i| self.images.get(i)),
-                    tile::ICON,
-                ),
+                self.store_images.icon(c, item, tile::ICON),
                 &item.name,
                 item.author.as_deref(),
                 version(c, item.installed.as_deref(), &item.version)

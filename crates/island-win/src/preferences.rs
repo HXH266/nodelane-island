@@ -2,10 +2,7 @@
 mod wire;
 
 use crate::{Error, named_objects::Event, notification_icon};
-use island_core::prefs::{
-    store::Action,
-    window::{Command, Snapshot, Target},
-};
+use island_core::prefs::window::{Command, Snapshot, Target};
 use std::{
     os::windows::{
         ffi::OsStringExt,
@@ -281,13 +278,10 @@ fn serve(
                             return Err(Error::Check("无效的偏好命令批次"));
                         }
                         through = serial;
-                        if commands.iter().any(|c| {
-                            !matches!(
-                                c,
-                                Command::VisibleChannels(_)
-                                    | Command::Store(Action::Visible(_) | Action::Screenshot(_))
-                            )
-                        }) {
+                        if commands
+                            .iter()
+                            .any(|c| !matches!(c, Command::VisibleChannels(_)))
+                        {
                             failure = None;
                         }
                         for command in commands {

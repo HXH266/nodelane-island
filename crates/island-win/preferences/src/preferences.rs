@@ -14,6 +14,7 @@ mod shortcuts;
 mod sound;
 mod sources;
 mod store_detail;
+mod store_image;
 #[cfg(test)]
 mod tests;
 mod ui;

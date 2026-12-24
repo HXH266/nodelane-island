@@ -9,10 +9,15 @@ use island_core::{
 };
 use island_script::package;
 use serde_json::json;
+use std::io::Write;
+use std::net::TcpListener;
 use std::path::Path;
 #[path = "../../feed/test_server.rs"]
 mod test_server;
 use test_server::{catalog, index, reply, server};
+#[path = "../../../../island-http/test_source.rs"]
+mod test_source;
+use test_source::gated_source;
 
 fn package_at(dir: &Path, id: &str, version: &str, seed: u8, body: &str) -> Result<Vec<u8>> {
     let path = dir.join(format!("{id}.lua"));
@@ -307,45 +312,306 @@ fn qa_source(url: &str) -> String {
     format!("plugin_sources=[{{name='QA',url='{url}'}}]")
 }
 
+fn search_snapshot(store: &Service) -> Arc<Catalog> {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        let view = store.snapshot();
+        if !view.busy {
+            assert!(view.checking, "搜索不应等待更新");
+            return view;
+        }
+        assert!(Instant::now() < end, "商店快照未及时返回");
+        thread::yield_now();
+    }
+}
+
 #[test]
-fn cold_import_is_offline_and_restart_waits_for_an_inflight_refresh() -> Result<()> {
-    use std::{io::Read, net::TcpListener};
+fn discovery_batches_uncached_manifests_and_keeps_search_order() -> Result<()> {
+    let Some(dir) = isolated_installation()? else {
+        return Ok(());
+    };
+    let (base, next) = gated_source(7)?;
+    fs::write(dir.join("config.toml"), qa_source(&base))?;
+    let rt = start_runtime(|_| true)?;
+    rt.store.send(Action::Discover(String::new(), None))?;
+    next()?.1.write_all(&reply(200, &index(&base)))?;
+    let hits =
+        r#"{"totalHits":2,"data":[{"id":"b","version":"2.0.0"},{"id":"a","version":"2.0.0"}]}"#;
+    next()?.1.write_all(&reply(200, hits))?;
+    for _ in 0..2 {
+        let versions = r#"{"items":[{"items":[{"catalogEntry":{"version":"1.0.0","listed":true}},{"catalogEntry":{"version":"2.0.0","listed":true}}]}]}"#;
+        next()?.1.write_all(&reply(200, versions))?;
+    }
+    // 两份清单必须都已请求；b 的新版签名无效，只给它补查旧版。
+    let pending = [next()?, next()?];
+    let xml = |id, v| -> Result<_> {
+        let bytes = package_at(&dir, id, v, 1, "")?;
+        Ok(reply(200, &manifest(&package::verify_package(&bytes)?)))
+    };
+    for (path, mut stream) in pending.into_iter().rev() {
+        match path.as_str() {
+            "/v3/flatcontainer/a/2.0.0/a.nuspec" => stream.write_all(&xml("a", "2.0.0")?)?,
+            "/v3/flatcontainer/b/2.0.0/b.nuspec" => stream.write_all(&reply(200, "invalid"))?,
+            _ => panic!("意外请求：{path}"),
+        }
+    }
+    let (path, mut stream) = next()?;
+    assert_eq!(path, "/v3/flatcontainer/b/1.0.0/b.nuspec");
+    stream.write_all(&xml("b", "1.0.0")?)?;
+    let view = barrier(&rt.store)?;
+    let items = view
+        .items
+        .iter()
+        .map(|i| (i.id.as_str(), i.version.as_str()));
+    assert!(items.eq([("b", "1.0.0"), ("a", "2.0.0")]));
+    rt.supervisor.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn discovery_returns_before_startup_catalog_and_survives_its_completion() -> Result<()> {
+    let Some(dir) = isolated_installation()? else {
+        return Ok(());
+    };
+    let update = install_probe(&dir, &managed::root()?)?;
+    let (base, next) = gated_source(10)?;
+    seed_cache(&[&base], [&update])?;
+    fs::write(dir.join("config.toml"), qa_source(&base))?;
+    let (routes, writers) = connect(PluginRouter::default())?;
+    let supervisor = Supervisor::installed(routes.clone(), |_| true)?;
+    let (store, alerts) = normal_start(&routes, &writers.config, &supervisor)?;
+    let service = reply(200, &index(&base));
+    next()?.1.write_all(&service)?;
+    let (path, mut stalled) = next()?;
+    assert_eq!(path, "/v3/catalog/index.json");
+    store.send(Action::Discover(String::new(), None))?;
+    let (mut path, mut search) = next()?;
+    if path == "/v3/index.json" {
+        search.write_all(&service)?;
+        (path, search) = next()?;
+    }
+    assert!(path.starts_with("/v3/search?q=island"));
+    let hits = r#"{"totalHits":2,"data":[{"id":"probe","version":"0.1.0","totalDownloads":42}]}"#;
+    search.write_all(&reply(200, hits))?;
+    next()?.1.write_all(&registration("0.1.0"))?;
+    let first = search_snapshot(&store);
+    assert!(first.more && first.items[0].downloads == Some(42));
+    assert!(alerts.try_recv().is_err());
+    let drain = store.drained()?;
+    assert!(matches!(
+        drain.ready.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    stalled.write_all(&catalog(&base, 0))?;
+    next()?.1.write_all(&registration("0.1.0"))?;
+    drain.ready.recv_timeout(Duration::from_secs(5))?;
+    let view = store.snapshot();
+    assert_eq!(view.update_count, 1);
+    assert_eq!(view.items[0].ticket, first.items[0].ticket);
+    assert_eq!(view.items[0].downloads, Some(42));
+    assert!(!view.checking && view.more && alerts.try_recv().is_ok());
+    drop(drain);
+
+    // 已发出的注册页迟于新搜索返回，不能让已下架的版本重新获得在线确认。
+    store.send(Action::Refresh)?;
+    next()?.1.write_all(&catalog(&base, 1))?;
+    let (path, mut old) = next()?;
+    assert!(path.contains("/registration/"));
+    store.send(Action::Discover(String::new(), None))?;
+    next()?.1.write_all(&reply(200, hits))?;
+    next()?.1.write_all(&reply(404, ""))?;
+    assert!(search_snapshot(&store).items.is_empty());
+    old.write_all(&registration("0.1.0"))?;
+    let view = barrier(&store)?;
+    assert!(view.items.is_empty() && view.updates.is_empty());
+    assert!(
+        Origin::new(
+            &managed::root()?.with_file_name("store-cache"),
+            &view.sources[0]
+        )
+        .items
+        .is_empty()
+    );
+    drop(store);
+    supervisor.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn search_failure_cannot_hide_a_startup_conflict_and_authorize_another_source() -> Result<()> {
+    let Some(dir) = isolated_installation()? else {
+        return Ok(());
+    };
+    let root = managed::root()?;
+    let other = install_probe(&dir, &root)?;
+    let same_key = package_at(&dir, "probe", "0.1.0", 1, "")?;
+    let (a, requests) = online(|_| vec![registration("0.1.0"), reply(503, "")]);
+    let (b, next) = gated_source(8)?;
+    // sample 两源同签，A 搜索失败只能读缓存，检查结束后仍应选在线的 B。
+    let sample = package_at(&dir, "sample", "1.0.0", 1, "")?;
+    seed_cache(&[&a], [&same_key, &sample])?;
+    seed_cache(&[&b], [&sample])?;
+    fs::write(
+        dir.join("config.toml"),
+        format!("plugin_sources=[{{name='A',url='{a}'}},{{name='B',url='{b}'}}]"),
+    )?;
+    let (routes, writers) = connect(PluginRouter::default())?;
+    let supervisor = Supervisor::installed(routes.clone(), |_| true)?;
+    let (store, alerts) = normal_start(&routes, &writers.config, &supervisor)?;
+    let index = reply(200, &index(&b));
+    next()?.1.write_all(&index)?;
+    next()?.1.write_all(&catalog(&b, 0))?;
+    next()?.1.write_all(&registration("0.1.0"))?;
+    let (path, mut manifest_request) = next()?;
+    assert!(path.ends_with(".nuspec"));
+    for _ in 0..3 {
+        requests.recv_timeout(Duration::from_secs(5))?;
+    }
+    store.send(Action::Discover(String::new(), None))?;
+    next()?.1.write_all(&index)?;
+    next()?.1.write_all(&reply(
+        200,
+        r#"{"totalHits":2,"data":[{"id":"probe","version":"0.1.0"},{"id":"sample","version":"1.0.0"}]}"#,
+    ))?;
+    for _ in 0..2 {
+        let (path, mut request) = next()?;
+        request.write_all(&if path.contains("/sample/") {
+            registration("1.0.0")
+        } else {
+            reply(503, "")
+        })?;
+    }
+    let first = search_snapshot(&store);
+    assert_eq!(first.search_errors.len(), 2);
+    assert_eq!(
+        first
+            .items
+            .iter()
+            .find(|i| i.id == "sample")
+            .unwrap()
+            .source,
+        "B"
+    );
+    manifest_request.write_all(&reply(200, &manifest(&package::verify_package(&other)?)))?;
+    let view = barrier(&store)?;
+    assert_eq!(
+        view.items.iter().find(|i| i.id == "sample").unwrap().source,
+        "B"
+    );
+    assert_eq!(view.updates.len(), 1);
+    assert!(view.updates[0].error.is_none() && alerts.try_recv().is_err());
+    assert_eq!(requests.try_iter().count(), 1);
+    assert_eq!(installed_probe(&root)?.version, "0.0.9");
+    drop(store);
+    supervisor.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn search_and_paging_bypass_auto_download_and_manual_check() -> Result<()> {
+    let Some(dir) = isolated_installation()? else {
+        return Ok(());
+    };
+    let root = managed::root()?;
+    let old = package_at(&dir, "probe", "1.0.0", 1, "")?;
+    Candidate::local(&old, "QA")?.install(&root, &old, Mode::Initial)?;
+    let new = package_at(&dir, "probe", "2.0.0", 1, "")?;
+    let (base, next) = gated_source(8)?;
+    seed_cache(&[&base], [&new])?;
+    fs::write(dir.join("config.toml"), qa_source(&base))?;
+    let (routes, writers) = connect(PluginRouter::default())?;
+    let supervisor = Supervisor::installed(routes.clone(), |_| true)?;
+    let (store, alerts) = normal_start(&routes, &writers.config, &supervisor)?;
+    next()?.1.write_all(&reply(200, &index(&base)))?;
+    next()?.1.write_all(&catalog(&base, 0))?;
+    next()?.1.write_all(&registration("2.0.0"))?;
+    let (path, mut download) = next()?;
+    assert!(path.ends_with(".nupkg"));
+    store.send(Action::Discover(String::new(), None))?;
+    let hits = r#"{"totalHits":2,"data":[{"id":"probe","version":"2.0.0"}]}"#;
+    next()?.1.write_all(&reply(200, hits))?;
+    next()?.1.write_all(&registration("2.0.0"))?;
+    let first = search_snapshot(&store);
+    assert!(first.more);
+    assert_eq!(first.items[0].installed.as_deref(), Some("1.0.0"));
+    // 下载期间另一安装已生效；即使同签且仍可升级，也不能替换用户刚选的版本。
+    let other = package_at(&dir, "probe", "1.1.0", 1, "")?;
+    Candidate::local(&other, "QA")?.install(
+        &root,
+        &other,
+        Mode::Update(&installed_probe(&root)?),
+    )?;
+    download.write_all(&reply(200, &new))?;
+    let view = barrier(&store)?;
+    assert_eq!(view.items[0].installed.as_deref(), Some("1.1.0"));
+    assert!(view.items[0].error.is_some() && alerts.try_recv().is_ok());
+
+    store.send(Action::RefreshAll)?;
+    let (path, mut check) = next()?;
+    assert_eq!(path, "/v3/catalog/index.json");
+    store.send(Action::More)?;
+    let (path, mut page) = next()?;
+    assert!(path.contains("skip=1"));
+    page.write_all(&reply(200, r#"{"totalHits":1,"data":[]}"#))?;
+    let more = search_snapshot(&store);
+    assert!(!more.more && more.items.len() == 1);
+    check.write_all(&reply(503, ""))?;
+    let view = barrier(&store)?;
+    assert!(!view.checking && view.search_errors.is_empty());
+    assert_eq!(view.source_errors.len(), 1);
+    drop(store);
+    supervisor.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn cold_import_is_offline_and_clears_invalid_preview() -> Result<()> {
     let Some(dir) = isolated_installation()? else {
         return Ok(());
     };
     let server = TcpListener::bind("127.0.0.1:0")?;
-    let url = server.local_addr()?;
-    fs::write(
-        dir.join("config.toml"),
-        format!("plugin_auto_update=true\nplugin_sources=[{{name='QA',url='http://{url}'}}]"),
-    )?;
+    server.set_nonblocking(true)?;
+    let base = format!("http://{}", server.local_addr()?);
+    fs::write(dir.join("config.toml"), qa_source(&base))?;
     let root = managed::root()?;
     let path = dir.join("本地 更新.island");
-    fs::write(&path, install_probe(&dir, &root)?)?;
+    install_probe(&dir, &root)?;
+    // 复用已写好的新版入口，导入时只允许读取包内图标。
+    let png = include_bytes!("../../../update.png");
+    fs::create_dir(dir.join("probe.store"))?;
+    fs::write(dir.join("probe.store/icon.png"), png)?;
+    fs::write(
+        dir.join("probe.store/screenshots.json"),
+        r#"[{"url":"https://example.org/a.png","alt":"a"}]"#,
+    )?;
+    let bytes = package::pack(&dir.join("probe.lua"), &[2; 32], |_| Ok(png.to_vec()))?;
+    fs::write(&path, &bytes)?;
+    seed_cache(&[&base], [&bytes])?;
     let (routes, writers) = connect(PluginRouter::default())?;
     let supervisor = Supervisor::installed(routes.clone(), |_| true)?;
     let store = Service::start(&routes, &writers.config, &supervisor, Ok(()), false, |_| {
         panic!("冷导入不应提醒")
     })?;
     let view = send(&store, Action::Import(path.clone()))?;
-    assert_eq!(view.detail.as_ref().unwrap().status, Status::Update);
+    let item = view.detail.as_ref().unwrap();
+    assert_eq!(item.status, Status::Update);
+    let icon = item.image.as_ref().unwrap();
+    assert!(item.screenshots.is_empty() && icon.url.is_none());
+    assert_eq!(icon.local.as_deref(), Some(png.as_slice()));
     fs::write(&path, "invalid")?;
     let invalid = send(&store, Action::Import(path))?;
     assert!(invalid.detail.is_none() && invalid.error.is_some());
     assert_eq!(installed_probe(&root)?.version, "0.0.9");
+    // 冷启动从离线清单恢复的详情只能按摘要查缓存。
+    let offline = send(&store, Action::Detail("probe".into()))?;
+    let item = offline.detail.as_ref().unwrap();
+    assert!(item.image.as_ref().unwrap().url.is_none());
+    assert!(item.screenshots[0].image.url.is_none());
 
-    // 让手动检查停在真实响应之前，确认升级回执没有越过网络请求。
-    store.send(Action::Refresh)?;
-    let drained = store.drained()?;
-    let (mut socket, _) = server.accept()?;
-    socket.read_exact(&mut [0; 1])?;
-    assert!(matches!(
-        drained.ready.try_recv(),
-        Err(mpsc::TryRecvError::Empty)
-    ));
-    drop(socket);
-    drained.ready.recv_timeout(Duration::from_secs(5))?;
-    assert!(!store.snapshot().source_errors.is_empty());
+    assert_eq!(
+        server.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     drop(store);
     supervisor.shutdown()?;
     Ok(())
@@ -474,6 +740,8 @@ fn catalog_only_rechecks_changed_or_failed_ids_and_never_installs_or_alerts() ->
     let supervisor = Supervisor::installed(routes.clone(), |_| true)?;
     let start = || normal_start(&routes, &writers.config, &supervisor);
     let (store, alerts) = start()?;
+    // 此夹具按顺序回放启动检查和下一次搜索；并行场景单独用受控响应验证。
+    barrier(&store)?;
     let before = send(&store, Action::Discover("用户搜索".into(), None))?;
     assert!(before.more && before.auto_update && before.updates.is_empty());
     assert_eq!(before.total_hits, Some(3));
@@ -692,15 +960,20 @@ fn batch_rejects_detail_choices_local_tickets_and_uninstalled_plugins() -> Resul
     )?;
     let (routes, writers) = connect(PluginRouter::default())?;
     let mut state = State::new(&routes, &writers.config, || {})?;
-    let update = install_probe(&dir, &state.root)?;
+    let other = install_probe(&dir, &state.root)?;
     state.sync()?;
-    let other = package_at(&dir, "probe", "0.1.0", 3, "")?;
+    let update = package_at(&dir, "probe", "0.1.0", 1, "")?;
     for (source, bytes) in state.sources.iter().zip([&update, &other]) {
         let c = Candidate::new(package::verify_package(bytes)?, source.clone(), None)?;
         let origin = state.origins.get_mut(&source.url).unwrap();
+        origin.checked.insert("probe".into());
         origin.search.visible.insert("probe".into());
         origin.items.insert("probe".into(), vec![c]);
     }
+    // 同版冲突可以提醒，不能加入启动自动更新，即使其中一份同签。
+    let (notice, automatic) = state.startup_tickets();
+    assert_eq!(notice.len(), 1);
+    assert!(automatic.is_empty());
     let reject = |state: &mut State, action| {
         assert!(state.handle(action).is_err());
         assert!(state.install_errors.is_empty());
@@ -740,42 +1013,6 @@ fn batch_rejects_detail_choices_local_tickets_and_uninstalled_plugins() -> Resul
     assert!(state.apply_package(candidate, &update).is_err());
     reject(&mut state, Action::InstallSelected(vec![online]));
     assert_eq!(installed_probe(&state.root)?.version, "0.0.9");
-    Ok(())
-}
-
-#[test]
-fn gallery_reloads_from_cache_without_retaining_previous_pixels() -> Result<()> {
-    let Some(dir) = isolated_installation()? else {
-        return Ok(());
-    };
-    let (routes, writers) = connect(PluginRouter::default())?;
-    let mut state = State::new(&routes, &writers.config, || {})?;
-    // 两页共用一张 1×1 GIF 的签名摘要。翻回时仍能从缓存解码，但不应保留旧页的像素。
-    let gif =
-        b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
-    fs::create_dir_all(&state.cache)?;
-    fs::write(state.cache.join(package::sha256(gif)), gif)?;
-    fs::create_dir(dir.join("probe.store"))?;
-    fs::write(
-        dir.join("probe.store/screenshots.json"),
-        r#"[{"url":"https://example.org/a.gif","alt":"a"},{"url":"https://example.org/b.gif","alt":"b"}]"#,
-    )?;
-    let entry = dir.join("probe.lua");
-    fs::write(
-        &entry,
-        "--[[\n==IslandPlugin==\n@id probe\n@name Probe\n@version 1.0.0\n@api 1\n==/IslandPlugin==\n]]",
-    )?;
-    let candidate = Candidate::local(
-        &package::pack(&entry, &[7; 32], |_| Ok(gif.to_vec()))?,
-        "QA",
-    )?;
-    let item = candidate.item(None);
-    state.open(candidate, item, None);
-    for i in [0, 1, 0] {
-        state.screenshot(i);
-        let shots = &state.detail.as_ref().unwrap().item.screenshots;
-        assert!(shots[i].image.is_some() && shots[1 - i].image.is_none());
-    }
     Ok(())
 }
 
@@ -823,8 +1060,9 @@ fn failed_lookups_keep_their_cache_and_do_not_block_other_updates() -> Result<()
     state.publish(false, None);
     let view = state.shared.lock().catalog.clone();
     assert!(view.source_errors.is_empty() && view.more);
-    assert_eq!(view.check_errors.len(), 2);
-    assert!(view.check_errors[0].contains("502") && view.check_errors[1].contains("503"));
+    assert!(view.check_errors.is_empty());
+    assert_eq!(view.search_errors.len(), 2);
+    assert!(view.search_errors[0].contains("502") && view.search_errors[1].contains("503"));
     assert_eq!(view.items.len(), 3);
     let saved = Origin::new(&state.cache, &source);
     for id in ["a", "b"] {
@@ -845,7 +1083,11 @@ fn failed_lookups_keep_their_cache_and_do_not_block_other_updates() -> Result<()
             .try_iter()
             .any(|(h, _)| h.contains("/registration/"))
     };
-    assert!(origin.updates(&source, &["probe"], true, keep).is_err());
+    assert!(
+        origin
+            .updates(&source, &["probe".into()], true, keep)
+            .is_err()
+    );
     assert!(!origin.checked.contains("probe"));
     // 在镜像单独搜索后热停用镜像，不能带回原来源的旧结果或页码。
     let (mirror, checks) = server(|url| {
@@ -889,14 +1131,10 @@ fn failed_lookups_keep_their_cache_and_do_not_block_other_updates() -> Result<()
     assert!(state.next_check <= Instant::now());
     state.check(Check::Background);
     assert!(state.next_check <= Instant::now());
-    let (tx, rx) = mpsc::channel();
-    tx.send(Request::Action(Action::Refresh)).unwrap();
-    assert!(matches!(state.receive(&rx, true), Some(Request::Action(_))));
+    state.tx.send(Request::Action(Action::Refresh)).unwrap();
+    assert!(matches!(state.receive(true), Some(Request::Action(_))));
     state.shared.lock().queued = 0;
-    assert!(matches!(
-        state.receive(&rx, true),
-        Some(Request::CheckUpdates)
-    ));
+    assert!(matches!(state.receive(true), Some(Request::CheckUpdates)));
     let before = Instant::now();
     state.check(Check::Background);
     let interval = Duration::from_secs(1800);

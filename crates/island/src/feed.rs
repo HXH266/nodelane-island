@@ -11,9 +11,9 @@ use serde::{Deserialize, de::DeserializeOwned};
 use url::Position;
 
 pub use catalog::Cursor;
-use island_http::Response;
+use island_http::{Network, Response};
 pub use portal::{Portal, Submission};
-use transport::{Network, address, authorized};
+use transport::{address, authorized};
 pub use transport::{public_download, public_file, screenshot};
 
 const INDEX: &str = "/v3/index.json";
@@ -201,12 +201,12 @@ impl Feed {
         &self,
         ids: impl IntoIterator<Item = &'a str>,
     ) -> Result<impl Iterator<Item = Result<Vec<Release>>>> {
-        let requests = ids.into_iter().map(|id| {
+        let requests = ids.into_iter().map(|id| -> Result<_> {
             let id = segment(id)?;
             let url = format!("{}{REGISTRATION}/{id}/index.json", self.base);
-            self.network.prepare(&url, JSON_LIMIT)
+            Ok(self.network.prepare(&url, JSON_LIMIT)?)
         });
-        Ok(transport::batch(requests, None)?
+        Ok(island_http::batch(requests)?
             .into_iter()
             .map(|response| response.and_then(Self::releases)))
     }
@@ -237,21 +237,35 @@ impl Feed {
     }
 
     pub fn manifest(&self, id: &str, version: &str) -> Result<Vec<u8>> {
-        let (id, version) = (segment(id)?, segment(version)?);
-        let url = format!("{}{FLAT}/{id}/{version}/{id}.nuspec", self.base);
-        self.network.bytes(&url, 256 * 1024)
+        self.manifests_batch([(id, version)])?
+            .pop()
+            .expect("单份清单")
+    }
+
+    pub fn manifests_batch<'a>(
+        &self,
+        releases: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Vec<Result<Vec<u8>>>> {
+        let requests = releases.into_iter().map(|(id, version)| -> Result<_> {
+            let (id, version) = (segment(id)?, segment(version)?);
+            let url = format!("{}{FLAT}/{id}/{version}/{id}.nuspec", self.base);
+            Ok(self.network.prepare(&url, 256 * 1024)?)
+        });
+        Ok(island_http::batch(requests)?
+            .into_iter()
+            .map(|response| Ok(response?.bytes()?))
+            .collect())
     }
 
     pub fn download(&self, id: &str, version: &str) -> Result<Vec<u8>> {
         let (id, version) = (segment(id)?, segment(version)?);
         let url = format!("{}{FLAT}/{id}/{version}/{id}.{version}.nupkg", self.base);
-        self.network.bytes(&url, PACKAGE_LIMIT)
+        Ok(self.network.bytes(&url, PACKAGE_LIMIT)?)
     }
 
-    pub fn icon(&self, id: &str, version: &str) -> Result<Vec<u8>> {
+    pub fn icon_url(&self, id: &str, version: &str) -> Result<String> {
         let (id, version) = (segment(id)?, segment(version)?);
-        let url = format!("{}{ASSETS}/{id}/{version}/icon", self.base);
-        self.network.bytes(&url, MIB)
+        Ok(format!("{}{ASSETS}/{id}/{version}/icon", self.base))
     }
 
     pub fn readme(&self, id: &str, version: &str) -> Result<Option<String>> {

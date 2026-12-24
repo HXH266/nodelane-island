@@ -3,6 +3,7 @@ use super::{
     text,
 };
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+use island_core::prefs::store::StoreImage;
 use serde::Deserialize;
 use std::{
     io::{self, Cursor},
@@ -11,7 +12,6 @@ use std::{
 use url::{Host, Url};
 
 const MAX_SCREENSHOTS: usize = 16;
-const MAX_SCREENSHOT: u64 = 8 * MIB;
 
 fn screenshot(url: &str, alt: &str) -> Result<(), Error> {
     if alt.trim().is_empty() || alt.chars().any(char::is_control) {
@@ -64,11 +64,11 @@ fn image(bytes: &[u8], icon: bool) -> Result<(), Error> {
     // 在分配完整像素缓冲区之前检查尺寸；只签入可解码的图片原始字节。
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = Limits::default();
-    limits.max_alloc = Some(128 * MIB);
+    limits.max_alloc = Some(StoreImage::MAX_ALLOC);
     reader.limits(limits);
     let decoder = reader.into_decoder()?;
     let (w, h) = decoder.dimensions();
-    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 16 * MIB {
+    if !StoreImage::fits(w, h) {
         return Err(Error::Invalid("商店图片像素数超限"));
     }
     DynamicImage::from_decoder(decoder)?;
@@ -90,7 +90,7 @@ impl Store {
         }
         for shot in &self.screenshots {
             screenshot(&shot.url, &shot.alt)?;
-            check_digest(shot.size, &shot.sha256, MAX_SCREENSHOT)?;
+            check_digest(shot.size, &shot.sha256, StoreImage::MAX_SCREENSHOT)?;
         }
         Ok(())
     }
@@ -156,7 +156,7 @@ pub(super) fn collect(
         for Link { url, alt } in links {
             screenshot(&url, &alt)?;
             let bytes = fetch(&url).map_err(Error::Fetch)?;
-            if bytes.len() as u64 > MAX_SCREENSHOT {
+            if bytes.len() as u64 > StoreImage::MAX_SCREENSHOT {
                 return Err(Error::Invalid("截图过大"));
             }
             image(&bytes, false)?;

@@ -58,6 +58,7 @@ fn parking(s: &Snapshot) -> Parking<'_> {
     let complete = !s.scanning
         && s.rejected.is_empty()
         && !s.store.busy
+        && !s.store.checking
         && s.store.error.is_none()
         && !s
             .plugins

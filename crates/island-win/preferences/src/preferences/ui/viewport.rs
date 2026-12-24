@@ -3,24 +3,6 @@ use gpui_base::actions::{Confirm, SelectDown, SelectUp};
 use gpui_component::{ElementExt, scroll::ScrollableElement};
 use std::{cell::Cell, rc::Rc};
 
-// 图标与预览都以最终裁剪结果为准，文字换行、窗口缩放不靠估计行高。
-pub fn visible_items<T: Clone + 'static>(
-    list: Div,
-    items: Vec<Option<T>>,
-    update: impl Fn(Vec<T>, &mut App) + 'static,
-) -> Div {
-    list.on_children_prepainted(move |bounds, w, cx| {
-        let clip = w.content_mask().bounds;
-        let items = bounds
-            .iter()
-            .zip(&items)
-            .filter(|(rect, _)| w.is_visible() && clip.intersects(rect))
-            .filter_map(|(_, item)| item.clone())
-            .collect();
-        update(items, cx);
-    })
-}
-
 // Tab 走 GPUI 焦点顺序，向上冒泡到最近的滚动容器；无需维护控件位置表。
 #[derive(Default, PartialEq, Clone, gpui::Action)]
 #[action(no_json, no_register)]

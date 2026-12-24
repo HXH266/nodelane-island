@@ -1,6 +1,8 @@
-//! 宿主和插件共用静态 libcurl 与 Windows 代理路由，各自管理连接和请求生命周期。
+//! 宿主、偏好进程和插件共用静态 libcurl 与 Windows 代理路由。
 #![forbid(unsafe_code)]
 
+mod client;
+pub use client::{Cancellation, MAX_CONNECTIONS, Network, Request, batch};
 pub use curl;
 use curl::{
     easy::{Easy2, Handler, WriteError},
@@ -8,6 +10,17 @@ use curl::{
 };
 use std::{collections::VecDeque, ops::ControlFlow};
 use windows::{Foundation::Uri, Networking::Connectivity::NetworkInformation, core::HSTRING};
+
+/// 发行包与偏好进程按相同的摘要校验缓存和下载内容。
+pub fn sha256(bytes: &[u8]) -> String {
+    use ring::digest::{SHA256, digest};
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(64);
+    for byte in digest(&SHA256, bytes).as_ref() {
+        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    hex
+}
 
 /// Windows 按目标地址处理系统例外和自动配置脚本。返回取消函数，调用时不能持有回调所需的锁。
 pub fn resolve_proxy(
@@ -93,6 +106,10 @@ pub enum Error {
     NoRoute,
     #[error("请求超时")]
     Timeout,
+    #[error("请求已取消")]
+    Cancelled,
+    #[error(transparent)]
+    Proxy(#[from] windows::core::Error),
     #[error(transparent)]
     Curl(#[from] curl::Error),
     #[error(transparent)]

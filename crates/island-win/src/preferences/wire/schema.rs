@@ -7,7 +7,7 @@ use island_core::{
     clock::ProgressBinding,
     prefs::{
         store::Action as StoreAction,
-        store::{Catalog, Item, Screenshot, Source, Status},
+        store::{Catalog, Item, Screenshot, Source, Status, StoreImage},
         window::*,
         *,
     },
@@ -344,7 +344,8 @@ variants!(
     Incompatible,
     Busy
 );
-record!(Screenshot, alt, image, failed);
+record!(StoreImage, url, size, sha256, local);
+record!(Screenshot, alt, image);
 record!(
     Item,
     id,
@@ -372,6 +373,7 @@ record!(
 );
 record!(
     Catalog,
+    cache,
     sources,
     source_errors,
     search_errors,
@@ -386,6 +388,7 @@ record!(
     detail,
     last_install,
     more,
+    checking,
     busy,
     error
 );
@@ -399,10 +402,8 @@ variants!(
     SaveSource { previous, source },
     EnableSource(url, enabled),
     RemoveSource(url),
-    Visible(ids),
     Detail(id),
     Choose { id, url },
-    Screenshot(index),
     CloseDetail,
     Import(path),
     Install(ticket),
@@ -846,7 +847,7 @@ impl Wire for Image {
             fit,
         } = self;
         out.shared(source, |out| {
-            // ui.image 的纹理可达 16384²。为表单、商店截图和其余字段留出空间；
+            // ui.image 的纹理可达 16384²。为表单媒体和其余字段留出空间；
             // 只在首次发送超预算的预览纹理时抽样，原图比例和桌面渲染不变。
             let left = (super::MAX_SNAPSHOT / 4).saturating_sub(out.preview_bytes);
             if source.bgra.len() <= left {

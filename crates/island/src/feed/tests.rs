@@ -163,7 +163,6 @@ fn root_and_named_feeds_use_the_same_scoped_protocol() -> Result<()> {
                 reply(404, "{}"),
                 reply(200, "<package/>"),
                 reply(200, "PK\0package"),
-                reply(200, "icon"),
                 reply(
                     200,
                     r#"{"readmeHtml":"<p>说明</p>","iconUrl":"file:///ignore"}"#,
@@ -190,7 +189,10 @@ fn root_and_named_feeds_use_the_same_scoped_protocol() -> Result<()> {
         assert!(feed.versions("missing")?.is_empty());
         assert_eq!(feed.manifest("timer", "1.2.0")?, b"<package/>");
         assert_eq!(feed.download("timer", "1.2.0")?, b"PK\0package");
-        assert_eq!(feed.icon("timer", "1.2.0")?, b"icon");
+        assert_eq!(
+            feed.icon_url("timer", "1.2.0")?,
+            format!("{origin}{prefix}/api/packages/timer/1.2.0/icon")
+        );
         assert_eq!(
             feed.readme("timer", "1.2.0")?.as_deref(),
             Some("<p>说明</p>")
@@ -205,7 +207,6 @@ fn root_and_named_feeds_use_the_same_scoped_protocol() -> Result<()> {
             ("GET", "/v3/registration/missing/index.json"),
             ("GET", "/v3/flatcontainer/timer/1.2.0/timer.nuspec"),
             ("GET", "/v3/flatcontainer/timer/1.2.0/timer.1.2.0.nupkg"),
-            ("GET", "/api/packages/timer/1.2.0/icon"),
             ("GET", "/api/packages/timer/1.2.0/assets"),
             ("GET", "/api/packages/timer/1.0.0/assets"),
             ("DELETE", "/api/v2/package/timer/1.2.0"),
@@ -275,7 +276,7 @@ fn rejects_untrusted_endpoints_and_redirects_before_sending_secrets() -> Result<
     }
     assert!(feed.publish(b"pkg", "key\r\nX-Bad: injected").is_err());
     assert!(feed.publish(b"pkg", "secret").is_err());
-    assert_eq!(feed.icon("timer", "1.0.0")?, b"ok");
+    assert_eq!(feed.manifest("timer", "1.0.0")?, b"ok");
     let sent: Vec<_> = requests.try_iter().collect();
     assert_eq!(sent.len(), 11);
     for (h, _) in &sent[6..9] {
@@ -340,9 +341,9 @@ fn rejects_oversized_truncated_and_redirected_responses() -> Result<()> {
     assert!(feed.search("island", 0, 0).is_err());
     assert!(feed.download("timer", "1.0.0").is_err());
     assert!(feed.manifest("timer", "1.0.0").is_err());
-    assert!(feed.icon("timer", "1.0.0").is_err());
-    assert!(feed.icon("timer", "1.0.0").is_err());
-    assert_eq!(feed.icon("timer", "1.0.0")?, b"ok");
+    assert!(feed.download("timer", "1.0.0").is_err());
+    assert!(feed.download("timer", "1.0.0").is_err());
+    assert_eq!(feed.download("timer", "1.0.0")?, b"ok");
     Ok(())
 }
 

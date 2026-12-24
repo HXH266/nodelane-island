@@ -1,5 +1,7 @@
 //! 在独占桌面驱动真实 GPUI 窗口，不读取本机配置、凭据或插件。
 mod data;
+#[path = "../../../../island-http/test_source.rs"]
+mod test_source;
 
 use super::{Backend, Error, Panel, Preferences, Target, ui::*};
 use gpui::{
@@ -522,18 +524,93 @@ fn notification_settings() {
 }
 
 #[test]
+#[ignore = "私有桌面检查慢图不阻塞其他图标、详情和搜索"]
+fn store_images() -> anyhow::Result<()> {
+    use island_core::prefs::store::StoreImage;
+    use std::io::{Cursor, ErrorKind, Read, Write};
+
+    let (base, next) = test_source::gated_source(2)?;
+    let color = image::Rgba([255u8, 0, 255, 255]);
+    let mut png = Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(2, 2, color).write_to(&mut png, image::ImageFormat::Png)?;
+    let png = png.into_inner();
+    let (prefs, rx) = window(Target::Home);
+    click(&prefs, 86., 290.);
+    store_receipt(&prefs);
+    searches(&rx);
+    let image = StoreImage {
+        size: png.len() as u64,
+        sha256: island_http::sha256(&png),
+        ..Default::default()
+    };
+    drive(&prefs, move |p, _, cx| {
+        let items = &mut Arc::make_mut(&mut Arc::make_mut(&mut p.snapshot).store).items;
+        for (item, path) in items.iter_mut().zip(["slow", "fast", "fast"]) {
+            item.image = Some(Arc::new(StoreImage {
+                url: Some(format!("{base}/{path}")),
+                ..image.clone()
+            }));
+        }
+        cx.notify();
+    });
+    let mut requests = [next()?, next()?];
+    requests.sort_by(|a, b| a.0.cmp(&b.0));
+    let [(fast, mut stream), (slow, mut hold)] = requests;
+    assert_eq!((fast.as_str(), slow.as_str()), ("/fast", "/slow"));
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+        png.len()
+    )?;
+    stream.write_all(&png)?;
+    idle(&prefs);
+    // 只给一个快请求回包，同一行的两张卡片都应显示这张图。
+    assert!(drive(&prefs, move |_, w, _| {
+        w.render_to_image().unwrap().rows().any(|mut row| {
+            row.any(|p| *p == color) && row.any(|p| *p != color) && row.any(|p| *p == color)
+        })
+    }));
+    shot(&prefs, "store-fast-icon");
+    // 慢图仍未回包。详情快照已换掉旧图，随后进入的搜索也应正常提交。
+    click(&prefs, 320., 232.);
+    store_receipt(&prefs);
+    assert!(drive(&prefs, |p, _, _| p.snapshot.store.detail.is_some()));
+    // 无需等到网络超时或窗口退出，离屏时必须断开未回包的请求。
+    hold.set_read_timeout(Some(Duration::from_secs(2)))?;
+    assert!(matches!(
+        hold.read(&mut [0]).map_err(|e| e.kind()),
+        Ok(0) | Err(ErrorKind::ConnectionReset)
+    ));
+    keypress(&prefs, "escape");
+    click(&prefs, 946., 99.);
+    type_input(&prefs, "专注时钟");
+    keypress(&prefs, "enter");
+    store_receipt(&prefs);
+    assert_eq!(searches(&rx), [("专注时钟".into(), None)]);
+    prefs.shutdown()?;
+    Ok(())
+}
+
+#[test]
 #[ignore = "私有桌面检查插件列表、详情和侧栏"]
 fn plugins() {
     let gate = Arc::<Mutex<()>>::default();
     let (prefs, rx) = gated_window(Target::Home, gate.clone());
     let hold = gate.lock().unwrap();
+    // 更新检查只锁定变更，打开商店仍须立即发出搜索。
+    drive(&prefs, |p, _, _| {
+        Arc::make_mut(&mut Arc::make_mut(&mut p.snapshot).store).checking = true;
+        assert!(p.store_busy() && !p.search_busy());
+    });
     click(&prefs, 86., 290.);
     // 在途时再次点击商店入口，不能排队重发同一查询。
     click(&prefs, 155., 290.);
+    assert!(matches!(rx.recv_timeout(Duration::from_secs(2)),
+        Ok(Command::Store(Action::Discover(q, None))) if q.is_empty()));
     drop(hold);
     store_receipt(&prefs);
     shot(&prefs, "plugins-default");
-    assert_eq!(searches(&rx), [(String::new(), None)]);
+    assert!(searches(&rx).is_empty());
     click(&prefs, 85., 334.);
     shot(&prefs, "installed");
     rx.try_iter().for_each(drop);
@@ -596,13 +673,19 @@ fn plugins() {
     // 只有计时器声明了「效率」，不从「今日待办」的名称推断分类。
     click(&prefs, 362., 147.);
     shot(&prefs, "discover-efficiency");
-    assert!(rx.try_iter().any(|c| matches!(c,
-        Command::Store(Action::Visible(ids)) if ids == ["timer"]
-    )));
+    assert!(searches(&rx).is_empty());
     click(&prefs, 250., 147.);
     click(&prefs, 320., 232.);
-    shot(&prefs, "store-detail");
-    assert!(drive(&prefs, |p, _, _| p.market.open()));
+    // 详情回执只含资源描述，等 GPUI 提交截图帧后再留存宽窄窗对照。
+    let gallery = |name| {
+        let start = std::time::Instant::now();
+        while !drive(&prefs, |p, _, _| p.store_images.screenshot_loaded()) {
+            assert!(start.elapsed() < Duration::from_secs(5), "截图未显示");
+            settle(&prefs);
+        }
+        shot(&prefs, name);
+    };
+    gallery("store-detail");
     click(&prefs, 1062., 537.);
     assert_eq!(drive(&prefs, |p, _, _| p.market.shot), 1);
     keypress(&prefs, "left");
@@ -613,7 +696,7 @@ fn plugins() {
         p.colors.apply(cx);
         cx.notify();
     });
-    shot(&prefs, "store-compact");
+    gallery("store-compact");
     keypress(&prefs, "escape");
     assert!(!drive(&prefs, |p, _, _| p.market.open()));
     assert!(drive(&prefs, |p, w, cx| w
@@ -885,10 +968,7 @@ fn discover_open() {
             && p.detail
                 .as_ref()
                 .is_some_and(|d| !d.diagnostics && &*d.id == "music")));
-        let commands: Vec<_> = rx
-            .try_iter()
-            .filter(|c| !matches!(c, Command::Store(Action::Visible(_))))
-            .collect();
+        let commands: Vec<_> = rx.try_iter().collect();
         assert!(
             matches!(commands.as_slice(), [Command::Select(Some(id))] if !drawer && &**id == "music")
                 || matches!(commands.as_slice(), [Command::Store(Action::CloseDetail), Command::Select(Some(id))] if drawer && &**id == "music")

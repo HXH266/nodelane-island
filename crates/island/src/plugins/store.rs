@@ -1,4 +1,4 @@
-//! 商店串行处理变更；网络、签名、解包及图片解码均在窗口服务之外进行。
+//! 商店串行处理变更；偏好进程按需加载已验签的展示图片。
 mod assets;
 mod release;
 mod source;
@@ -9,9 +9,10 @@ use crate::config_writer::{ConfigEdit, ConfigWriter, read_file, update_file};
 use anyhow::{Context, Result, ensure};
 use island::feed::{self, Feed};
 use island_core::{
-    prefs::store::{Action, Catalog, DEFAULT_AUTO_UPDATE, Item, Source, Status},
+    prefs::store::{
+        Action, Catalog, DEFAULT_AUTO_UPDATE, Item, Screenshot, Source, Status, StoreImage,
+    },
     stage::Input,
-    view::DecodedImage,
 };
 use island_script::{
     PluginRouter, Supervisor,
@@ -21,7 +22,7 @@ use island_script::{
 use release::{Candidate, select};
 use source::Origin;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     path::PathBuf,
     sync::{
@@ -34,6 +35,7 @@ use std::{
 };
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const QUEUE_LIMIT: usize = 64;
 
 pub(super) fn bootstrap(config: &ConfigWriter) -> Result<()> {
     let exe = std::env::current_exe()?;
@@ -59,6 +61,7 @@ enum Request {
     Action(Action),
     Sync,
     CheckUpdates,
+    Wake,
     Drained(mpsc::Sender<()>),
     Stop,
 }
@@ -137,7 +140,7 @@ impl Service {
     ) -> Result<Self> {
         let mut state = State::new(routes, config, supervisor.refresher())?;
         let shared = state.shared.clone();
-        let (tx, rx) = mpsc::sync_channel(64);
+        let tx = state.tx.clone();
         if normal_start {
             // 没有启用源时商店无限等待；关窗后修改或修复配置也要能唤醒它。
             let wake = tx.clone();
@@ -151,30 +154,40 @@ impl Service {
         let thread = thread::Builder::new()
             .name("Island plugin store".into())
             .spawn(move || {
-                let _ = fs::create_dir_all(&state.cache);
+                let _ = fs::create_dir_all(state.cache.as_path());
+                let mut startup = BTreeSet::new();
                 let result = state.rescan().and_then(|_| {
                     // 双击冷启动只读本机记录，不能让慢源把导入确认挡在网络请求后。
                     if normal_start {
-                        state.publish(true, None);
+                        state.checking = true;
+                        state.publish(false, None);
                         state.check(Check::Refresh);
                     }
                     bootstrap?;
                     // 开发目录、隔离自检和双击导入也会启动商店，只有正常启动才自动更新。
-                    if normal_start && state.auto_update == Some(true) {
-                        state.update_all(None)?;
+                    if normal_start {
+                        let (notice, automatic) = state.startup_tickets();
+                        startup = notice;
+                        if !automatic.is_empty() {
+                            state.update_all(automatic)?;
+                        }
                     }
                     Ok(())
                 });
+                state.checking = false;
                 state.finish(result);
-                if normal_start && let Err(error) = state.startup_notice(send) {
+                if !startup.is_empty()
+                    && let Err(error) = state.startup_notice(&startup, send)
+                {
                     tracing::warn!(%error, "无法读取插件更新提醒记录");
                 }
-                while let Some(request) = state.receive(&rx, normal_start) {
+                while let Some(request) = state.receive(normal_start) {
                     if state.shared.stopping.load(Ordering::Acquire) {
                         break;
                     }
                     match request {
                         Request::Stop => break,
+                        Request::Wake => continue,
                         Request::Drained(done) => {
                             let _ = done.send(());
                         }
@@ -199,31 +212,7 @@ impl Service {
                                 Err(_) => {}
                             }
                         }
-                        Request::Action(action) => {
-                            let install = match &action {
-                                Action::Install(t) => Some(t.clone()),
-                                _ => None,
-                            };
-                            if !action.quiet() {
-                                state.shared.lock().queued -= 1;
-                                state.error = None;
-                                if let Some(ticket) = &install {
-                                    state.install_errors.remove(ticket);
-                                }
-                                state.publish(true, install.as_deref());
-                            }
-                            let result = state.handle(action);
-                            if let Some(ticket) = install {
-                                let result = result.map_err(|e| format!("{e:#}"));
-                                if let Err(error) = &result {
-                                    state.install_errors.insert(ticket.clone(), error.clone());
-                                }
-                                state.last_install = Some((ticket, result));
-                                state.publish(false, None);
-                            } else {
-                                state.finish(result);
-                            }
-                        }
+                        Request::Action(action) => state.action(action),
                     }
                 }
             })?;
@@ -264,7 +253,7 @@ impl Service {
         self.shared.sync(&self.tx);
     }
 
-    // 和商店操作共用串行队列，连不占 busy 的图片请求也必须在安装握手前结束。
+    // 升级交接前等商店检查和安装任务结束。
     pub fn drained(&self) -> Result<Drain> {
         ensure!(
             !self.shared.draining.swap(true, Ordering::AcqRel),
@@ -299,13 +288,39 @@ struct Detail {
     item: Item,
 }
 
+// 单源直接复用当前线程的连接池，多源才并行分派。
+fn each_source(
+    origins: &mut BTreeMap<String, Origin>,
+    sources: &[Source],
+    task: impl Fn(&Source, &mut Origin) + Sync,
+) {
+    let single = origins.len() == 1;
+    thread::scope(|scope| {
+        let task = &task;
+        for (url, origin) in origins {
+            let Some(source) = sources.iter().find(|s| &s.url == url) else {
+                continue;
+            };
+            if single {
+                task(source, origin);
+            } else {
+                scope.spawn(move || task(source, origin));
+            }
+        }
+    });
+}
+
 struct State {
+    tx: mpsc::SyncSender<Request>,
+    rx: mpsc::Receiver<Request>,
+    pending: VecDeque<Request>,
+    checking: bool,
     routes: PluginRouter,
     refresh: Box<dyn Fn() + Send>,
     config: Arc<ConfigWriter>,
     shared: Arc<Shared>,
     root: PathBuf,
-    cache: PathBuf,
+    cache: Arc<PathBuf>,
     sources: Vec<Source>,
     next_check: Instant,
     auto_update: Option<bool>,
@@ -315,7 +330,6 @@ struct State {
     discovery_order: Vec<String>,
     filter: Option<String>,
     detail: Option<Detail>,
-    icons: BTreeMap<String, Option<Arc<DecodedImage>>>,
     error: Option<String>,
     scan_error: Option<String>,
     install_errors: BTreeMap<String, String>,
@@ -329,12 +343,17 @@ impl State {
         refresh: impl Fn() + Send + 'static,
     ) -> Result<Self> {
         let root = managed::root()?;
+        let (tx, rx) = mpsc::sync_channel(QUEUE_LIMIT);
         Ok(Self {
+            tx,
+            rx,
+            pending: VecDeque::new(),
+            checking: false,
             refresh: Box::new(refresh),
             routes: routes.clone(),
             config: config.clone(),
             shared: Arc::default(),
-            cache: root.with_file_name("store-cache"),
+            cache: Arc::new(root.with_file_name("store-cache")),
             root,
             sources: vec![],
             next_check: Instant::now() + CHECK_INTERVAL,
@@ -345,7 +364,6 @@ impl State {
             discovery_order: vec![],
             filter: None,
             detail: None,
-            icons: BTreeMap::new(),
             error: None,
             scan_error: None,
             install_errors: BTreeMap::new(),
@@ -353,23 +371,124 @@ impl State {
         })
     }
 
-    fn receive(&self, rx: &mpsc::Receiver<Request>, normal_start: bool) -> Option<Request> {
-        // 复用商店线程的阻塞等待。没有检查对象就无限等待；图片请求不能推迟检查。
+    fn receive(&mut self, normal_start: bool) -> Option<Request> {
+        if let Some(request) = self.pending.pop_front() {
+            return Some(request);
+        }
+        // 没有检查对象时无限等待。
         if !normal_start
             || self.shared.draining.load(Ordering::Acquire)
             || self.origins.is_empty()
             || !self.records.values().any(|r| r.current.is_some())
         {
-            return rx.recv().ok();
+            return self.rx.recv().ok();
         }
-        match rx.recv_timeout(self.next_check.saturating_duration_since(Instant::now())) {
+        match self
+            .rx
+            .recv_timeout(self.next_check.saturating_duration_since(Instant::now()))
+        {
             Ok(request) => Some(request),
             Err(mpsc::RecvTimeoutError::Timeout) => Some(Request::CheckUpdates),
             Err(mpsc::RecvTimeoutError::Disconnected) => None,
         }
     }
 
-    fn startup_notice(&self, send: impl FnOnce(Input) -> bool) -> Result<()> {
+    // 等待更新网络时，商店线程仍是快照、缓存和安装记录的唯一写入者。
+    // 仅搜索和翻页能越过检查；其他命令（包括排空回执）保序且有界。
+    fn during_updates<T: Send>(&mut self, work: impl FnOnce() -> T + Send) -> T {
+        let done = AtomicBool::new(false);
+        let wake = self.tx.clone();
+        thread::scope(|scope| {
+            let job = scope.spawn(|| {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+                done.store(true, Ordering::Release);
+                // 队列已满时已有消息可唤醒接收方，不能阻塞等待它腾出位置。
+                let _ = wake.try_send(Request::Wake);
+                result.unwrap_or_else(|e| std::panic::resume_unwind(e))
+            });
+            while self.pending.len() < QUEUE_LIMIT && !done.load(Ordering::Acquire) {
+                match self.rx.recv().expect("商店持有发送端") {
+                    Request::Wake => {}
+                    Request::Action(action @ (Action::Discover(..) | Action::More)) => {
+                        self.action(action);
+                    }
+                    other => self.pending.push_back(other),
+                }
+            }
+            job.join().expect("更新线程异常退出")
+        })
+    }
+
+    fn action(&mut self, action: Action) {
+        let install = match &action {
+            Action::Install(t) => Some(t.clone()),
+            _ => None,
+        };
+        let refresh = matches!(action, Action::Refresh | Action::RefreshAll);
+        if !action.quiet() {
+            self.shared.lock().queued -= 1;
+            self.error = None;
+            if let Some(ticket) = &install {
+                self.install_errors.remove(ticket);
+            }
+            self.checking |= refresh;
+            if !refresh {
+                self.publish(true, install.as_deref());
+            }
+        }
+        let result = self.handle(action);
+        if refresh {
+            self.checking = false;
+        }
+        if let Some(ticket) = install {
+            let result = result.map_err(|e| format!("{e:#}"));
+            if let Err(error) = &result {
+                self.install_errors.insert(ticket.clone(), error.clone());
+            }
+            self.last_install = Some((ticket, result));
+            self.publish(false, None);
+        } else {
+            self.finish(result);
+        }
+    }
+
+    fn startup_tickets(&self) -> (BTreeSet<String>, BTreeSet<String>) {
+        let mut notice = BTreeSet::new();
+        let mut automatic = BTreeSet::new();
+        // 提醒可以包括冲突和换签。先冻结两份范围，搜索消除冲突也不能追加自动安装。
+        for old in self.records.values().filter_map(|r| r.current.as_ref()) {
+            let Some((candidate, item)) = self.selected(&old.id, None) else {
+                continue;
+            };
+            if matches!(item.status, Status::Update | Status::Conflict)
+                && item
+                    .sources
+                    .iter()
+                    .any(|s| self.origins[&s.url].checked.contains(&old.id))
+            {
+                if item.status == Status::Update && self.can_auto_update(old, candidate) {
+                    automatic.insert(item.ticket.clone());
+                }
+                notice.insert(item.ticket);
+            }
+        }
+        (notice, automatic)
+    }
+
+    fn can_auto_update(&self, old: &managed::Release, candidate: &Candidate) -> bool {
+        self.auto_update == Some(true)
+            && self.origins[&candidate.source.url]
+                .checked
+                .contains(&old.id)
+            && old.key == candidate.package.key
+            && Candidate::saved(old).is_ok()
+    }
+
+    fn startup_notice(
+        &self,
+        startup: &BTreeSet<String>,
+        send: impl FnOnce(Input) -> bool,
+    ) -> Result<()> {
         let catalog = self.shared.lock().catalog.clone();
         if catalog.error.is_some() || catalog.updates.is_empty() {
             return Ok(());
@@ -381,9 +500,10 @@ impl State {
         // 启动提醒只数在线确认且高于已提醒记录的版本；角标仍含全部待处理项。
         let mut count = 0;
         for item in catalog.updates.iter().filter(|i| {
-            i.sources
-                .iter()
-                .any(|s| self.origins[&s.url].checked.contains(&i.id))
+            startup.contains(&i.ticket)
+                && i.sources
+                    .iter()
+                    .any(|s| self.origins[&s.url].checked.contains(&i.id))
         }) {
             let version = package::version(&item.version)?;
             if seen.get(&item.id).is_none_or(|old| *old < version) {
@@ -408,6 +528,11 @@ impl State {
             return Ok(false);
         }
         self.records = records;
+        for origin in self.origins.values_mut() {
+            origin
+                .lookup_errors
+                .retain(|id, _| self.records.get(id).is_some_and(|r| r.current.is_some()));
+        }
         if let Some(detail) = &mut self.detail {
             let updated = detail.selected.item(self.records.get(&detail.item.id));
             if detail.item.status != Status::Conflict || updated.status == Status::Installed {
@@ -488,9 +613,15 @@ impl State {
             .filter(|o| installed || o.search.visible.contains(id))
             .filter_map(|o| o.items.get(id))
             .flatten();
-        select(candidates, record, chosen, |c| {
+        let (candidate, mut item) = select(candidates, record, chosen, |c| {
             self.origins[&c.source.url].checked.contains(id)
-        })
+        })?;
+        item.image = assets::icon(
+            candidate,
+            self.origins[&candidate.source.url].feed.as_ref(),
+            None,
+        );
+        Some((candidate, item))
     }
 
     fn discovery_items(&mut self) -> Vec<Item> {
@@ -522,9 +653,6 @@ impl State {
         let managed: BTreeSet<_> = installed.clone().map(|r| r.id.clone()).collect();
         let origins: Vec<_> = self.filtered().collect();
         let decorate = |mut item: Item| {
-            if let Some(image) = self.icons.get(&item.ticket) {
-                item.image.clone_from(image);
-            }
             if let Some(message) = self.install_errors.get(&item.ticket) {
                 item.error = Some(message.clone());
             }
@@ -554,6 +682,7 @@ impl State {
                 .count()
         };
         let mut catalog = Catalog {
+            cache: self.cache.clone(),
             sources: self.sources.clone(),
             source_errors: self
                 .origins
@@ -562,7 +691,13 @@ impl State {
                 .collect(),
             search_errors: origins
                 .iter()
-                .filter_map(|o| o.search.error.clone())
+                .flat_map(|o| {
+                    o.search
+                        .error
+                        .iter()
+                        .chain(o.search.lookup_errors.values())
+                        .cloned()
+                })
                 .collect(),
             check_errors: origins
                 .iter()
@@ -586,6 +721,7 @@ impl State {
             detail: self.detail.as_ref().map(|d| decorate(d.item.clone())),
             last_install: self.last_install.clone(),
             more: origins.iter().any(|o| o.search.more),
+            checking: self.checking,
             busy,
             error: self.error.clone(),
         };
@@ -604,11 +740,33 @@ impl State {
     }
 
     fn check(&mut self, check: Check) -> bool {
-        if matches!(check, Check::Discover { more: false }) {
-            self.discovery_order.clear();
-        }
-        let shared = &self.shared;
         let silent = check == Check::Background;
+        let sources: Vec<_> = self
+            .sources
+            .iter()
+            .filter(|s| {
+                s.enabled && (silent || self.filter.as_ref().is_none_or(|url| *url == s.url))
+            })
+            .cloned()
+            .collect();
+        let shared = self.shared.clone();
+        if let Check::Discover { more } = check {
+            if !more {
+                self.discovery_order.clear();
+                // 新搜索同时作废筛选外的旧结果，不能沿用别的词的页码。
+                for origin in self.origins.values_mut() {
+                    origin.search = Default::default();
+                }
+            }
+            let query = &self.query;
+            each_source(&mut self.origins, &sources, |source, origin| {
+                let keep = || !shared.stopping.load(Ordering::Acquire);
+                if (!more || origin.search.more) && keep() {
+                    origin.discover(source, query, keep);
+                }
+            });
+            return false;
+        }
         // 仅在请求之间确实让路时补查；最后一个请求返回 304 时无需重查。
         let interrupted = AtomicBool::new(false);
         let keep = || {
@@ -618,77 +776,66 @@ impl State {
             }
             !shared.stopping.load(Ordering::Acquire)
         };
-        let query = &self.query;
         let installed: Vec<_> = self
             .records
             .values()
-            .filter_map(|r| r.current.as_ref().map(|p| p.id.as_str()))
+            .filter_map(|r| r.current.as_ref().map(|p| p.id.clone()))
             .collect();
-        // 各源并行；全部未变时不重建快照、不唤醒偏好窗口。
-        let changed = &AtomicBool::new(false);
-        let single = self.origins.len() == 1;
-        thread::scope(|scope| {
-            for (url, origin) in &mut self.origins {
-                // 新搜索同时作废筛选外的旧结果；热停用当前源后不能沿用别的词的页码。
-                match check {
-                    Check::Discover { more: false } => {
-                        origin.search = Default::default();
-                        origin
-                            .lookup_errors
-                            .retain(|id, _| installed.contains(&id.as_str()));
+        let mut changed = false;
+        if !installed.is_empty() && !sources.is_empty() && keep() {
+            let mut updates = sources
+                .iter()
+                .map(|s| {
+                    let origin = self.origins.get_mut(&s.url).expect("启用源");
+                    (s.url.clone(), origin.for_updates(&installed))
+                })
+                .collect();
+            self.during_updates(|| {
+                each_source(&mut updates, &sources, |source, origin| {
+                    if keep()
+                        && let Err(e) = origin.updates(source, &installed, silent, keep)
+                        && !silent
+                    {
+                        origin.error = Some(format!("{e:#}"));
                     }
-                    Check::Discover { more: true } if !origin.search.more => continue,
-                    Check::Refresh | Check::Background if installed.is_empty() => break,
-                    _ => {}
-                }
-                if !silent && self.filter.as_ref().is_some_and(|s| s != url) {
-                    continue;
-                }
-                let source = self
-                    .sources
-                    .iter()
-                    .find(|s| &s.url == url)
-                    .expect("enabled source");
-                let installed = &installed;
-                let mut check_source = move || {
-                    if !keep() {
-                        return;
-                    }
-                    if let Check::Discover { .. } = check {
-                        origin.discover(source, query, keep);
-                    } else {
-                        match origin.updates(source, installed, silent, keep) {
-                            Ok(true) => changed.store(true, Ordering::Relaxed),
-                            Err(e) if !silent => origin.error = Some(format!("{e:#}")),
-                            _ => {}
-                        }
-                    }
-                };
-                // 默认单源沿用商店后台线程及其连接池，多源才并行分派。
-                if single {
-                    check_source();
-                } else {
-                    scope.spawn(check_source);
+                })
+            });
+            let mut disputed = BTreeSet::new();
+            for source in self.sources.iter().filter(|s| s.enabled) {
+                let origin = self.origins.get_mut(&source.url).expect("启用源");
+                if sources.contains(source) {
+                    let update = updates.remove(&source.url).expect("本轮检查的源");
+                    changed |= origin.merge_updates(update, &installed, silent, &mut disputed);
+                } else if silent || self.filter.is_none() {
+                    // 搜索重读配置时可能新增或替换源，不能用它的搜索结果补足启动检查。
+                    origin.checked.clear();
+                    interrupted.store(true, Ordering::Relaxed);
                 }
             }
-        });
+            // 同一 ID 只要有一源结果不一致，就留给用户复查，不能跨源自动安装。
+            for id in &disputed {
+                for origin in self.origins.values_mut() {
+                    origin.checked.remove(id);
+                }
+            }
+        }
         if interrupted.load(Ordering::Relaxed) {
             // 只有本线程能消费排队操作。先处理它们，队列排空后立即补查。
             self.next_check = Instant::now();
         } else if silent || check == Check::Refresh && self.filter.is_none() {
             self.next_check = Instant::now() + CHECK_INTERVAL;
         }
-        changed.load(Ordering::Relaxed)
+        changed
     }
 
-    fn download(&self, candidate: &Candidate) -> Result<()> {
+    fn download(&mut self, candidate: &Candidate) -> Result<()> {
         let r = &candidate.package.release;
         // 一次安装只请求选定源，直接把该源的失败原因交给用户。
         let origin = self
             .origins
             .get(&candidate.source.url)
             .context("插件源已停用")?;
-        let feed = origin.feed.as_ref().context("插件源离线，请刷新")?;
+        let feed = origin.feed.clone().context("插件源离线，请刷新")?;
         // 下架不会删除包文件。静默检查发现未安装项变更后，在用户确认时才复查上架状态。
         if !origin.checked.contains(&r.id) {
             ensure!(
@@ -696,9 +843,28 @@ impl State {
                 "发行信息已变化，请刷新"
             );
         }
-        let bytes = feed
-            .download(&r.id, &r.version)
-            .with_context(|| format!("从「{}」下载失败", candidate.source.name))?;
+        let download = || {
+            feed.download(&r.id, &r.version)
+                .with_context(|| format!("从「{}」下载失败", candidate.source.name))
+        };
+        let bytes = if self.checking {
+            // 启动下载不占用搜索；期间搜索可能发现下架、换版或冲突，落盘前复核原票据。
+            let original = self.records[&r.id].clone();
+            let bytes = self.during_updates(download)?;
+            self.sync()?;
+            ensure!(
+                self.auto_update == Some(true)
+                    && self.records.get(&r.id) == Some(&original)
+                    && self.selected(&r.id, None).is_some_and(|(_, item)| {
+                        item.status == Status::Update && item.ticket == candidate.ticket
+                    })
+                    && self.origins[&candidate.source.url].checked.contains(&r.id),
+                "插件更新已变化，请重新检查"
+            );
+            bytes
+        } else {
+            download()?
+        };
         ensure!(!self.shared.stopping.load(Ordering::Acquire), "商店已关闭");
         self.apply_package(candidate, &bytes)
     }
@@ -723,7 +889,7 @@ impl State {
         enabled
     }
 
-    fn update_all(&mut self, mut tickets: Option<BTreeSet<String>>) -> Result<()> {
+    fn update_all(&mut self, mut tickets: BTreeSet<String>) -> Result<()> {
         self.sync()?;
         // 从已安装项重新选版；票据只缩小范围，不能引用本地包或借详情绕过同版冲突。
         for id in self.records.keys().cloned().collect::<Vec<_>>() {
@@ -736,26 +902,16 @@ impl State {
             let Some((candidate, item)) = self.selected(&id, None) else {
                 continue;
             };
-            if item.status != Status::Update {
+            if item.status != Status::Update || !tickets.remove(&item.ticket) {
                 continue;
             }
-            let confirmed = if let Some(tickets) = &mut tickets {
-                tickets.remove(&item.ticket)
-            } else {
-                // 离线缓存、查询失败、旧清单失效或换签都留给用户手动确认。
-                let origin = &self.origins[&candidate.source.url];
-                self.auto_update == Some(true)
-                    && origin.checked.contains(&id)
-                    && old.key == candidate.package.key
-                    && Candidate::saved(old).is_ok()
-            };
-            if !confirmed {
+            if self.checking && !self.can_auto_update(old, candidate) {
                 continue;
             }
             self.install_batch_item(candidate.clone())?;
         }
         ensure!(
-            tickets.is_none_or(|pending| pending.is_empty()),
+            self.checking || tickets.is_empty(),
             "部分更新已变化，请刷新后重试"
         );
         Ok(())
@@ -786,7 +942,7 @@ impl State {
 
     fn install_batch_item(&mut self, candidate: Candidate) -> Result<()> {
         self.install_errors.remove(&candidate.ticket);
-        self.publish(true, Some(&candidate.ticket));
+        self.publish(!self.checking, Some(&candidate.ticket));
         if let Err(e) = self.download(&candidate) {
             self.install_errors
                 .insert(candidate.ticket, format!("{e:#}"));
@@ -832,7 +988,7 @@ impl State {
                 item.ticket == ticket && matches!(item.status, Status::Install | Status::Update),
                 "请重新选择安装来源"
             );
-            self.download(candidate)
+            self.download(&candidate.clone())
         };
         self.records()?;
         result
@@ -850,61 +1006,32 @@ impl State {
             .get(&candidate.source.url)
             .and_then(|o| o.feed.as_ref());
         item.readme = assets::readme(&candidate, feed, local.as_deref());
-        if candidate.package.release.store.icon.is_some() {
-            item.image = assets::image(&self.cache, &candidate, feed, local.as_deref(), None).ok();
+        let store = &candidate.package.release.store;
+        // 从安装记录恢复详情时没有在线候选，仍可按摘要读取缓存。
+        if item.image.is_none() {
+            item.image = assets::icon(&candidate, None, local.as_deref());
+        }
+        // 本地导入不能把外部截图地址交给加载器。
+        if local.is_none() {
+            item.screenshots = store
+                .screenshots
+                .iter()
+                .map(|shot| Screenshot {
+                    alt: shot.alt.clone(),
+                    image: Arc::new(StoreImage {
+                        url: feed.map(|_| shot.url.clone()),
+                        size: shot.size,
+                        sha256: shot.sha256.clone(),
+                        local: None,
+                    }),
+                })
+                .collect();
         }
         self.detail = Some(Detail {
             selected: candidate,
             local,
             item,
         });
-    }
-
-    fn screenshot(&mut self, index: usize) {
-        let Some(detail) = self.detail.as_mut() else {
-            return;
-        };
-        let shots = &mut detail.item.screenshots;
-        let Some(shot) = shots.get(index) else {
-            return;
-        };
-        if shot.image.is_some() {
-            return;
-        }
-        // 画廊只显示一张图。翻页复用已验签的磁盘缓存，不让多张 64 MiB 原图在两进程常驻。
-        for shot in shots.iter_mut() {
-            shot.image = None;
-        }
-        let shot = &mut shots[index];
-        shot.image = assets::image(&self.cache, &detail.selected, None, None, Some(index)).ok();
-        shot.failed = shot.image.is_none();
-    }
-
-    fn icons(&mut self, ids: Vec<String>) {
-        let mut visible = BTreeMap::new();
-        for id in ids {
-            let Some((candidate, _)) = self.selected(&id, None) else {
-                continue;
-            };
-            if candidate.package.release.store.icon.is_none()
-                || self.shared.stopping.load(Ordering::Acquire)
-            {
-                continue;
-            }
-            let image = self
-                .icons
-                .get(&candidate.ticket)
-                .cloned()
-                .unwrap_or_else(|| {
-                    let feed = self
-                        .origins
-                        .get(&candidate.source.url)
-                        .and_then(|o| o.feed.as_ref());
-                    assets::image(&self.cache, candidate, feed, None, None).ok()
-                });
-            visible.insert(candidate.ticket.clone(), image);
-        }
-        self.icons = visible;
     }
 
     fn handle(&mut self, action: Action) -> Result<()> {
@@ -960,6 +1087,8 @@ impl State {
                 if matches!(action, Action::RefreshAll) {
                     self.filter = None;
                 }
+                // 先发布本轮筛选，避免发现页在全源检查期间提交旧来源。
+                self.publish(false, None);
                 self.check(Check::Refresh);
             }
             Action::Filter(url) => {
@@ -975,8 +1104,6 @@ impl State {
             Action::Detail(id) => self.details(id, None)?,
             Action::Choose { id, url } => self.details(id, Some(url))?,
             Action::CloseDetail => self.detail = None,
-            Action::Visible(ids) => self.icons(ids),
-            Action::Screenshot(i) => self.screenshot(i),
             Action::Import(path) => {
                 self.detail = None;
                 let bytes = island_script::package::read_file(&path)?;
@@ -985,14 +1112,12 @@ impl State {
                     .context("缺少插件包文件名")?
                     .to_string_lossy();
                 let candidate = Candidate::local(&bytes, &name)?;
-                let mut item = candidate.item(self.records.get(&candidate.package.release.id));
-                // 确认本地包前不访问包内声明的外部截图地址。
-                item.screenshots.clear();
+                let item = candidate.item(self.records.get(&candidate.package.release.id));
                 self.open(candidate, item, Some(bytes));
             }
             Action::Install(ticket) => self.install(&ticket)?,
             Action::InstallSelected(tickets) => self.install_selected(tickets)?,
-            Action::UpdateAll(tickets) => self.update_all(Some(tickets.into_iter().collect()))?,
+            Action::UpdateAll(tickets) => self.update_all(tickets.into_iter().collect())?,
             Action::AutoUpdate(enabled) => {
                 self.config.submit(vec![ConfigEdit::new(
                     &[source::AUTO_UPDATE],

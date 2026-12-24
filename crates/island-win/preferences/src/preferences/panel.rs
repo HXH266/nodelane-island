@@ -6,6 +6,7 @@ use super::{
     preview::Previews,
     service::Images,
     shortcuts::Shortcuts,
+    store_image::StoreImages,
     ui::*,
 };
 use gpui::{prelude::*, *};
@@ -73,13 +74,13 @@ pub(super) struct Panel {
     pub scroll: ScrollHandle,
     pub plugin_scroll: ScrollHandle,
     visible_channels: Vec<ChannelId>,
-    visible_icons: Vec<(String, String)>,
+    pub store_images: StoreImages,
     pub submitted: HashSet<u64>,
     tracking_channels: bool,
-    tracking_icons: bool,
     pub error: Option<Arc<str>>,
     pub install_error: Option<(String, String)>,
     pub store_request: Option<(u64, Action)>,
+    check_request: Option<u64>,
     update_serial: u64,
     install_serial: u64,
     pub market: Market,
@@ -137,7 +138,7 @@ impl Panel {
             // 最小化后平台可能不再排版，不能靠下一帧把请求和预览纹理清空。
             if !visibility.is_visible() {
                 p.watch_channels(Vec::new(), cx);
-                p.watch_icons(Vec::new(), cx);
+                p.store_images.finish(w, cx);
                 p.previews.begin(w);
                 if let Err(e) = p.previews.finish(&p.service, w) {
                     p.error = Some(e.to_string().into());
@@ -172,13 +173,13 @@ impl Panel {
             scroll: ScrollHandle::new(),
             plugin_scroll: ScrollHandle::new(),
             visible_channels: Vec::new(),
-            visible_icons: Vec::new(),
+            store_images: StoreImages::default(),
             submitted: HashSet::new(),
             tracking_channels: false,
-            tracking_icons: false,
             error: None,
             install_error: None,
             store_request: None,
+            check_request: None,
             update_serial: 0,
             install_serial: 0,
             market: Market::new(window, cx),
@@ -200,22 +201,6 @@ impl Panel {
         }
     }
 
-    fn watch_icons(&mut self, items: Vec<(String, String)>, cx: &mut Context<Self>) {
-        // 切源或换版后 ID 可能不变，后台按票据缓存图标。
-        if items != self.visible_icons
-            && self
-                .post(
-                    Command::Store(Action::Visible(
-                        items.iter().map(|(id, _)| id.clone()).collect(),
-                    )),
-                    cx,
-                )
-                .is_some()
-        {
-            self.visible_icons = items;
-        }
-    }
-
     pub fn channel_grid(
         &mut self,
         grid: Div,
@@ -224,21 +209,16 @@ impl Panel {
     ) -> Div {
         self.tracking_channels = true;
         let weak = cx.weak_entity();
-        visible_items(grid, ids, move |visible, cx| {
+        // 渠道预览以最终裁剪结果为准，文字换行和窗口缩放都不靠估计行高。
+        grid.on_children_prepainted(move |bounds, w, cx| {
+            let clip = w.content_mask().bounds;
+            let visible = bounds
+                .iter()
+                .zip(&ids)
+                .filter(|(rect, _)| w.is_visible() && clip.intersects(rect))
+                .filter_map(|(_, id)| id.clone())
+                .collect();
             let _ = weak.update(cx, |p, cx| p.watch_channels(visible, cx));
-        })
-    }
-
-    pub fn icon_grid(
-        &mut self,
-        grid: Div,
-        ids: Vec<Option<(String, String)>>,
-        cx: &Context<Self>,
-    ) -> Div {
-        self.tracking_icons = true;
-        let weak = cx.weak_entity();
-        visible_items(grid, ids, move |visible, cx| {
-            let _ = weak.update(cx, |p, cx| p.watch_icons(visible, cx));
         })
     }
 
@@ -276,9 +256,12 @@ impl Panel {
         let request = match &command {
             Command::Store(action) if !action.quiet() => {
                 // 已运行的宿主可能还在检查更新；接受外部导入，先显示读取状态。
-                if self.store_request.is_some()
-                    || self.snapshot.store.busy && !matches!(action, Action::Import(_))
-                {
+                let blocked = match action {
+                    Action::Discover(..) | Action::More => self.search_busy(),
+                    Action::Import(_) => self.store_request.is_some(),
+                    _ => self.store_busy(),
+                };
+                if blocked {
                     return None;
                 }
                 Some(action.clone())
@@ -313,14 +296,25 @@ impl Panel {
                 self.install_error = None;
             }
             self.message = None;
-            self.store_request = Some((serial, action));
+            if matches!(action, Action::Refresh | Action::RefreshAll) {
+                self.check_request = Some(serial);
+            } else {
+                self.store_request = Some((serial, action));
+            }
             cx.notify();
         }
         Some(serial)
     }
 
     pub fn store_busy(&self) -> bool {
-        self.store_request.is_some() || self.snapshot.store.busy
+        self.search_busy() || self.check_request.is_some() || self.snapshot.store.checking
+    }
+
+    pub fn search_busy(&self) -> bool {
+        // 等全源检查先发布重置后的筛选，不能把旧来源的搜索词发到其他源。
+        self.store_request.is_some()
+            || self.snapshot.store.busy
+            || self.check_request.is_some() && !self.snapshot.store.checking
     }
 
     pub fn update_pending(&self) -> bool {
@@ -465,12 +459,15 @@ impl Panel {
                 // 重试成功时只撤下宿主已清除的那条回执，保留后来出现的本地错误。
                 self.error.take_if(|shown| Arc::ptr_eq(shown, old));
             }
-            // 序号只确认转交。商店另有消息泵，必须同时等到它发布空闲快照。
+            // 序号只确认转交。搜索可先于更新检查完成，不能互相消费回执。
+            let checked = self
+                .check_request
+                .take_if(|id| serial >= *id && !next.store.checking && !next.store.busy);
             let delivered = self
                 .store_request
                 .take_if(|(id, _)| serial >= *id && !next.store.busy);
             let accepted = next.store.error.is_none();
-            if delivered.is_some()
+            if (delivered.is_some() || checked.is_some())
                 && !matches!(self.page, Page::Plugins | Page::Store)
                 && let Some(e) = &next.store.error
             {
@@ -538,6 +535,13 @@ impl Panel {
                     self.finish_leave(leave, w, cx);
                 }
             }
+            if checked.is_some()
+                && accepted
+                && self.snapshot.store.source_errors.is_empty()
+                && self.snapshot.store.check_errors.is_empty()
+            {
+                self.completed("已检查更新".into(), cx);
+            }
             if let Some((_, action)) = delivered
                 && accepted
             {
@@ -579,7 +583,7 @@ impl Panel {
                         None
                     }
                     Action::Choose { .. } => {
-                        self.market.reset_gallery();
+                        self.market.shot = 0;
                         None
                     }
                     Action::RemoveSource(_) => Some("已移除插件源".into()),
@@ -600,11 +604,6 @@ impl Panel {
                             .all(|t| !catalog.updates.iter().any(|i| i.ticket == *t)) =>
                     {
                         Some(format!("已更新 {} 个插件", tickets.len()))
-                    }
-                    Action::Refresh | Action::RefreshAll
-                        if catalog.source_errors.is_empty() && catalog.check_errors.is_empty() =>
-                    {
-                        Some("已检查更新".into())
                     }
                     _ => None,
                 };
@@ -878,7 +877,7 @@ impl Render for Panel {
         self.fields.visible.clear();
         self.previews.begin(w);
         self.tracking_channels = false;
-        self.tracking_icons = false;
+        self.store_images.begin(&self.snapshot.store.cache, w, cx);
         let body = column()
             .w_full()
             .p(pad)
@@ -887,9 +886,6 @@ impl Render for Panel {
         let body = body.child(self.page_content(width, w, cx));
         if !self.tracking_channels {
             self.watch_channels(Vec::new(), cx);
-        }
-        if !self.tracking_icons {
-            self.watch_icons(Vec::new(), cx);
         }
         self.fields.finish(w, cx);
         if let Err(e) = self.previews.finish(&self.service, w) {
@@ -924,7 +920,9 @@ impl Render for Panel {
                 d.child(row().justify_center().pb(space::LG).child(bar))
             })
             .children(self.welcome_bar(pad, cx));
+        let images = self.store_images.clone();
         row()
+            .on_children_prepainted(move |_, w, cx| images.finish(w, cx))
             .size_full()
             .gap_0()
             .bg(c.bg)

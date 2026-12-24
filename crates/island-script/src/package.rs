@@ -13,12 +13,10 @@ pub use store::public_https_url;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use island_core::{activity::HOST_ALERT_CHANNEL, prefs::PluginIcon};
-use ring::{
-    digest::{SHA256, digest},
-    signature::{Ed25519KeyPair, KeyPair},
-};
+pub use island_http::sha256;
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fmt::Write, fs::File, io::Read, path::Path};
+use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
 use url::Url;
 
 type Files = BTreeMap<String, Vec<u8>>;
@@ -136,14 +134,6 @@ pub struct Screenshot {
     pub alt: String,
     pub size: u64,
     pub sha256: String,
-}
-
-pub fn sha256(bytes: &[u8]) -> String {
-    let mut hex = String::with_capacity(64);
-    for byte in digest(&SHA256, bytes).as_ref() {
-        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
-    }
-    hex
 }
 
 /// 发布、下架和受管安装共用短 ID 规则。

@@ -9,13 +9,16 @@ build = "../../island/build.rs"
 [dependencies]
 anyhow = "1"
 async-channel = "2"
+# 复用 GPUI 依赖中的异步信号量，快速滚动时不给每个离屏资源占一条线程。
+async-lock = "3"
 gpui = { package = "gpui-pre", version = "=0.3.16", default-features = false }
 gpui_windows = { package = "gpui-pre-windows", version = "=0.3.16", default-features = false, features = ["d3d11"] }
 gpui-component = "=0.13.0"
 gpui-base = { version = "=0.13.0", default-features = false }
 gpui-kit-assets = "=0.13.0"
-image = { version = "0.25", default-features = false }
+image.workspace = true
 island-core = { path = "../../island-core" }
+island-http = { path = "../../island-http" }
 island-win = { path = ".." }
 # 复用 GPUI 已引入的时间库解析插件源的带时区时间，按本地日期展示。
 jiff = "0.2"

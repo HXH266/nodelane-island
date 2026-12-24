@@ -1,9 +1,6 @@
 use super::{Command, Down, Error, Inbox, Signals, Snapshot, State, Up, preview::Tile};
 use gpui::{RenderImage, Window};
-use island_core::{
-    prefs::{PrefsNode as Node, store::Action},
-    view::DecodedImage,
-};
+use island_core::{prefs::PrefsNode as Node, view::DecodedImage};
 use std::{
     collections::HashMap,
     io,
@@ -110,21 +107,8 @@ impl Images {
         }
     }
 
-    // 截图可能有数百万像素；在服务线程转直通 BGRA，窗口只接收可绘制的帧。
-    fn prepare(&self, snapshot: &Snapshot, visible: &[String]) -> Self {
-        let store = &snapshot.store;
-        let icons = snapshot.plugins.iter().filter_map(|p| p.image.as_ref());
-        let cards = store
-            .items
-            .iter()
-            .chain(&store.updates)
-            .filter(|item| visible.contains(&item.id))
-            .filter_map(|item| item.image.as_ref());
-        let detail = store.detail.iter().flat_map(|item| {
-            item.image
-                .iter()
-                .chain(item.screenshots.iter().filter_map(|s| s.image.as_ref()))
-        });
+    // 插件运行时的预乘 BGRA 在服务线程转为可绘制帧。
+    fn prepare(&self, snapshot: &Snapshot) -> Self {
         let mut next = Self::default();
         let mut add = |image: &DecodedImage| {
             let key = (image.source_hash, image.width, image.height);
@@ -137,7 +121,7 @@ impl Images {
                 slot.insert(frame);
             }
         };
-        for image in icons.chain(cards).chain(detail) {
+        for image in snapshot.plugins.iter().filter_map(|p| p.image.as_ref()) {
             add(image);
         }
         if let Some(page) = snapshot.session.as_ref().and_then(|s| s.page.as_deref()) {
@@ -248,9 +232,6 @@ impl Service {
             (
                 Some(Command::VisibleChannels(_)),
                 Command::VisibleChannels(_)
-            ) | (
-                Some(Command::Store(Action::Visible(_))),
-                Command::Store(Action::Visible(_))
             )
         ) {
             queue.commands.pop();
@@ -296,7 +277,6 @@ fn serve(mut source: Source, data: &Mutex<Exchange>, wakes: &Signals) -> Result<
     let _apartment = crate::native::Apartment::init()?;
     let mut renderer = None;
     let mut images = Images::default();
-    let mut visible = Vec::new();
     let mut pending = 0;
     loop {
         let mut update = match &source {
@@ -324,11 +304,6 @@ fn serve(mut source: Source, data: &Mutex<Exchange>, wakes: &Signals) -> Result<
         };
         if let Some(id) = activated {
             Up::Activated(id).send()?;
-        }
-        for command in &commands {
-            if let Command::Store(Action::Visible(ids)) = command {
-                visible.clone_from(ids);
-            }
         }
         match &mut source {
             Source::Host(_) => {
@@ -362,7 +337,7 @@ fn serve(mut source: Source, data: &Mutex<Exchange>, wakes: &Signals) -> Result<
             wakes.notify();
         }
         if let Some((serial, mut snapshot)) = update.take() {
-            images = images.prepare(&snapshot, &visible);
+            images = images.prepare(&snapshot);
             let next_images = Images(images.0.clone());
             let mut slot = data.lock().expect("preferences exchange");
             if let Some((_, unread, _)) = &slot.latest {

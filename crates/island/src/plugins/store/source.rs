@@ -106,6 +106,7 @@ pub(super) struct Search {
     pub total_hits: Option<usize>,
     pub more: bool,
     pub error: Option<String>,
+    pub lookup_errors: BTreeMap<String, String>,
     skip: usize,
 }
 
@@ -115,6 +116,10 @@ pub(super) struct Origin {
     pub search: Search,
     // 只有在线查过、此后未见变更的 ID 才能免复查；签名缓存本身不授予自动更新资格。
     pub checked: BTreeSet<String>,
+    // 只在更新在途时分别记录两侧已完成的 ID，合并时识别同源的交叠查询。
+    refreshed: Option<BTreeSet<String>>,
+    // 增量 Catalog 明确撤销的 ID 可能未安装，也可能是搜索期间首次出现的 ID。
+    invalidated: BTreeSet<String>,
     pub feed: Option<Feed>,
     cursor: Option<feed::Cursor>,
     pub error: Option<String>,
@@ -175,7 +180,6 @@ impl Origin {
     fn connect(&mut self, source: &Source) -> Result<&Feed> {
         if self.feed.is_none() {
             self.feed = Some(Feed::connect(&source.url).context("无法连接插件源")?);
-            self.error = None;
         }
         Ok(self.feed.as_ref().expect("已连接插件源"))
     }
@@ -205,7 +209,7 @@ impl Origin {
                 hits.push((id, hit.downloads));
             }
         }
-        if let Err(e) = self.lookup(source, &hits, false, &keep) {
+        if let Err(e) = self.lookup(source, &hits, true, &keep) {
             self.search.error = Some(format!("搜索「{}」失败：{e:#}", source.name));
         }
         self.search.page.extend(hits.into_iter().map(|(id, _)| id));
@@ -232,19 +236,106 @@ impl Origin {
         }
     }
 
+    // 更新检查只借用已安装项的验签缓存。搜索词、分页和磁盘缓存仍归商店线程。
+    pub fn for_updates(&mut self, installed: &[String]) -> Self {
+        self.refreshed = Some(BTreeSet::new());
+        Self {
+            refreshed: Some(BTreeSet::new()),
+            items: installed
+                .iter()
+                .filter_map(|id| Some((id.clone(), self.items.get(id)?.clone())))
+                .collect(),
+            checked: self.checked.clone(),
+            feed: self.feed.clone(),
+            cursor: self.cursor.clone(),
+            error: self.error.clone(),
+            ..Default::default()
+        }
+    }
+
+    fn tickets(&self, id: &str) -> impl Iterator<Item = &str> {
+        self.items
+            .get(id)
+            .into_iter()
+            .flatten()
+            .map(|c| c.ticket.as_str())
+    }
+
+    pub fn merge_updates(
+        &mut self,
+        mut update: Self,
+        installed: &[String],
+        silent: bool,
+        disputed: &mut BTreeSet<String>,
+    ) -> bool {
+        let Some(searched) = self.refreshed.take() else {
+            // 期间停用又启用同一 URL，旧源的在途结果不再有效。
+            self.checked.clear();
+            return false;
+        };
+        let refreshed = update.refreshed.take().unwrap_or_default();
+        let dirty = !refreshed.is_empty();
+        let changed = dirty || self.error != update.error;
+        // 检查只复查已安装项；其间新搜到的未安装项仍以在线源优先。
+        // 即使 Catalog 跨页失败，也不能恢复它明确撤销的确认。
+        self.checked.retain(|id| {
+            update.checked.contains(id)
+                || searched.contains(id)
+                    && !update.invalidated.contains(id)
+                    && installed.binary_search(id).is_err()
+        });
+        // 新搜索可能在另一源隐藏了同版冲突，不能仅撤销当前源的确认。
+        for id in &searched {
+            if (refreshed.contains(id) || update.items.contains_key(id))
+                && !self.tickets(id).eq(update.tickets(id))
+            {
+                disputed.insert(id.clone());
+            }
+        }
+        if self.feed.is_none() {
+            self.feed = update.feed;
+        }
+        self.error = update.error;
+        self.cursor = update.cursor;
+        for id in refreshed {
+            if !update.checked.contains(&id) {
+                continue;
+            }
+            self.lookup_errors.remove(&id);
+            if searched.contains(&id) {
+                // 晚发搜索已看到下架或换版时不回滚。
+                continue;
+            }
+            self.checked.insert(id.clone());
+            if let Some(entries) = update.items.remove(&id) {
+                self.items.insert(id, entries);
+            } else {
+                self.items.remove(&id);
+            }
+        }
+        if !silent {
+            self.lookup_errors.extend(update.lookup_errors);
+        }
+        if dirty {
+            self.persist();
+        }
+        changed
+    }
+
     pub fn updates(
         &mut self,
         source: &Source,
-        installed: &[&str],
+        installed: &[String],
         silent: bool,
         keep: impl Fn() -> bool,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         self.connect(source)?;
         ensure!(keep(), "检查已中断");
         let since = if silent { self.cursor.as_ref() } else { None };
         let feed = self.feed.as_ref().expect("已连接插件源");
         let invalidate = |id: &str| {
             self.checked.remove(id);
+            self.invalidated.insert(id.to_owned());
         };
         let next = feed
             .catalog(since, &keep, invalidate)
@@ -255,46 +346,49 @@ impl Origin {
         // 按本机 ID 查一次即可去重。304 也要补查新装和上次失败的项。
         let pending: Vec<_> = installed
             .iter()
-            .copied()
             .filter(|id| !self.checked.contains(*id))
+            // 注册页没有下载量，沿用原值；并发搜索命中时合并阶段保留搜索结果。
             .map(|id| {
                 (
-                    id.to_owned(),
+                    id.clone(),
                     self.items.get(id).and_then(|v| v.first()?.downloads),
                 )
             })
             .collect();
-        self.lookup(source, &pending, silent, &keep)?;
-        let dirty = !pending.is_empty();
+        self.lookup(source, &pending, false, &keep)?;
         self.cursor = Some(next);
-        if dirty {
-            self.persist();
-        }
-        Ok(self.error.take().is_some() || dirty)
+        self.error = None;
+        Ok(())
     }
 
     fn lookup(
         &mut self,
         source: &Source,
         hits: &[(String, Option<u64>)],
-        silent: bool,
+        discovery: bool,
         keep: &impl Fn() -> bool,
     ) -> Result<()> {
         let feed = self.feed.as_ref().expect("已连接插件源");
+        // 同一 ID 的搜索和更新可同时完成，失败或重试只改各自页面的提示。
+        let errors = if discovery {
+            &mut self.search.lookup_errors
+        } else {
+            &mut self.lookup_errors
+        };
         // 按商店分页并发读取注册页，批间仍允许前台操作抢占。
         for batch in hits.chunks(PAGE) {
             ensure!(keep(), "检查已中断");
-            let versions = feed.versions_batch(batch.iter().map(|(id, _)| id.as_str()))?;
-            for ((id, downloads), versions) in batch.iter().zip(versions) {
-                let cached = self.items.get(id).map_or(&[][..], Vec::as_slice);
-                let result = versions.and_then(|versions| {
-                    candidates(feed, source, id, *downloads, cached, versions, keep)
-                });
+            let results = candidates(feed, source, batch, &self.items, keep)?;
+            for ((id, _), result) in batch.iter().zip(results) {
                 ensure!(keep(), "检查已中断");
+                // 每项的候选和确认一起交付；下一项中断也不能让旧包沿用新确认。
+                if let Some(refreshed) = &mut self.refreshed {
+                    refreshed.insert(id.clone());
+                }
                 // 单项失败保留签名缓存，继续检查同源其他插件。只有中断才停止推进游标。
                 match result {
                     Ok(candidates) => {
-                        self.lookup_errors.remove(id);
+                        errors.remove(id);
                         self.checked.insert(id.to_owned());
                         if candidates.is_empty() {
                             self.items.remove(id);
@@ -304,10 +398,8 @@ impl Origin {
                     }
                     Err(error) => {
                         self.checked.remove(id);
-                        if !silent {
-                            let message = format!("检查「{}」的 {id} 失败：{error:#}", source.name);
-                            self.lookup_errors.insert(id.to_owned(), message);
-                        }
+                        let message = format!("检查「{}」的 {id} 失败：{error:#}", source.name);
+                        errors.insert(id.to_owned(), message);
                     }
                 }
             }
@@ -319,46 +411,80 @@ impl Origin {
 fn candidates(
     feed: &Feed,
     source: &Source,
-    id: &str,
-    downloads: Option<u64>,
-    cached: &[Candidate],
-    versions: Vec<feed::Release>,
-    keep_going: impl Fn() -> bool,
-) -> Result<Vec<Candidate>> {
-    let mut versions: Vec<_> = versions
-        .into_iter()
-        .filter_map(|v| Some((version(&v.version).ok()?, v)))
-        .collect();
-    versions.sort_unstable_by_key(|v| std::cmp::Reverse(v.0));
-    let mut candidates = Vec::new();
-    for (_, release) in versions {
-        ensure!(keep_going(), "商店已关闭");
-        let v = release.version;
-        // NuShelf 版本不可覆盖，本次注册页列出的已有版本可复用验签结果。
-        let mut candidate = if let Some(c) = cached.iter().find(|c| c.package.release.version == v)
-        {
-            Candidate {
-                downloads,
-                ..c.clone()
+    batch: &[(String, Option<u64>)],
+    cache: &BTreeMap<String, Vec<Candidate>>,
+    keep: &impl Fn() -> bool,
+) -> Result<Vec<Result<Vec<Candidate>>>> {
+    let pages = feed.versions_batch(batch.iter().map(|(id, _)| id.as_str()))?;
+    let mut results = Vec::with_capacity(batch.len());
+    let mut versions = Vec::with_capacity(batch.len());
+    for page in pages {
+        let mut listed = Vec::new();
+        results.push(page.map(|releases| {
+            listed.extend(
+                releases
+                    .into_iter()
+                    .filter_map(|r| Some((version(&r.version).ok()?, r))),
+            );
+            listed.sort_unstable_by_key(|v| v.0);
+            Vec::<Candidate>::new()
+        }));
+        versions.push(listed);
+    }
+    // 每轮每个 ID 最多查一个版本；只有验签不通过或不兼容才回退，避免预取全部历史清单。
+    loop {
+        ensure!(keep(), "检查已中断");
+        let mut pending = Vec::new();
+        for (i, result) in results.iter_mut().enumerate() {
+            let Ok(found) = result else { continue };
+            let (id, downloads) = &batch[i];
+            while found.last().is_none_or(|c| c.incompatible.is_some()) {
+                let Some((_, release)) = versions[i].pop() else {
+                    break;
+                };
+                // NuShelf 版本不可覆盖，只有注册页仍列出的版本才可复用验签结果。
+                let cached = cache
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .find(|c| c.package.release.version == release.version);
+                let Some(c) = cached else {
+                    pending.push((i, release));
+                    break;
+                };
+                found.push(Candidate {
+                    downloads: *downloads,
+                    published: release.published,
+                    ..c.clone()
+                });
             }
-        } else {
-            let xml = feed.manifest(id, &v)?;
-            let Ok(p) = package::verify_manifest(&xml) else {
-                continue;
-            };
-            if p.release.id != id || p.release.version != v {
-                continue;
+        }
+        if pending.is_empty() {
+            return Ok(results);
+        }
+        let requests = pending
+            .iter()
+            .map(|(i, r)| (batch[*i].0.as_str(), r.version.as_str()));
+        let manifests = feed.manifests_batch(requests)?;
+        for ((i, release), xml) in pending.into_iter().zip(manifests) {
+            let (id, downloads) = &batch[i];
+            let candidate = xml.and_then(|xml| {
+                let Ok(p) = package::verify_manifest(&xml) else {
+                    return Ok(None);
+                };
+                if p.release.id != *id || p.release.version != release.version {
+                    return Ok(None);
+                }
+                Candidate::new(p, source.clone(), *downloads).map(Some)
+            });
+            match candidate {
+                Ok(Some(mut c)) => {
+                    c.published = release.published;
+                    results[i].as_mut().expect("已读取注册页").push(c);
+                }
+                Ok(None) => {}
+                Err(e) => results[i] = Err(e),
             }
-            Candidate::new(p, source.clone(), downloads)?
-        };
-        // 搜索命中的最新版未必兼容，只取当前候选版本的发布时间。
-        candidate.published = release.published;
-        // 降序遍历，首个兼容版本即为本源最高可用版本。
-        let found = candidate.incompatible.is_none();
-        candidates.push(candidate);
-        if found {
-            break;
         }
     }
-    Ok(candidates)
 }

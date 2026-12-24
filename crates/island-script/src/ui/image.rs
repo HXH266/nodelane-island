@@ -64,7 +64,7 @@ impl crate::PluginSpec {
     }
 }
 
-/// 商店和离线 Header 均在后台复用 ui.image 的 WIC 路径。
+/// 宿主更新提示和离线 Header 在后台复用 ui.image 的 WIC 路径。
 pub fn decode_image(
     bytes: &[u8],
     size: Option<Size>,

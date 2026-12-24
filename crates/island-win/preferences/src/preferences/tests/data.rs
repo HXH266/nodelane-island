@@ -9,14 +9,14 @@ use island_core::{
         ActionId, ChannelMeta, Number, NumericConstraints, PluginHealth, PluginIcon, PrefsInput,
         PrefsNode, PrefsPage, PrefsTextStyle, PrefsTone, PreviewResponse, SettingSpec, SettingType,
         SettingValue, SettingsSchema, Subpage, Subview, SummaryMetric,
-        store::{Action, Item, Screenshot, Source, Status},
+        store::{Action, Item, Screenshot, Source, Status, StoreImage},
         window::{
             Activity, AppUpdate, ChannelEdit, Installer, MonitorInfo, Plugin, Session, Shortcut,
             UpdateStage,
         },
     },
     stage::WindowMode,
-    view::{DecodedImage, TextStyle, View},
+    view::{TextStyle, View},
 };
 use std::sync::Arc;
 
@@ -876,27 +876,36 @@ pub fn catalog() -> Snapshot {
         .map(String::from)
         .to_vec();
     timer.readme = Some("在停靠区查看剩余时间。展开后可以暂停、继续或追加时间。".into());
-    let pixels = crate::native::PreviewRenderer::new()
+    let mut pixels = crate::native::PreviewRenderer::new()
         .unwrap()
         .pixels(&sample(), Presentation::Expanded, None, 2., 172.)
         .unwrap();
+    crate::native::unpremultiply(&mut pixels.bgra);
+    for pixel in pixels.bgra.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    let mut png = Vec::new();
+    image::ImageEncoder::write_image(
+        image::codecs::png::PngEncoder::new(&mut png),
+        &pixels.bgra,
+        pixels.width,
+        pixels.height,
+        image::ExtendedColorType::Rgba8,
+    )
+    .unwrap();
     timer.screenshots = vec![
         Screenshot {
             alt: "展开查看剩余时间与计时进度".into(),
-            image: Some(Arc::new(DecodedImage {
-                natural: (pixels.width, pixels.height),
-                width: pixels.width,
-                height: pixels.height,
-                source_hash: 1,
-                opaque: pixels.bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
-                bgra: pixels.bgra.into(),
-            })),
-            failed: false,
+            image: Arc::new(StoreImage {
+                size: png.len() as u64,
+                sha256: island_http::sha256(&png),
+                local: Some(png.into_boxed_slice()),
+                url: None,
+            }),
         },
         Screenshot {
             alt: "紧凑呈现".into(),
-            failed: true,
-            image: None,
+            image: Arc::default(),
         },
     ];
     s

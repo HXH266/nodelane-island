@@ -1,5 +1,5 @@
 //! 邀请制平台只收待审包，携带令牌的请求始终直连且禁止跳转。
-use super::{JSON_LIMIT, MIB, Response, address, authorized, query_value};
+use super::{JSON_LIMIT, Response, address, authorized, query_value};
 use anyhow::{Context, Result, bail, ensure};
 use island_script::package;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -130,7 +130,8 @@ impl Portal {
     pub fn screenshot(&self, token: &str, png: &[u8], alt: &str) -> Result<String> {
         let alt = alt.trim();
         ensure!(
-            png.starts_with(b"\x89PNG\r\n\x1a\n") && png.len() as u64 <= 8 * MIB,
+            png.starts_with(b"\x89PNG\r\n\x1a\n")
+                && png.len() as u64 <= island_core::prefs::store::StoreImage::MAX_SCREENSHOT,
             "请使用不超过 8 MiB 的 PNG"
         );
         ensure!(

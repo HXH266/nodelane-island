@@ -4,10 +4,7 @@ use super::{
 };
 use gpui::{Div, ObjectFit, Role, SharedString, div, img, prelude::*};
 use gpui_component::{Disableable, live_region::LiveRegion};
-use island_core::prefs::{
-    PluginIcon,
-    store::{Action, Item, Status},
-};
+use island_core::prefs::store::{Action, Item, Status};
 
 fn present(value: &str) -> Option<&str> {
     (!value.trim().is_empty()).then_some(value)
@@ -102,9 +99,9 @@ impl Panel {
 
     fn store_summary(&self, item: &Item) -> Div {
         let c = self.colors;
-        let icon = item.icon.as_deref().and_then(PluginIcon::parse);
-        let image = item.image.as_deref().and_then(|im| self.images.get(im));
-        let tile = ui::tile_icon(c, &item.id, icon.as_ref(), image, tile::ICON_DETAIL)
+        let tile = self
+            .store_images
+            .icon(c, item, tile::ICON_DETAIL)
             .id("detail-icon")
             .role(Role::Image)
             .aria_label(item.name.clone());
@@ -208,20 +205,18 @@ impl Panel {
             .border(stroke::LINE)
             .border_color(c.line)
             .bg(c.stage);
-        let image = shot.image.as_deref().and_then(|im| self.images.get(im));
-        let status = if shot.failed {
-            "截图暂不可用"
-        } else {
-            "正在加载截图…"
-        };
-        let stage = stage
+        let stage = self
+            .store_images
+            .display(&shot.image, None, |result| match result {
+                Some(Ok(im)) => {
+                    stage.child(img(im.clone()).size_full().object_fit(ObjectFit::Contain))
+                }
+                Some(Err(())) => stage.child(caption(c, "截图暂不可用")),
+                None => stage.child(caption(c, "正在加载截图…")),
+            })
             .id("detail-shot")
             .role(Role::Image)
-            .aria_label(present(&shot.alt).unwrap_or("插件截图").to_owned())
-            .when_some(image, |el, im| {
-                el.child(img(im.clone()).size_full().object_fit(ObjectFit::Contain))
-            })
-            .when(image.is_none(), |el| el.child(caption(c, status)));
+            .aria_label(present(&shot.alt).unwrap_or("插件截图").to_owned());
 
         let counter = LiveRegion::new("shot-count", format!("{} / {count}", index + 1))
             .flex_shrink_0()
@@ -241,21 +236,13 @@ impl Panel {
         } else {
             bar.child(counter)
         };
-        // 只按图片区域的裁剪结果请求，图注进入视口不算图片可见。
-        let panel = cx.weak_entity();
-        Some(ui::visible_items(
+        Some(
             column()
                 .gap(space::XS)
                 .flex_shrink_0()
                 .child(stage)
                 .child(bar),
-            vec![Some(index), None],
-            move |visible, cx| {
-                if let [index] = visible.as_slice() {
-                    let _ = panel.update(cx, |p, cx| p.set_shot(*index, cx));
-                }
-            },
-        ))
+        )
     }
 }
 
