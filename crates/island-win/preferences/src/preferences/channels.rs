@@ -10,7 +10,7 @@ impl Panel {
             .iter()
             .filter(|p| p.health.running())
             .collect();
-        let mut page = column().gap(space::SECTION).child(title("打扰与渠道"));
+        let mut page = column().gap(space::SECTION).child(title("通知与提醒"));
         if self.channel_target.is_none() {
             page = page.child(self.sound_settings(cx));
         }

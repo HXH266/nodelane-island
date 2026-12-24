@@ -84,12 +84,12 @@ fn dock_position(
     use DockPosition::*;
     let options = [
         (TopLeft, "上左"),
-        (TopCenter, "上中"),
+        (TopCenter, "顶部居中"),
         (TopRight, "上右"),
         (LeftCenter, "左侧居中"),
         (RightCenter, "右侧居中"),
         (BottomLeft, "下左"),
-        (BottomCenter, "下中"),
+        (BottomCenter, "底部居中"),
         (BottomRight, "下右"),
     ];
     let focus = w
@@ -218,10 +218,10 @@ fn dock_position(
         }
     }));
     let stand = |width, height| div().w(width).h(height).rounded_full().bg(c.secondary);
-    focus_target(row())
-        .gap(space::LG)
+    focus_target(column())
+        .items_center()
+        .gap(space::SM)
         .when(locked, |r| r.opacity(0.5))
-        .child(label)
         .child(
             column()
                 .gap_0()
@@ -230,6 +230,7 @@ fn dock_position(
                 .child(stand(space::XS, space::XS))
                 .child(stand(control::HEIGHT, stroke::STRONG)),
         )
+        .child(label)
 }
 
 fn project_links(c: Colors, notify: impl Fn(&str, &mut Window, &mut App) + 'static) -> Div {
@@ -319,14 +320,18 @@ fn project_links(c: Colors, notify: impl Fn(&str, &mut Window, &mut App) + 'stat
         )
 }
 
+pub(super) fn app_logo() -> Arc<Image> {
+    static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Ico,
+            include_bytes!(concat!(env!("OUT_DIR"), "/island.ico")).to_vec(),
+        ))
+    });
+    LOGO.clone()
+}
+
 impl Panel {
     fn app_update(&self, compact: bool, cx: &Context<Self>) -> Div {
-        static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
-            Arc::new(Image::from_bytes(
-                ImageFormat::Ico,
-                include_bytes!(concat!(env!("OUT_DIR"), "/island.ico")).to_vec(),
-            ))
-        });
         let c = self.colors;
         let env = &self.snapshot.environment;
         let action = |id, label, command: Command| {
@@ -465,7 +470,7 @@ impl Panel {
             .child(status);
         let brand = row()
             .gap(space::LG)
-            .child(img(LOGO.clone()).flex_shrink_0().size(if compact {
+            .child(img(app_logo()).flex_shrink_0().size(if compact {
                 tile::ICON_DETAIL
             } else {
                 layout::ABOUT_LOGO
@@ -499,7 +504,7 @@ impl Panel {
         if let AppUpdate::Available(_, notes, _) = &env.update {
             header = header
                 .when(!notes.trim().is_empty(), |el| {
-                    el.child(divider(c)).child(notes.trim().to_owned())
+                    el.child(setting_divider(c)).child(notes.trim().to_owned())
                 })
                 .when_some(hint, |el, text| el.child(caption(c, text)));
         }
@@ -515,13 +520,13 @@ impl Panel {
         let locked = self.snapshot.config_error.is_some();
         let (label, hint, enabled, apps) = match mode {
             WindowMode::Fullscreen => (
-                "全屏时隐藏 NodeLane Island",
+                "全屏时隐藏",
                 "白名单应用全屏时，岛照常显示。",
                 policy.fullscreen,
                 &policy.fullscreen_allowlist,
             ),
             WindowMode::Maximized => (
-                "最大化时隐藏 NodeLane Island",
+                "最大化时隐藏",
                 "非白名单应用最大化时，工作区内的停靠区缩成小黑条，悬停即可恢复。任务栏内照常显示。",
                 policy.maximized,
                 &policy.maximized_allowlist,
@@ -572,8 +577,166 @@ impl Panel {
             })
     }
 
-    pub(super) fn environment(&self, w: &mut Window, cx: &mut Context<Self>) -> Div {
+    // 快照只含活动标识和呈现状态，不能用插件预览推断桌面上的正文。
+    fn home_banner(&mut self, w: &Window, cx: &mut Context<Self>) -> Div {
+        use island_core::activity::{ChannelId, Residency};
         let c = self.colors;
+        let snapshot = self.snapshot.clone();
+        let mut active = Vec::new();
+        for (plugin, _) in super::overview::dock(&snapshot) {
+            for a in &plugin.activities {
+                if !a.detached
+                    && a.presentation.is_some()
+                    && plugin.policy.activity_channel(&a.channel).1 != Residency::Off
+                {
+                    let id = ChannelId::new(&plugin.id, &a.channel);
+                    if !active.iter().any(|(existing, _)| existing == &id) {
+                        active.push((id, plugin));
+                    }
+                }
+            }
+        }
+        let (sky, horizon) = if c.dark {
+            (0x172842, 0x42435e)
+        } else {
+            (0xb4d5fa, 0xffe6d7)
+        };
+        let background = linear_gradient(
+            180.,
+            linear_color_stop(rgb(sky), 0.),
+            linear_color_stop(rgb(horizon), 1.),
+        );
+        let banner = column()
+            .relative()
+            .flex_shrink_0()
+            .h(layout::SAMPLE_HEIGHT)
+            .rounded(radius::CARD)
+            .items_center()
+            .justify_center()
+            .bg(background);
+        if snapshot.hidden || active.is_empty() {
+            self.home_preview = None;
+            let label = if snapshot.hidden {
+                "灵动岛已隐藏"
+            } else if snapshot.scanning {
+                "正在加载插件…"
+            } else {
+                "暂无停靠活动"
+            };
+            return banner.child(div().child(label));
+        }
+        let choices: Vec<_> = active.iter().filter(|(_, p)| p.preview).collect();
+        if let Some(index) = choices
+            .iter()
+            .position(|(id, _)| Some(id) == self.home_preview.as_ref())
+        {
+            let (id, plugin) = choices[index];
+            let name = &plugin.name;
+            let stage = match snapshot.previews.get(id) {
+                Some(Ok(response)) => {
+                    self.stage(key(("home", id)), response.clone(), None, name, cx)
+                }
+                result => super::preview::stage_frame(c).child(caption(
+                    c,
+                    if result.is_none() {
+                        "正在加载插件预览…"
+                    } else {
+                        "插件预览暂不可用"
+                    },
+                )),
+            };
+            let mut controls = row().px(space::MD).py(space::SM).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(format!("插件预览 · {name}")),
+            );
+            if choices.len() > 1 {
+                let next = choices[(index + 1) % choices.len()].0.clone();
+                controls = controls.child(button("home-next", "下一个插件").on_click(cx.listener(
+                    move |p, _, _, cx| {
+                        p.home_preview = Some(next.clone());
+                        cx.notify();
+                    },
+                )));
+            }
+            controls = controls.child(button("home-close", "收起").on_click(cx.listener(
+                |p, _, _, cx| {
+                    p.home_preview = None;
+                    cx.notify();
+                },
+            )));
+            let visible = self.channel_grid(
+                column().child(stage.bg(background)),
+                vec![Some(id.clone())],
+                cx,
+            );
+            return group(c).child(visible).child(controls);
+        }
+        self.home_preview = None;
+        let k = snapshot
+            .environment
+            .scale
+            .percent()
+            .map_or(1., |p| f32::from(p) / 100. / w.scale_factor())
+            .clamp(0.75, 1.65);
+        let mut pill = row()
+            .bg(black())
+            .text_color(white())
+            .rounded_full()
+            .px(px(17.) * k)
+            .py(px(9.) * k)
+            .gap(space::MD)
+            .text_size(typography::BODY * k)
+            .line_height(typography::BODY_LINE * k);
+        for (_, plugin) in active.iter().take(3) {
+            pill = pill.child(
+                row()
+                    .max_w(px(124.))
+                    .child(tile_icon(
+                        c,
+                        &plugin.id,
+                        plugin.icon.as_ref(),
+                        plugin.image.as_deref().and_then(|i| self.images.get(i)),
+                        space::SECTION * k,
+                    ))
+                    .child(div().min_w_0().truncate().child(plugin.name.clone())),
+            );
+        }
+        if active.len() > 3 {
+            pill = pill.child(format!("+{}", active.len() - 3));
+        }
+        let mut banner = banner.child(pill).child(
+            div()
+                .absolute()
+                .top(space::MD)
+                .left(space::LG)
+                .map(typography::caption)
+                .child("停靠活动"),
+        );
+        if let Some((id, _)) = choices.first().copied() {
+            let id = id.clone();
+            banner = banner.child(div().absolute().bottom(space::MD).right(space::MD).child(
+                button("appearance-preview", "预览展开").on_click(cx.listener(
+                    move |p, _, _, cx| {
+                        p.home_preview = Some(id.clone());
+                        cx.notify();
+                    },
+                )),
+            ));
+        }
+        banner
+    }
+
+    pub(super) fn environment(
+        &mut self,
+        width: Pixels,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let c = self.colors;
+        let banner = self.home_banner(w, cx);
         let env = &self.snapshot.environment;
         let locked = self.snapshot.config_error.is_some();
         let position = dock_position(c, env.dock_position, locked, w, cx);
@@ -590,7 +753,7 @@ impl Panel {
             setting(c, label, description, control(label, checked, command))
         };
         let monitor = policy(
-            "目标显示器",
+            "显示器",
             env.monitor_policy,
             monitor_options(env),
             Command::Monitor,
@@ -599,7 +762,7 @@ impl Panel {
         )
         .w(control::MONITOR_COMBO);
         let scale = policy(
-            "岛的缩放",
+            "灵动岛大小",
             env.scale,
             IslandScale::options().map(|s| match s.percent() {
                 Some(p) => (s, format!("{p}%")),
@@ -608,25 +771,27 @@ impl Panel {
             Command::Scale,
             locked,
             cx,
-        );
+        )
+        .w(control::MONITOR_COMBO);
         let threshold = policy(
-            "精简触发长度",
+            "自动精简",
             env.minimal_threshold,
             MinimalThreshold::options().map(|t| match t.percent() {
                 Some(p) => (t, format!("工作区的 {p}%")),
-                None => (t, "可用长度上限".into()),
+                None => (t, "占满工作区时".into()),
             }),
             Command::MinimalThreshold,
             locked,
             cx,
-        );
+        )
+        .w(control::MONITOR_COMBO);
         let motion = policy(
-            "降低动态效果",
+            "减少动画",
             env.reduced_motion,
             [
                 (ReducedMotionPolicy::System, "跟随系统"),
-                (ReducedMotionPolicy::Reduced, "始终降低动态"),
-                (ReducedMotionPolicy::Full, "始终完整动效"),
+                (ReducedMotionPolicy::Reduced, "始终减少"),
+                (ReducedMotionPolicy::Full, "完整动画"),
             ],
             Command::Motion,
             locked,
@@ -638,53 +803,53 @@ impl Panel {
         } else {
             "完整动效"
         };
-        let dock = group(c)
+        let split = width >= layout::APPEARANCE_SPLIT;
+        let placement = group(c)
+            .p(space::MD)
+            .gap(space::SM)
+            .justify_center()
+            .when(split, |d| d.w(layout::POSITION_CARD))
+            .child(div().child("停靠位置"))
+            .child(position)
+            .child(caption(c, "也可右键拖动灵动岛调整位置。").text_center());
+        let display = group(c)
+            .justify_center()
+            .when(split, |d| d.flex_1())
+            .child(setting(c, "显示器", None, monitor))
+            .child(setting_divider(c))
+            .child(setting(c, "灵动岛大小", None, scale))
+            .child(setting_divider(c))
             .child(setting(
                 c,
-                "目标显示器",
-                Some("只影响停靠区，拖出的插件留在放置位置。"),
-                monitor,
-            ))
-            .child(divider(c))
-            .child(setting(
-                c,
-                "停靠区位置",
-                Some("点击示意图选择位置，或右键拖动停靠区到屏幕边缘或底部任务栏的左、右侧。"),
-                position,
-            ))
-            .child(divider(c))
-            .child(setting(
-                c,
-                "岛的缩放",
-                Some("选定百分比后，岛的大小不再随系统缩放变化。"),
-                scale,
-            ))
-            .child(divider(c))
-            .child(setting(
-                c,
-                "精简触发长度",
-                Some("横排按工作区宽度、竖排按高度计算。超出时逐个精简低优先级活动。"),
+                "自动精简",
+                Some("空间不足时简化次要内容。"),
                 threshold,
             ));
+        let dock = div()
+            .flex()
+            .gap(space::MD)
+            .when(!split, |d| d.flex_col())
+            .child(placement)
+            .child(display);
 
         let behavior = group(c)
             .child(switch(
-                "避让关闭按钮",
-                Some("在顶部让开窗口和标签页的关闭按钮，以及浏览器的「新建标签页」按钮。贴在桌面顶栏时保持原位。"),
+                "避让窗口关闭按钮",
+                Some("停靠在顶部时，为窗口和标签页按钮留出空间。"),
                 env.avoid_close_buttons,
                 Command::AvoidCloseButtons,
             ))
-            .child(divider(c))
+            .child(setting_divider(c))
             .child(switch(
-                "鼠标停留时展开",
-                Some("鼠标在活动上停稳 0.3 秒后展开，经过时不会展开。单击可立即展开。"),
+                "悬停展开",
+                Some("停留 0.3 秒后展开，单击可立即展开。"),
                 env.expand_on_hover,
                 Command::ExpandOnHover,
             ))
-            .child(divider(c))
+            .child(setting_divider(c))
             .child(setting(
                 c,
-                "降低动态效果",
+                "减少动画",
                 Some(&format!("系统动画：{system} · 当前：{effective}")),
                 row()
                     .flex_wrap()
@@ -715,14 +880,14 @@ impl Panel {
                     Command::AutoHideDock,
                 )),
             ))
-            .child(divider(c))
+            .child(setting_divider(c))
             .child(self.window_hide(WindowMode::Fullscreen, cx))
-            .child(divider(c))
+            .child(setting_divider(c))
             .child(self.window_hide(WindowMode::Maximized, cx))
-            .child(divider(c))
+            .child(setting_divider(c))
             .child(switch(
-                "截图中隐藏 NodeLane Island",
-                Some("开启后，截图和录屏中不显示岛。"),
+                "截图和录屏时隐藏",
+                None,
                 env.hide_policy.screenshot,
                 Command::ScreenshotHide,
             ));
@@ -734,13 +899,24 @@ impl Panel {
             Command::Autostart,
         ));
 
+        let category = |label: &'static str, content: Div| {
+            column()
+                .flex_shrink_0()
+                .gap(space::INSET)
+                .child(section_header(c, heading(label)))
+                .child(content)
+        };
         column()
             .gap(space::SECTION)
-            .child(title("岛与环境"))
-            .child(section("停靠与外观", dock))
-            .child(section("行为与动效", behavior))
-            .child(section("隐藏与捕获", hiding))
-            .child(section("启动", startup))
+            .max_w(layout::APPEARANCE_MAX)
+            .w_full()
+            .mx_auto()
+            .child(title("首页"))
+            .child(banner)
+            .child(category("显示与位置", dock))
+            .child(category("交互与动效", behavior))
+            .child(category("隐藏与隐私", hiding))
+            .child(category("启动", startup))
     }
 
     pub(super) fn about(&self, width: Pixels, cx: &Context<Self>) -> Div {

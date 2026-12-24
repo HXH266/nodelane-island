@@ -21,17 +21,63 @@ fn preview_error(error: &PreviewUnavailable) -> SharedString {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ChannelGroup {
+    Activity,
+    Status,
+    Warning,
+}
+
+impl ChannelGroup {
+    fn from_default(policy: ChannelPolicy) -> Self {
+        match policy {
+            ChannelPolicy::Activity { .. } => Self::Activity,
+            ChannelPolicy::Alert { level: Peek, .. } => Self::Status,
+            ChannelPolicy::Alert {
+                level: Banner | Prominent,
+                ..
+            } => Self::Warning,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Activity => "常驻活动",
+            Self::Status => "状态提醒",
+            Self::Warning => "预警提醒",
+        }
+    }
+}
+
 impl Panel {
     pub(super) fn channel_cards(
         &mut self,
         width: Pixels,
-        entries: Vec<(&Plugin, Channel<'_>)>,
+        mut entries: Vec<(&Plugin, Channel<'_>)>,
         cx: &mut Context<Self>,
     ) -> Div {
         let c = self.colors;
         let mut grid = grid(width, tile::CHANNEL_MIN);
         let mut ids = Vec::with_capacity(entries.len());
-        for (plugin, channel) in entries {
+        // 按声明分组，修改打扰等级时卡片保持原位。隐式提醒默认使用横幅。
+        let group = |(plugin, channel): &(&Plugin, Channel<'_>)| {
+            let (default, _) = plugin
+                .policy
+                .channel_config(channel.name)
+                .expect("偏好渠道均有声明或隐式默认值");
+            ChannelGroup::from_default(default)
+        };
+        entries.sort_by_key(group);
+        let mut previous = None;
+        for entry in entries {
+            let current = group(&entry);
+            if self.channel_target.is_none() && previous != Some(current) {
+                grid = grid.child(heading(current.title()).col_span_full());
+                // 分组标题和卡片共用网格，保持可见项下标与渠道一一对应。
+                ids.push(None);
+                previous = Some(current);
+            }
+            let (plugin, channel) = entry;
             let id = ChannelId::new(&plugin.id, channel.name);
             let tag = key(("channel", &id));
             let meta = plugin.policy.channel_meta.get(channel.name);

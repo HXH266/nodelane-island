@@ -281,7 +281,12 @@ fn rows(c: Colors, in_card: bool, mut items: impl Iterator<Item = Div>) -> Div {
         group(c)
     };
     items.fold(surface.child(first), |g, item| {
-        g.child(divider(c)).child(item)
+        g.child(if in_card {
+            divider(c)
+        } else {
+            setting_divider(c)
+        })
+        .child(item)
     })
 }
 
@@ -523,7 +528,9 @@ impl Form<'_, '_> {
                 let body = self
                     .surface()
                     .gap(spacing(*gap))
-                    .children(title.clone().map(|s| self.display.heading(("card", id), s)));
+                    .children(title.clone().map(|s| {
+                        section_header(self.panel.colors, self.display.heading(("card", id), s))
+                    }));
                 if !self.in_card {
                     self.width -= (space::CARD_X + stroke::LINE) * 2.;
                     self.in_card = true;
@@ -776,7 +783,7 @@ impl Form<'_, '_> {
                     .children(
                         title
                             .clone()
-                            .map(|s| self.display.heading(("settings", id), s)),
+                            .map(|s| section_header(c, self.display.heading(("settings", id), s))),
                     )
                     .child(block)
             }

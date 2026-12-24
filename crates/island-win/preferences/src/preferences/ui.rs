@@ -127,6 +127,14 @@ pub fn divider(c: Colors) -> Div {
     div().w_full().flex_shrink_0().h(stroke::LINE).bg(c.line)
 }
 
+pub fn setting_divider(c: Colors) -> Div {
+    div()
+        .flex_shrink_0()
+        .mx(space::CARD_X)
+        .h(stroke::LINE)
+        .bg(c.line)
+}
+
 pub fn setting(
     c: Colors,
     label: impl Into<SharedString>,
@@ -164,6 +172,20 @@ pub fn setting_row(
                 .children(description),
         )
         .child(control)
+}
+
+pub fn section_header(c: Colors, label: impl IntoElement) -> Div {
+    row()
+        .gap(space::INSET)
+        .child(
+            div()
+                .flex_shrink_0()
+                .w(stroke::STRONG * 2.)
+                .h(typography::NAV_ICON)
+                .rounded_full()
+                .bg(c.accent),
+        )
+        .child(label)
 }
 
 pub fn section(label: impl Into<SharedString>, content: impl IntoElement) -> Div {

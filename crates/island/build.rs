@@ -59,5 +59,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     if !status.success() {
         return Err(format!("Windows SDK rc.exe failed ({status})").into());
     }
+    // MinGW 的链接器需要 COFF 对象，MSVC 可直接读取 Windows 资源。
+    if binary == "island-preferences" && env::var("CARGO_CFG_TARGET_ENV")? == "gnu" {
+        let resource = out.join(format!("{binary}.res"));
+        let input = resource.with_extension("sdk.res");
+        fs::rename(&resource, &input)?;
+        let status = Command::new("windres")
+            .args(["-J", "res", "-O", "coff", "-i"])
+            .arg(input)
+            .arg("-o")
+            .arg(resource)
+            .status()?;
+        if !status.success() {
+            return Err(format!("windres failed ({status})").into());
+        }
+    }
     Ok(())
 }

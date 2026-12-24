@@ -16,7 +16,7 @@ use island_core::prefs::{
 };
 use std::sync::Arc;
 
-const INSTALLED: usize = 0;
+pub(super) const INSTALLED: usize = 0;
 const DISCOVER: usize = 1;
 const UPDATES: usize = 2;
 
@@ -169,7 +169,7 @@ impl Panel {
 
     pub fn welcome_bar(&self, pad: Pixels, cx: &Context<Self>) -> Option<Div> {
         let selected = self.market.welcome.as_ref()?;
-        if self.page != Page::Plugins || self.detail.is_some() {
+        if self.page != Page::Store || self.detail.is_some() {
             return None;
         }
         let installing = matches!(self.store_request, Some((_, Action::InstallSelected(_))));
@@ -227,7 +227,7 @@ impl Panel {
 
     pub fn run_search(&mut self, cx: &mut Context<Self>) {
         if !self.store_busy()
-            && self.page == Page::Plugins
+            && self.page == Page::Store
             && self.detail.is_none()
             && self.market.tab == DISCOVER
             && let Some(query) = self.market.queued.take()
@@ -433,12 +433,12 @@ impl Panel {
         let busy = self.store_busy();
         let locked = busy || snapshot.config_error.is_some();
         let input = self.market.search[tab].read(cx);
-        let composing = self.market.welcome.is_some() && input.is_composing();
+        let composing = tab == DISCOVER && input.is_composing();
         let query = input.text().to_string();
         let failed = catalog.error.is_some()
             || !catalog.search_errors.is_empty()
             || !catalog.check_errors.is_empty();
-        let (label, refresh) = if self.market.welcome.is_some() {
+        let (label, refresh) = if tab == DISCOVER {
             let label = if failed { "重试" } else { "刷新" };
             let search = Action::Discover(query.clone(), catalog.filter.clone());
             (label, Command::Store(search))
@@ -451,7 +451,16 @@ impl Panel {
             ("检查更新", Command::Store(check))
         };
         let mut header = row()
-            .child(title("插件").flex_1())
+            .flex_wrap()
+            .child(
+                title(if tab == DISCOVER {
+                    "插件商店"
+                } else {
+                    "已安装插件"
+                })
+                .flex_1()
+                .min_w(px(134.)),
+            )
             .when(tab == UPDATES, |r| {
                 r.child("启动时自动更新").child(toggle(
                     "auto-update-plugins",
@@ -483,22 +492,22 @@ impl Panel {
                 )
                 .disabled(busy || composing),
             );
-        let weak = cx.weak_entity();
-        let tabs = selector(
-            key("plugin-tabs"),
-            vec![
-                format!("已安装 {}", snapshot.plugins.len()).into(),
-                "发现".into(),
-                format!("可更新 {}", catalog.updates.len()).into(),
-            ],
-            tab,
-            move |index, _, cx| {
-                let _ = weak.update(cx, |p, cx| p.browse(index, cx));
-            },
-        );
-        let mut filters = row()
-            .justify_between()
-            .child(div().w(layout::MARKET_TABS).flex_shrink_0().child(tabs));
+        let mut filters = row().justify_between();
+        if tab != DISCOVER {
+            let weak = cx.weak_entity();
+            let tabs = selector(
+                key("plugin-tabs"),
+                vec![
+                    format!("全部 {}", snapshot.plugins.len()).into(),
+                    format!("可更新 {}", catalog.updates.len()).into(),
+                ],
+                usize::from(tab == UPDATES),
+                move |index, _, cx| {
+                    let _ = weak.update(cx, |p, cx| p.browse([INSTALLED, UPDATES][index], cx));
+                },
+            );
+            filters = filters.child(div().w(layout::MARKET_TABS).flex_shrink_0().child(tabs));
+        }
         let search = search_box(&self.market.search[tab], "搜索插件");
         let compact = width < layout::TOOLBAR_WRAP_AT;
         if tab != INSTALLED {
@@ -525,7 +534,9 @@ impl Panel {
                     });
                 },
             );
-            if compact {
+            if tab == DISCOVER {
+                filters = filters.child(source).child(search);
+            } else if compact {
                 filters = filters
                     .flex_wrap()
                     .child(row().w_full().justify_between().child(source).child(search));
@@ -686,9 +697,9 @@ impl Panel {
             let placeholder =
                 empty(c, "\u{eca5}", message).when(tab == INSTALLED && query.is_empty(), |d| {
                     d.child(
-                        button("discover", "发现插件")
+                        button("discover", "打开插件商店")
                             .primary()
-                            .on_click(cx.listener(|p, _, _, cx| p.browse(DISCOVER, cx))),
+                            .on_click(cx.listener(|p, _, w, cx| p.navigate(Page::Store, w, cx))),
                     )
                 });
             body = body.child(placeholder);

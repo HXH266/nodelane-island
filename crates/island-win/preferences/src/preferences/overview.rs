@@ -7,7 +7,7 @@ use island_core::{
 };
 use std::{cell::Cell, cmp::Reverse, collections::BTreeMap, sync::Arc};
 
-fn dock(s: &Snapshot) -> Vec<(&Plugin, PriorityItem)> {
+pub(super) fn dock(s: &Snapshot) -> Vec<(&Plugin, PriorityItem)> {
     // 和写入端一样按渠道类型判断；活动暂未发布或渠道关闭，仍保留顺位。
     let mut items = Vec::new();
     for p in s.plugins.iter().filter(|p| p.health.running()) {
@@ -120,7 +120,7 @@ impl Panel {
     pub(super) fn overview(&self, width: gpui::Pixels, cx: &Context<Self>) -> Div {
         column()
             .gap(space::SECTION)
-            .child(title("总览与停靠"))
+            .child(title("停靠管理"))
             .child(self.dock_order(width, cx))
             .child(self.parking_section(cx))
             .child(self.fullscreen_channels(cx))
