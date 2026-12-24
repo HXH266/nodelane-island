@@ -374,8 +374,13 @@ fn mirror_store_icon(release: &Release, package: &Files, plugin: &mut Files) {
         if !head.eq_ignore_ascii_case(&dir) {
             continue;
         }
-        // 同名文件或同名目录都算插件自己占用，避免补出文件与目录同名的冲突。
-        if rest.trim_end_matches('/').eq_ignore_ascii_case("icon.png") {
+        // 同名文件、显式目录条目和 `icon.png/...` 后代都算插件自己占用：ZIP 可省略
+        // 目录条目，只看精确名字会漏掉隐式目录，补出同名文件后解包即失败。
+        if rest.eq_ignore_ascii_case("icon.png")
+            || rest
+                .split_once('/')
+                .is_some_and(|(leaf, _)| leaf.eq_ignore_ascii_case("icon.png"))
+        {
             return;
         }
         folder.get_or_insert_with(|| format!("{head}/"));
