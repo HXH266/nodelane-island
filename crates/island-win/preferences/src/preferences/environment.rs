@@ -15,6 +15,55 @@ use island_core::{
 };
 use std::sync::{Arc, LazyLock};
 
+mod home_icon {
+    macro_rules! outline {
+        ($path:literal) => {
+            concat!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d=""#, $path, r#""/></svg>"#).as_bytes()
+        };
+    }
+    pub const MONITOR: &[u8] =
+        outline!("M5 4h14q3 0 3 3v8q0 2-3 2H5q-3 0-3-2V7q0-3 3-3ZM12 17v4m-4 0h8");
+    pub const SCALE: &[u8] = outline!("M4 20 20 4M14 4h6v6M4 14v6h6");
+    pub const COMPACT: &[u8] = outline!("M2 12h7m-4-4 4 4-4 4m17-4h-7m4-4-4 4 4 4");
+    pub const AVOID: &[u8] =
+        outline!("M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM2 11h20m-6-5 3 3m0-3-3 3");
+    pub const HOVER: &[u8] = outline!("M8 8l13 6-6 1-2 6ZM3 3l2 2m4-3v2M2 9h2m9-4 2-2");
+    pub const MOTION: &[u8] = outline!("M8 6h13M4 12h14M2 18h12");
+    pub const HIDE: &[u8] = outline!("M6 17a5 5 0 0 1 1-10h10a5 5 0 0 1 1 10M9 17h1m4 0h1");
+    pub const FULL: &[u8] = outline!("M3 9V4h5m8 0h5v5m0 6v5h-5m-8 0H3v-5");
+    pub const MAX: &[u8] = outline!(
+        "M8 9V5q0-2 2-2h10q2 0 2 2v8q0 2-2 2h-4M4 9h10q2 0 2 2v8q0 2-2 2H4q-2 0-2-2v-8q0-2 2-2Z"
+    );
+    pub const CAPTURE: &[u8] =
+        outline!("M2 22 22 2M3 17q-1 0-1-2V8q0-2 2-2h10M8 18h6q2 0 2-2v-5l6-4v10l-6-4");
+    pub const POWER: &[u8] = outline!("M12 2v10M6.5 5.5a9 9 0 1 0 11 0");
+}
+
+fn home_setting(
+    c: Colors,
+    image: &'static [u8],
+    label: &'static str,
+    description: Option<&str>,
+    control: impl IntoElement,
+) -> Div {
+    let size = typography::BODY_LINE;
+    let title = row()
+        .gap(space::MD)
+        .child(
+            svg()
+                .data(image)
+                .size(size)
+                .flex_shrink_0()
+                .text_color(c.accent),
+        )
+        .child(div().min_w_0().child(label));
+    setting_row(
+        title,
+        description.map(|d| caption(c, d.to_owned()).pl(size + space::MD)),
+        control,
+    )
+}
+
 pub(super) const AUTO_HIDE_HINT: &str =
     "适用于停靠区和贴边胶囊。在黑条上停稳 0.2 秒即可恢复。提醒时不隐藏。";
 
@@ -558,14 +607,16 @@ impl Panel {
         let c = self.colors;
         let policy = &self.snapshot.environment.hide_policy;
         let locked = self.snapshot.config_error.is_some();
-        let (label, hint, enabled, apps) = match mode {
+        let (image, label, hint, enabled, apps) = match mode {
             WindowMode::Fullscreen => (
+                home_icon::FULL,
                 "全屏时隐藏",
                 "白名单应用全屏时，岛照常显示。",
                 policy.fullscreen,
                 &policy.fullscreen_allowlist,
             ),
             WindowMode::Maximized => (
+                home_icon::MAX,
                 "最大化时隐藏",
                 "非白名单应用最大化时，工作区内的停靠区缩成小黑条，悬停即可恢复。任务栏内照常显示。",
                 policy.maximized,
@@ -587,7 +638,7 @@ impl Panel {
         let controls = row().gap(space::LG).child(add).child(switch);
         column()
             .gap_0()
-            .child(setting(c, label, Some(hint), controls))
+            .child(home_setting(c, image, label, Some(hint), controls))
             .when(!apps.is_empty(), |d| {
                 let tags = apps.iter().map(|name| {
                     let name = name.clone();
@@ -789,8 +840,14 @@ impl Panel {
                 cx.listener(move |p, &value, _, cx| p.send(command(value), cx)),
             )
         };
-        let switch = |label, description, checked, command| {
-            setting(c, label, description, control(label, checked, command))
+        let switch = |image, label, description, checked, command| {
+            home_setting(
+                c,
+                image,
+                label,
+                description,
+                control(label, checked, command),
+            )
         };
         let monitor = policy(
             "显示器",
@@ -855,12 +912,13 @@ impl Panel {
         let display = group(c)
             .justify_center()
             .when(split, |d| d.flex_1())
-            .child(setting(c, "显示器", None, monitor))
+            .child(home_setting(c, home_icon::MONITOR, "显示器", None, monitor))
             .child(setting_divider(c))
-            .child(setting(c, "灵动岛大小", None, scale))
+            .child(home_setting(c, home_icon::SCALE, "灵动岛大小", None, scale))
             .child(setting_divider(c))
-            .child(setting(
+            .child(home_setting(
                 c,
+                home_icon::COMPACT,
                 "自动精简",
                 Some("空间不足时简化次要内容。"),
                 threshold,
@@ -874,6 +932,7 @@ impl Panel {
 
         let behavior = group(c)
             .child(switch(
+                home_icon::AVOID,
                 "避让窗口关闭按钮",
                 Some("停靠在顶部时，为窗口和标签页按钮留出空间。"),
                 env.avoid_close_buttons,
@@ -881,14 +940,16 @@ impl Panel {
             ))
             .child(setting_divider(c))
             .child(switch(
+                home_icon::HOVER,
                 "悬停展开",
                 Some("停留 0.3 秒后展开，单击可立即展开。"),
                 env.expand_on_hover,
                 Command::ExpandOnHover,
             ))
             .child(setting_divider(c))
-            .child(setting(
+            .child(home_setting(
                 c,
+                home_icon::MOTION,
                 "减少动画",
                 Some(&format!("系统动画：{system} · 当前：{effective}")),
                 row()
@@ -910,8 +971,9 @@ impl Panel {
         );
         let auto_hide = "自动隐藏停靠区";
         let hiding = group(c)
-            .child(setting(
+            .child(home_setting(
                 c,
+                home_icon::HIDE,
                 auto_hide,
                 Some(AUTO_HIDE_HINT),
                 row().gap(space::LG).child(delay).child(control(
@@ -926,6 +988,7 @@ impl Panel {
             .child(self.window_hide(WindowMode::Maximized, cx))
             .child(setting_divider(c))
             .child(switch(
+                home_icon::CAPTURE,
                 "截图和录屏时隐藏",
                 None,
                 env.hide_policy.screenshot,
@@ -933,6 +996,7 @@ impl Panel {
             ));
 
         let startup = group(c).child(switch(
+            home_icon::POWER,
             "登录时启动",
             None,
             env.autostart,
