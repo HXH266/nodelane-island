@@ -1161,6 +1161,8 @@ fn taskbar_reentry_and_external_reorders_restore_both_windows_below_popups() -> 
             let source = win_events::Source::on_desktop(app.input_window.0, Some(name))?;
             let start = Instant::now();
             let (_tx, rx) = mailbox::channel(&app.monitor_point)?;
+            // 先处理建窗时的环境通知，避免它在重排时用真实工作区覆盖模拟任务栏。
+            assert!(app.messages(&rx, start, &mut |_| {})?);
             let mut now = Duration::ZERO;
             let mut d = app.display;
             d.work.bottom = d.rect.bottom - (48. * d.scale) as i32;
