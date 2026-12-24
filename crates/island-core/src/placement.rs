@@ -1,6 +1,6 @@
 //! Minimum-displacement projection of a Compact capsule's center (§2.6).
 use crate::{
-    geometry::{DockEdge, Point, TITLE_HEIGHT, TOP_MARGIN, Viewport},
+    geometry::{DockEdge, Point, TOP_MARGIN, Viewport},
     view::{Rect, Size},
 };
 
@@ -207,16 +207,11 @@ pub(crate) fn clamp_parked(
         if edge.vertical() {
             if edge == DockEdge::Right {
                 allowed.x = allowed.right();
-                let inset = (TITLE_HEIGHT - TOP_MARGIN).min(allowed.height);
-                allowed.y += inset;
-                allowed.height -= inset;
             }
             allowed.width = 0.;
         } else {
             if edge == DockEdge::Bottom {
                 allowed.y = allowed.bottom();
-            } else {
-                allowed.width = (allowed.width - viewport.title_inset() + TOP_MARGIN).max(0.);
             }
             allowed.height = 0.;
         }

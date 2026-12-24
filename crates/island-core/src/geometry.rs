@@ -8,9 +8,6 @@ pub(crate) const MIN_COMPACT: Size = Size::new(168., 34.);
 pub(crate) const DROP_MARGIN: f32 = 16.;
 pub(crate) const BRIDGE_GAP: f32 = 6.5;
 pub(crate) const SWITCH_MARGIN: f32 = 8.;
-// 给最大化窗口的标题栏按钮留出操作区。
-pub(crate) const TITLE_HEIGHT: f32 = 48.;
-pub(crate) const TITLE_BUTTONS: f32 = 144.;
 pub const BLEED: f32 = 48.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -169,16 +166,10 @@ impl DockEdge {
         let work = viewport.work;
         let mut r = Rect::around(center, size);
         match self {
-            Self::Top => {
-                r.y = work.y + TOP_MARGIN;
-                r.x = r.x.min(work.right() - viewport.title_inset() - size.width);
-            }
+            Self::Top => r.y = work.y + TOP_MARGIN,
             Self::Bottom => r.y = work.bottom() - TOP_MARGIN - size.height,
             Self::Left => r.x = work.x + TOP_MARGIN,
-            Self::Right => {
-                r.x = work.right() - TOP_MARGIN - size.width;
-                r.y = r.y.max(work.y + TITLE_HEIGHT);
-            }
+            Self::Right => r.x = work.right() - TOP_MARGIN - size.width,
         }
         viewport.fit_rect(r.x, r.y, size)
     }
@@ -288,15 +279,6 @@ impl DockPosition {
         self.edge() == DockEdge::Bottom
     }
 
-    fn inset(self, viewport: Viewport) -> f32 {
-        // 顶部沿用 Dock 宽度预算两侧的标题栏安全区。底部以工作区为准，避开任务栏。
-        if self.edge() == DockEdge::Top {
-            viewport.title_inset()
-        } else {
-            TOP_MARGIN
-        }
-    }
-
     pub(crate) fn fraction(self) -> f32 {
         match self {
             Self::TopLeft | Self::BottomLeft | Self::TaskbarLeft => 0.,
@@ -314,14 +296,13 @@ impl DockPosition {
             DockEdge::Right => 1.,
             _ => self.fraction(),
         };
-        let inset = self.inset(viewport);
-        let margin = inset + r.width * 0.5;
+        let margin = TOP_MARGIN + r.width * 0.5;
         let (edge, end) = if fraction < 0.5 && fraction * viewport.work.width <= margin {
-            (r.x, slot.map_or(viewport.work.x + inset, |s| s.x))
+            (r.x, slot.map_or(viewport.work.x + TOP_MARGIN, |s| s.x))
         } else if fraction > 0.5 && (1. - fraction) * viewport.work.width <= margin {
             (
                 r.right(),
-                slot.map_or(viewport.work.right() - inset, Rect::right),
+                slot.map_or(viewport.work.right() - TOP_MARGIN, Rect::right),
             )
         } else {
             return contour.center.x;
@@ -336,14 +317,8 @@ impl DockPosition {
 
     pub(crate) fn rect(self, viewport: Viewport, size: Size) -> Rect {
         let work = viewport.work;
-        let inset = self.inset(viewport);
         let offset = self.fraction();
-        let left = work.x + inset + size.width * 0.5;
-        let right = work.right() - inset - size.width * 0.5;
-        let center = Point::new(
-            (work.x + offset * work.width).max(left).min(right),
-            work.y + offset * work.height,
-        );
+        let center = Point::new(work.x + offset * work.width, work.y + offset * work.height);
         self.edge().place(viewport, center, size)
     }
 }
@@ -353,12 +328,9 @@ impl Viewport {
         self.dock_zone().midpoint()
     }
     pub fn dock_limit(self) -> f32 {
-        (self.work.width - 2. * TITLE_BUTTONS)
+        (self.work.width - 288.)
             .max(320.)
             .min((self.work.width - 64.).max(MIN_COMPACT.width))
-    }
-    pub(crate) fn title_inset(self) -> f32 {
-        ((self.work.width - self.dock_limit()) * 0.5).max(TOP_MARGIN)
     }
     pub fn detached_limit(self) -> f32 {
         (self.work.width - 96.)

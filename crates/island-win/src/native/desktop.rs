@@ -174,6 +174,12 @@ impl Desktop {
         self.screens.iter().map(|s| (s.id, s.view))
     }
 
+    pub fn position_displays(&self) -> impl Iterator<Item = (Rect, Point, f32)> + '_ {
+        self.screens
+            .iter()
+            .map(|s| (s.view.monitor, s.display.origin(), s.display.scale))
+    }
+
     pub fn contains(&self, display: Display) -> bool {
         self.screens.iter().any(|s| s.display == display)
     }

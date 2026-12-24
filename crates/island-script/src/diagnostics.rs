@@ -75,12 +75,11 @@ impl From<&crate::DiscoveryError> for ConfigDiagnostic {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GlobalPreferences {
     pub alert_sound: island_core::prefs::AlertSound,
     pub auto_hide_dock: bool,
     pub auto_hide_delay: AutoHideDelay,
-    pub avoid_close_buttons: bool,
     pub expand_on_hover: bool,
     pub monitor_policy: MonitorPolicy,
     pub dock_position: DockPosition,
@@ -92,27 +91,6 @@ pub struct GlobalPreferences {
     pub hotkey_error: Option<ConfigDiagnostic>,
     /// 路由错误不代表插件加载失败，不应阻止清理失效的 Placement。
     pub notification_error_line: Option<usize>,
-}
-
-impl Default for GlobalPreferences {
-    fn default() -> Self {
-        Self {
-            auto_hide_dock: false,
-            auto_hide_delay: AutoHideDelay::default(),
-            avoid_close_buttons: true,
-            expand_on_hover: false,
-            alert_sound: Default::default(),
-            monitor_policy: MonitorPolicy::default(),
-            dock_position: DockPosition::default(),
-            scale: IslandScale::default(),
-            minimal_threshold: MinimalThreshold::default(),
-            reduced_motion: ReducedMotionPolicy::default(),
-            hide_policy: island_core::stage::HidePolicy::default(),
-            hotkey: Bindings::default(),
-            hotkey_error: None,
-            notification_error_line: None,
-        }
-    }
 }
 
 /// 只传撤销条所需的显示信息，凭据及回滚内容留在写入线程。
@@ -393,7 +371,6 @@ impl Diagnostics {
         catalog.globals = GlobalPreferences {
             auto_hide_dock: found.auto_hide_dock,
             auto_hide_delay: found.auto_hide_delay,
-            avoid_close_buttons: found.avoid_close_buttons,
             expand_on_hover: found.expand_on_hover,
             alert_sound: found.alert_sound.clone(),
             monitor_policy: found.monitor_policy,

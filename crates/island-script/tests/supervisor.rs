@@ -15,6 +15,8 @@ mod managed;
 mod menu;
 #[path = "common/native_fixture.rs"]
 mod native_fixture;
+#[path = "supervisor/positioning.rs"]
+mod positioning;
 #[path = "supervisor/prefs.rs"]
 mod prefs;
 

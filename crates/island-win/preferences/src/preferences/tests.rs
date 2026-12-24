@@ -1737,12 +1737,10 @@ fn environment() {
     keypress(&prefs, "enter");
     assert!(matches!(next(), Ok(Command::MinimalThreshold(t)) if t.percent() == Some(30)));
     click(&prefs, 1030., 563.);
-    assert!(matches!(next(), Ok(Command::AvoidCloseButtons(false))));
-    click(&prefs, 1030., 627.);
     assert!(matches!(next(), Ok(Command::ExpandOnHover(true))));
-    shot(&prefs, "environment-avoidance");
+    shot(&prefs, "environment-hover");
     drive(&prefs, |p, _, cx| {
-        p.scroll.set_offset(point(px(0.), px(-418.)));
+        p.scroll.set_offset(point(px(0.), px(-354.)));
         cx.notify();
     });
     settle(&prefs);

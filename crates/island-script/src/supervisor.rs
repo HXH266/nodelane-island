@@ -325,7 +325,6 @@ fn supervise(
         generation: 0,
         auto_hide_dock: None,
         auto_hide_delay: None,
-        avoid_close_buttons: None,
         expand_on_hover: None,
         monitor_policy: None,
         dock_position: None,
@@ -357,7 +356,6 @@ struct Coordinator {
     generation: u64,
     auto_hide_dock: Option<bool>,
     auto_hide_delay: Option<AutoHideDelay>,
-    avoid_close_buttons: Option<bool>,
     expand_on_hover: Option<bool>,
     monitor_policy: Option<MonitorPolicy>,
     dock_position: Option<DockPosition>,
@@ -507,21 +505,13 @@ impl Coordinator {
                 )
                 .map_err(|error| (&error).into())
             });
-        // 冷启动时即使配置损坏也要应用默认的光标跟随与关闭按钮避让；后续读取失败则保留上次有效选择。
-        let (monitor, avoid_close) = match &result {
-            Ok((found, _)) => (found.monitor_policy, None),
-            Err(_) => (
-                self.monitor_policy.unwrap_or_default(),
-                Some(self.avoid_close_buttons.unwrap_or(true)),
-            ),
+        // 冷启动使用默认的光标跟随；后续读取失败时保留上次有效选择。
+        let monitor = match &result {
+            Ok((found, _)) => found.monitor_policy,
+            Err(_) => self.monitor_policy.unwrap_or_default(),
         };
         if self.monitor_policy.replace(monitor) != Some(monitor) {
             self.host.out.control(Input::MonitorPolicy(monitor));
-        }
-        if let Some(enabled) = avoid_close
-            && self.avoid_close_buttons.replace(enabled) != Some(enabled)
-        {
-            self.host.out.control(Input::AvoidCloseButtons(enabled));
         }
         let (mut found, removed) = match result {
             Ok(found) => found,
@@ -581,12 +571,6 @@ impl Coordinator {
         // 同时改动多项时，用新动效和隐藏策略决定 Dock 是否直接落位。
         if self.dock_position.replace(found.dock_position) != Some(found.dock_position) {
             out.control(Input::DockPosition(found.dock_position));
-        }
-        // 先恢复停靠边，避免在非顶边启动时短暂开启按钮采集。
-        if self.avoid_close_buttons.replace(found.avoid_close_buttons)
-            != Some(found.avoid_close_buttons)
-        {
-            out.control(Input::AvoidCloseButtons(found.avoid_close_buttons));
         }
         if self.minimal_threshold.replace(found.minimal_threshold) != Some(found.minimal_threshold)
         {

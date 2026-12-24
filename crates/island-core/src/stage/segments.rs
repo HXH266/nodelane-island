@@ -182,19 +182,10 @@ impl<M: TextMeasurer> Stage<M> {
         let edge = self.edge(anchor);
         let side = edge.is_some_and(DockEdge::vertical);
         let (span, limit) = if side {
-            // 右上角给标题栏按钮留位。
-            let top = if edge == Some(DockEdge::Right) {
-                crate::geometry::TITLE_HEIGHT
-            } else {
-                crate::TOP_MARGIN
-            };
-            (
-                work.height,
-                (work.height - top - crate::TOP_MARGIN).max(52.),
-            )
+            (work.height, (work.height - 2. * crate::TOP_MARGIN).max(52.))
         } else if let Some((_, slot)) = self.anchor_taskbar(anchor) {
             (work.width, slot.width)
-        } else if matches!(anchor, Anchor::Detached(_)) && edge != Some(DockEdge::Top) {
+        } else if matches!(anchor, Anchor::Detached(_)) {
             (work.width, viewport.detached_limit())
         } else {
             (work.width, viewport.dock_limit())

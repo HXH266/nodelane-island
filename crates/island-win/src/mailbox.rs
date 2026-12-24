@@ -185,6 +185,15 @@ impl InputReceiver {
         unsafe { ResetEvent(HANDLE(self.event().as_raw_handle()))? };
         // 按原始消息计数，持续覆盖同一快照也必须让出。原位替换保留 Activity 首次到达顺序。
         'input: for message in self.queue.try_iter().take(CAPACITY) {
+            // 转发线程可能已取走前一个落点。只合并相邻请求，不越过换代和布局输入。
+            if matches!(message, Message::Input(Input::TemporaryPositions { .. }))
+                && matches!(
+                    batch.last(),
+                    Some(Message::Input(Input::TemporaryPositions { .. }))
+                )
+            {
+                batch.pop();
+            }
             if let Message::Input(Input::Command(next)) = &message {
                 for queued in batch.iter_mut().rev() {
                     let Message::Input(Input::Command(old)) = queued else {

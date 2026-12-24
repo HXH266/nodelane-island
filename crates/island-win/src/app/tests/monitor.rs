@@ -673,27 +673,6 @@ fn visible_monitor_move_retires_old_composition_before_presenting_the_new_frame(
 }
 
 #[test]
-fn close_button_worker_starts_only_on_an_enabled_unpinned_top_edge() -> Result<(), Error> {
-    let _desktop = init_desktop()?;
-    let mut app = App::new(true)?;
-    app.foreground = Some(foreground::Watcher::start()?);
-    let (tx, rx) = mailbox::channel(&app.monitor_point)?;
-    let start = Instant::now();
-    app.sample_foreground(Duration::ZERO, None);
-    assert!(app.close_buttons.is_none());
-
-    app.stage.set_top_bars(vec![app.display.viewport().monitor]);
-    tx.send(Input::AvoidCloseButtons(true))?;
-    assert!(app.messages(&rx, start, &mut |_| {})?);
-    assert!(app.close_buttons.is_none());
-
-    app.stage.set_top_bars(Vec::new());
-    app.sample_foreground(start.elapsed(), None);
-    assert!(app.close_buttons.is_some());
-    Ok(())
-}
-
-#[test]
 fn top_bar_extends_input_region_to_monitor_top_and_leaves_bar_sides_passthrough()
 -> Result<(), Error> {
     let _desktop = init_desktop()?;
@@ -717,11 +696,6 @@ fn top_bar_extends_input_region_to_monitor_top_and_leaves_bar_sides_passthrough(
     assert_eq!(desktop.input, rect);
     app.apply_layout(app.target, primary, Some(desktop), now)?;
     app.stage.set_top_bars(top_bars);
-    app.stage.handle(Input::AvoidCloseButtons(true), now);
-    app.stage.handle(
-        Input::CloseButtons(vec![island_core::view::Rect::new(400., 24., 46., 32.)]),
-        now,
-    );
     app.stage.handle(activity("timer", 2), now);
     settle(&mut app.stage, &mut now);
     app.draw(false, now)?;

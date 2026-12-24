@@ -4,8 +4,7 @@ mod transient;
 #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
 use crate::probe::{self, Sample};
 use crate::{
-    DisplayCounts, Error, HotkeyStatus, InputSender, Options, Stats, close_buttons, foreground,
-    hook,
+    DisplayCounts, Error, HotkeyStatus, InputSender, Options, Stats, foreground, hook,
     keyboard::{self, Hotkeys, KeyboardFocus, Registration},
     mailbox::{self, Message},
     monitor,
@@ -104,7 +103,6 @@ fn pending_gesture(hook: Option<&hook::OutsideHook>) -> bool {
 struct App {
     transient: Option<Box<transient::Transient>>,
     foreground: Option<foreground::Watcher>,
-    close_buttons: Option<close_buttons::Watcher>,
     hook: Option<hook::OutsideHook>,
     menu_keys: hook::MenuKeys,
     failed_hook: Option<(Option<hook::KeyScope>, Vec<Owner>)>,
@@ -179,15 +177,19 @@ impl App {
         )?;
         // Cached text can retain selection content and device-specific Direct2D brushes.
         let layouts = TextLayouts::new()?;
-        let stage = Stage::new(
+        let mut stage = Stage::new(
             display.viewport(),
             !test && reduced_motion()?,
             layouts.clone(),
         );
+        stage.set_position_displays([(
+            display.viewport().monitor,
+            display.origin(),
+            display.scale,
+        )]);
         Ok(Self {
             transient: None,
             foreground: None,
-            close_buttons: None,
             hook: None,
             menu_keys: hook::MenuKeys::default(),
             failed_hook: None,
@@ -321,6 +323,7 @@ impl App {
         *self.monitor_point.lock().unwrap_or_else(|e| e.into_inner()) =
             (display.work.left, display.work.top);
         let bars = if let Some(d) = &self.desktop {
+            self.stage.set_position_displays(d.position_displays());
             if rebase {
                 self.stage.set_desktop(d.dock(display), d.monitors(), now);
             } else {
@@ -330,6 +333,11 @@ impl App {
             self.sync_taskbars(now);
             Some(self.sync_top_bars(now))
         } else {
+            self.stage.set_position_displays([(
+                display.viewport().monitor,
+                display.origin(),
+                display.scale,
+            )]);
             if rebase {
                 self.stage.move_to_monitor(display.viewport(), now);
             } else {
@@ -345,8 +353,6 @@ impl App {
             self.sample_foreground_with(now, None, bars.as_deref());
             self.update_region()?;
             self.sync_cursor(now)?;
-        } else {
-            self.sync_close_buttons(now, true);
         }
         Ok(())
     }
@@ -400,37 +406,6 @@ impl App {
         }
     }
 
-    fn sync_close_buttons(&mut self, now: Duration, refresh: bool) {
-        let Some(foreground) = &self.foreground else {
-            return;
-        };
-        let Some(previous) = self.stage.tracked_close_buttons() else {
-            if let Some(watcher) = &mut self.close_buttons
-                && watcher.clear()
-            {
-                foreground.track_buttons(std::iter::empty());
-            }
-            return;
-        };
-        // 首次需要时才启动 MTA；换屏或暂时停用只撤销订阅，复用同一线程。
-        let watcher = self
-            .close_buttons
-            .get_or_insert_with(|| close_buttons::Watcher::start(self.render_window.0));
-        if refresh {
-            watcher.refresh(self.display);
-            foreground.track_buttons(watcher.handles());
-        } else {
-            watcher.receive();
-        }
-        let origin = self
-            .desktop
-            .as_ref()
-            .map_or(0., |d| d.dock(self.display).monitor.x);
-        if let Some(buttons) = watcher.snapshot(self.display, origin, previous) {
-            self.stage.handle(Input::CloseButtons(buttons), now);
-        }
-    }
-
     fn sample_foreground(&mut self, now: Duration, update: Option<HidePolicy>) {
         self.sample_foreground_with(now, update, None);
     }
@@ -441,7 +416,6 @@ impl App {
         update: Option<HidePolicy>,
         bars: Option<&[(HWND, RECT)]>,
     ) {
-        self.sync_close_buttons(now, true);
         let policy = update.as_ref().unwrap_or_else(|| self.stage.hide_policy());
         let (changed, ordinary, check_bars) = self
             .foreground
@@ -680,11 +654,6 @@ impl App {
                     }
                 }
                 Message::Input(Input::Scale(scale)) => self.set_scale(scale, now)?,
-                Message::Input(input @ (Input::AvoidCloseButtons(_) | Input::DockPosition(_))) => {
-                    // 同批关闭再开启也要撤销旧订阅、重取当前窗口。
-                    self.stage.handle(input, now);
-                    self.sync_close_buttons(now, true);
-                }
                 Message::Input(Input::Hotkeys(config)) => {
                     self.configure_hotkeys(config, rx);
                 }
@@ -773,6 +742,7 @@ impl App {
                         Input::Command(HostCommand::Transient(_))
                             | Input::ExpandCommand(..)
                             | Input::ExpandActivity(..)
+                            | Input::TemporaryPositions { .. }
                     )
                 )
             })
@@ -780,7 +750,6 @@ impl App {
         if !self.apply_inputs(inputs.drain(..split), rx, start)? {
             return Ok(false);
         }
-        let edge = self.stage.committed_dock_position().edge();
         let mut cursor_moved = false;
         let mut full = false;
         let mut msg = MSG::default();
@@ -829,9 +798,6 @@ impl App {
                 }
             }
             if msg.hwnd == self.render_window.0 {
-                if msg.message == close_buttons::CHANGED {
-                    self.sync_close_buttons(now, false);
-                }
                 cursor_moved |= self.tracker.message(&msg);
                 if msg.message == taskbar::CHANGED
                     && let Some(gaps) = self.taskbar.as_ref().and_then(taskbar::Watcher::take)
@@ -955,9 +921,6 @@ impl App {
         self.follow_monitor(now)?;
         self.sync_hook(now)?;
         let position = self.stage.committed_dock_position();
-        if position.edge() != edge {
-            self.sync_close_buttons(now, true);
-        }
         if let Some(w) = &self.taskbar {
             self.reservation.update(position, self.display);
             w.set_active(self.stage.watches_taskbar());

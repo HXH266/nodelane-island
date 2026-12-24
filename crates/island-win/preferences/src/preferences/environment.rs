@@ -834,13 +834,6 @@ impl Panel {
 
         let behavior = group(c)
             .child(switch(
-                "避让窗口关闭按钮",
-                Some("停靠在顶部时，为窗口和标签页按钮留出空间。"),
-                env.avoid_close_buttons,
-                Command::AvoidCloseButtons,
-            ))
-            .child(setting_divider(c))
-            .child(switch(
                 "悬停展开",
                 Some("停留 0.3 秒后展开，单击可立即展开。"),
                 env.expand_on_hover,

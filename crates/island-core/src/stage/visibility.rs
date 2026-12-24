@@ -145,7 +145,7 @@ impl<M: TextMeasurer> Stage<M> {
             };
         } else if !changed {
             // 唤出期间还原窗口无需重排，但要撤销离开计时。
-            self.schedule_auto_hide();
+            self.update_auto_hide();
             return;
         }
         self.sync(None);

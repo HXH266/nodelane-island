@@ -475,7 +475,7 @@ impl<M: TextMeasurer> Stage<M> {
     pub(super) fn finish_dwell(&mut self) {
         // 换边等操作可在两帧之间直接改变几何，不能兑现旧位置的命中。
         if self.track_pointer() {
-            self.schedule_auto_hide();
+            self.update_auto_hide();
             return;
         }
         match self.dwell_action() {
@@ -533,9 +533,6 @@ impl<M: TextMeasurer> Stage<M> {
 
     pub(super) fn leave(&mut self) {
         self.leave_bar();
-        if self.hover.is_some() {
-            self.avoidance.reveal_hold = false;
-        }
         self.cursor = None;
         self.last_pointer_input = None;
         self.hover = None;
@@ -768,7 +765,7 @@ impl<M: TextMeasurer> Stage<M> {
             };
         }
         if self.dock_position != original {
-            self.avoidance.reset_position();
+            self.reset_positions();
             self.events.push(StageEvent::Menu(MenuAction::DockPosition(
                 self.dock_position,
             )));

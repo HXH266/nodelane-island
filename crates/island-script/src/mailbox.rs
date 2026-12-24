@@ -143,6 +143,7 @@ struct Incoming {
     transient_ends: VecDeque<(ActivityId, bool)>,
     transient_expand: Option<(u64, ActivityId)>,
     transient_layout: Option<(u64, ActivityId, Size)>,
+    positioning: Option<(u64, Arc<[island_core::stage::PositionTarget]>)>,
     executing_preview: Weak<PreviewSlot>,
     closed: bool,
     selected: Option<Arc<PageSlot>>,
@@ -158,6 +159,7 @@ impl Incoming {
             && self.transient_ends.is_empty()
             && self.transient_expand.is_none()
             && self.transient_layout.is_none()
+            && self.positioning.is_none()
     }
 
     fn forget_transient(&mut self, id: &ActivityId) -> bool {
@@ -269,6 +271,9 @@ impl Incoming {
     }
 
     fn pop(&mut self) -> Option<PluginEvent> {
+        if let Some((revision, context)) = self.positioning.take() {
+            return Some(PluginEvent::PositionContext(revision, context));
+        }
         // 空队列用尚未分配的下一序号，排在所有待处理事件之后。
         let ordinary = self.queue.front().map_or(self.next_order, |e| e.0);
         let edit = self.edits.front().map_or(self.next_order, |e| e.0);
@@ -521,6 +526,9 @@ impl Inbox {
                 // 路由仍有效，迟到或重复的回执不入队，也不唤醒插件。
                 return true;
             }
+        } else if let PluginEvent::PositionContext(revision, context) = event {
+            // 全桌面只保留一份快照，独立槽保证最后的解锁通知不会被普通事件挤掉。
+            inbox.positioning = Some((revision, context));
         } else if let PluginEvent::TransientLayout(id, size) = event {
             if !inbox.transients.contains(&id) {
                 return true;
@@ -648,6 +656,7 @@ impl Inbox {
         inbox.transient_ends.clear();
         inbox.transient_expand = None;
         inbox.transient_layout = None;
+        inbox.positioning = None;
         if let Some(slot) = inbox.selected.take() {
             slot.publish(PrefsUpdate::Closed);
         }
@@ -684,6 +693,7 @@ impl Inbox {
         // 终态也计入每轮预算，剩余工作由 finish_batch 继续唤醒。
         let inbox = self.pending.lock().expect("inbox lock");
         (inbox.queue.len()
+            + usize::from(inbox.positioning.is_some())
             + inbox.edits.len()
             + inbox.ended.len()
             + inbox.transient_ends.len()
@@ -770,6 +780,7 @@ struct Outgoing {
     closed: bool,
     // 每个插件只保留最新的代次声明；全岛只有最后一次操作可请求展开。
     commands: VecDeque<Input>,
+    position_owner: Option<u64>,
     command_batch: Option<usize>,
     expansion: Option<Expansion>,
     // Only the lifecycle coordinator writes here. Policies and retirement must
@@ -786,6 +797,20 @@ struct Outgoing {
 }
 
 impl Outgoing {
+    fn release_positions(&mut self, generation: u64) {
+        if self.position_owner == Some(generation) {
+            self.position_owner = None;
+            self.commands.retain(|i| {
+                !matches!(
+                    i,
+                    Input::PositionProvider(_) | Input::TemporaryPositions { .. }
+                )
+            });
+            self.command_batch = None;
+            self.commands.push_back(Input::PositionProvider(None));
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.controls.is_empty()
             && self.commands.is_empty()
@@ -796,6 +821,7 @@ impl Outgoing {
     }
 
     fn discard_generation(&mut self, generation: u64, keep_host_alert: bool) {
+        self.release_positions(generation);
         self.expansion.take_if(|e| e.generation == generation);
         self.watchdog.retain(|b| b.generation != generation);
         self.order.retain(|key| {
@@ -1080,6 +1106,66 @@ pub(crate) enum Retirement {
 }
 
 impl Sender {
+    pub(crate) fn claim_positions(&self) -> bool {
+        let Some(out) = self.out.upgrade() else {
+            return false;
+        };
+        let mut q = out.queue.lock().expect("outbox lock");
+        if !self.commands
+            || q.closed
+            || self.retired.load(Ordering::Acquire)
+            || q.position_owner.is_some()
+        {
+            return false;
+        }
+        // 复用有界的代次声明批次。新代接管会同时清空旧位置，不必再交付中间的撤销。
+        q.position_owner = Some(self.state.handle);
+        let provider =
+            Input::PositionProvider(Some((self.state.plugin.as_str().into(), self.state.handle)));
+        if let Some(slot) = q
+            .commands
+            .iter_mut()
+            .find(|i| matches!(i, Input::PositionProvider(_)))
+        {
+            *slot = provider;
+        } else {
+            q.commands.push_back(provider);
+        }
+        signal(&out.ready);
+        true
+    }
+
+    pub(crate) fn place_targets(
+        &self,
+        revision: u64,
+        points: Vec<(u64, island_core::geometry::Point)>,
+    ) -> bool {
+        let Some(out) = self.out.upgrade() else {
+            return false;
+        };
+        let mut q = out.queue.lock().expect("outbox lock");
+        let generation = self.state.handle;
+        if q.closed || q.position_owner != Some(generation) {
+            return false;
+        }
+        let input = Input::TemporaryPositions {
+            generation,
+            revision,
+            points,
+        };
+        if let Some(slot) = q
+            .commands
+            .iter_mut()
+            .find(|i| matches!(i, Input::TemporaryPositions { .. }))
+        {
+            *slot = input;
+        } else {
+            q.commands.push_back(input);
+            signal(&out.ready);
+        }
+        true
+    }
+
     pub(crate) fn enable_commands(&self, prefix: String, actions: &[crate::PluginCommand]) {
         if self.commands
             && let Some(out) = self.out.upgrade()
@@ -1182,6 +1268,8 @@ impl Sender {
         );
         self.state.diagnostics.changed();
         let empty = q.is_empty();
+        // 卡死代次不能让临时位置永久占用，也不能在恢复后重新提交旧目标。
+        q.release_positions(handle);
         if let Some(banners) = q.watchdog.iter_mut().find(|b| b.generation == handle) {
             debug_assert_eq!(banners.episodes.end, episodes.start);
             banners.episodes.end = episodes.end;

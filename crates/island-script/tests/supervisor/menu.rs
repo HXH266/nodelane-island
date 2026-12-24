@@ -112,31 +112,26 @@ fn dock_preferences_survive_unrelated_edits_until_reset() {
     write_entry(&config.join("plugins"), "p.lua", "p", "");
     let rt = Runtime::open(&root.0);
     let applied = |overridden: bool| {
-        let avoid = !overridden;
-        let inputs = rt.until(|i| matches!(i, Input::AvoidCloseButtons(v) if *v == avoid));
+        let inputs = rt.until(|i| matches!(i, Input::ExpandOnHover(v) if *v == overridden));
         assert!(
             inputs
                 .iter()
                 .any(|i| matches!(i, Input::AutoHideDock(v) if *v == overridden))
         );
-        assert!(
-            inputs
-                .iter()
-                .any(|i| matches!(i, Input::ExpandOnHover(v) if *v == overridden))
-        );
     };
     applied(false);
     let file = config.join("config.toml");
-    let overrides = "auto_hide_dock=true\navoid_close_buttons=false\nexpand_on_hover=true";
+    let overrides = "auto_hide_dock=true\nexpand_on_hover=true";
     fs::write(&file, overrides).unwrap();
     applied(true);
     fs::write(&file, format!("{overrides}\n[plugins.p]\npriority=32")).unwrap();
     let edit = rt
         .until(|i| matches!(i, Input::Configure(id, p) if &**id == "p" && p.priority == Some(32)));
-    assert!(!edit.iter().any(|i| matches!(
-        i,
-        Input::AutoHideDock(_) | Input::AvoidCloseButtons(_) | Input::ExpandOnHover(_)
-    )));
+    assert!(
+        !edit
+            .iter()
+            .any(|i| matches!(i, Input::AutoHideDock(_) | Input::ExpandOnHover(_)))
+    );
     fs::write(&file, "[plugins.p]\npriority=32").unwrap();
     applied(false);
 }

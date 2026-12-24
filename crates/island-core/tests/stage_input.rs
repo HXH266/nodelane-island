@@ -14,8 +14,6 @@ use island_core::{
 };
 use std::time::{Duration, Instant};
 
-#[path = "stage_input/avoidance.rs"]
-mod avoidance;
 #[path = "stage_input/button.rs"]
 mod button;
 #[path = "stage_input/capsule_background.rs"]
@@ -26,6 +24,8 @@ mod edges;
 mod menu_navigation;
 #[path = "stage_input/pager.rs"]
 mod pager;
+#[path = "stage_input/positioning.rs"]
+mod positioning;
 #[path = "stage_input/progress.rs"]
 mod progress;
 #[path = "stage_input/reduced_motion.rs"]

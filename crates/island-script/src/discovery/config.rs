@@ -32,7 +32,6 @@ pub(super) struct Config {
         deserialize_with = "auto_hide_delay"
     )]
     pub auto_hide_delay: AutoHideDelay,
-    pub avoid_close_buttons: Option<bool>,
     #[serde(default)]
     pub expand_on_hover: bool,
     #[serde(default, deserialize_with = "monitor_policy")]
