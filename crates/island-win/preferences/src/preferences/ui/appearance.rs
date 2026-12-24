@@ -52,14 +52,14 @@ impl Colors {
         let accent = accent.unwrap_or(Color::rgb(if dark { 0x60cdff } else { 0x0067c0 }));
         Self {
             dark,
-            bg: shade(0xf6f7f9ff, 0x202124ff),
-            nav: shade(0xeff1f5ff, 0x191b1eff),
-            section: shade(0xffffffc7, 0xffffff0e),
+            bg: shade(0xf1f4f9ff, 0x191c22ff),
+            nav: shade(0xe9eef6ff, 0x14171cff),
+            section: shade(0xffffffff, 0x262b33ff),
             elevated: shade(0xffffffff, 0x2c2d31ff),
             stage: shade(0xe9edf3ff, 0x18191cff),
             hover: shade(0x10204a0b, 0xffffff11),
             pressed: shade(0x10204a13, 0xffffff1c),
-            line: shade(0x1724391c, 0xffffff1b),
+            line: shade(0x273c5e30, 0xffffff2b),
             text: shade(0x18191bff, 0xf6f6f6ff),
             secondary: shade(0x515762ff, 0xc1c5cdff),
             disabled: shade(0x191c2266, 0xffffff63),

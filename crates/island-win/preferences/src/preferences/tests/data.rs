@@ -411,6 +411,8 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
                 }
             }
         }
+        Command::Autostart(value) => s.environment.autostart = *value,
+        Command::Motion(value) => s.environment.reduced_motion = *value,
         Command::Monitor(value) => s.environment.monitor_policy = *value,
         Command::DockPosition(value) => s.environment.dock_position = *value,
         Command::Scale(value) => s.environment.scale = *value,

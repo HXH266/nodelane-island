@@ -77,7 +77,7 @@ impl Panel {
         self.fields
             .begin(scope, &self.snapshot, None, self.received);
         let c = self.colors;
-        let mut body = column().gap(space::LG);
+        let mut body = column().gap(space::XL);
         if plugin.health.running() && !plugin.listens_to_settings {
             body = body.child(caption(c, "修改设置后会自动重新加载此插件。"));
         }
@@ -96,15 +96,18 @@ impl Panel {
         while let Some((name, spec)) = specs.next() {
             let mut block = group(c).child(form.managed(scope, name));
             while let Some((name, _)) = specs.next_if(|(_, s)| s.group == spec.group) {
-                block = block.child(divider(c)).child(form.managed(scope, name));
+                block = block
+                    .child(setting_divider(c))
+                    .child(form.managed(scope, name));
             }
             body = body.child(match &spec.group {
                 Some(title) => column()
                     .flex_shrink_0()
-                    .child(
+                    .child(section_header(
+                        c,
                         form.display
                             .heading(key((scope, name, "group")), title.clone()),
-                    )
+                    ))
                     .child(block),
                 None => block,
             });

@@ -28,8 +28,8 @@ pub mod typography {
 
     pub fn heading<T: Styled>(el: T) -> T {
         el.font_family(HEADING)
-            .font_weight(STRONG)
-            .text_size(px(16.))
+            .font_weight(EMPHASIS)
+            .text_size(px(17.))
             .line_height(px(22.))
     }
 
@@ -86,9 +86,9 @@ pub mod radius {
     use super::*;
 
     pub const CONTROL: Pixels = px(4.);
-    pub const ITEM: Pixels = px(5.);
+    pub const ITEM: Pixels = px(8.);
     pub const FEEDBACK: Pixels = px(6.);
-    pub const CARD: Pixels = px(8.);
+    pub const CARD: Pixels = px(11.);
 }
 
 pub mod control {
@@ -166,19 +166,23 @@ pub mod layout {
     pub const COMPACT_AT: Pixels = px(860.);
     pub const PAGE_INSET: Pixels = px(30.);
     pub const COMPACT_INSET: Pixels = space::SECTION;
-    pub const NAV: Pixels = px(196.);
+    pub const NAV: Pixels = px(188.);
     pub const NAV_RAIL: Pixels = px(56.);
     pub const NAV_ITEM: Pixels = px(40.);
     pub const NAV_MARK: Size<Pixels> = size(px(4.), px(22.));
     pub const ABOUT_LOGO: Pixels = px(80.);
 
     // 下列断点使用去掉导航和页边距后的内容宽度。
+    pub const APPEARANCE_SPLIT: Pixels = px(740.);
+    pub const APPEARANCE_MAX: Pixels = px(940.);
+    pub const POSITION_CARD: Pixels = px(260.);
+    pub const SAMPLE_HEIGHT: Pixels = px(144.);
     pub const DOCK_COMPACT_AT: Pixels = px(640.);
     pub const TOOLBAR_WRAP_AT: Pixels = px(780.);
     pub const FORM_COLUMN_MIN: Pixels = px(320.);
     pub const DRAG_LABEL_MAX: Pixels = px(240.);
     pub const CHANNEL_FILTER: Pixels = px(312.);
-    pub const MARKET_TABS: Pixels = px(346.);
+    pub const MARKET_TABS: Pixels = px(232.);
     pub const PLUGIN_TAB: Pixels = px(120.);
 }
 

@@ -86,7 +86,7 @@ impl Panel {
             Leave::Back => self.leave_detail(w, cx),
             Leave::Page(page) => {
                 self.switch_page(page, w, cx);
-                if page == Page::Plugins {
+                if page == Page::Store {
                     self.open_discover(cx);
                 }
             }
@@ -344,6 +344,9 @@ impl Panel {
         self.target = None;
         self.channel_target = None;
         self.page = page;
+        if page == Page::Plugins {
+            self.market.tab = super::market::INSTALLED;
+        }
         self.scroll.set_offset(Default::default());
         self.focus.focus(w, cx);
         cx.notify();
@@ -403,7 +406,7 @@ impl Panel {
             Target::Home => return,
             Target::Welcome => {
                 if self.market.welcome.is_none() {
-                    self.switch_page(Page::Plugins, w, cx);
+                    self.switch_page(Page::Store, w, cx);
                     self.market.welcome = Some(Vec::new());
                     self.market.reset_search(w, cx);
                     self.open_discover(cx);
@@ -449,7 +452,8 @@ impl Panel {
         } else {
             // 从发现直达设置只收起商店浮层，原列表的滚动位置交给详情保存。
             let settings = matches!(target, Target::Settings(_));
-            if self.page == Page::Plugins && self.detail.is_none() && settings {
+            if matches!(self.page, Page::Plugins | Page::Store) && self.detail.is_none() && settings
+            {
                 self.close_drawer(w, cx);
             } else {
                 // 直达设置或诊断不在后台请求发现列表，返回时才加载。
