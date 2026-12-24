@@ -482,5 +482,6 @@ pub enum PrefsInput {
     FilePicker {
         value: String,
         placeholder: Option<String>,
+        directory: bool,
     },
 }

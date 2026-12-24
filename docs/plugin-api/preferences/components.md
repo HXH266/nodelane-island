@@ -68,7 +68,7 @@ island.preferences { mount = f.page { tabs = {
 | `range_pair` | 用 `low, high` 代替 `value`，两项必填且 `low <= high`。可附数值选项和 `on_reset` |
 | `select`, `search_select`, `multiselect` | `options = {{ value = "id", label = "名称" }}`。值为唯一字符串或整数。后两者默认本地搜索，可用 `searchable` 调整 |
 | `text`, `textarea` | 字符串，可附 `placeholder`。前者可带 `validation_error`，按 Enter 或失焦提交；后者 Enter 换行，失焦提交 |
-| `time_picker`, `file_picker` | 可附 `placeholder`。时间为 24 小时制 `HH:MM` 或空串；文件返回单个路径，取消不回调 |
+| `time_picker`, `file_picker` | 可附 `placeholder`。时间为 24 小时制 `HH:MM` 或空串；文件选择器默认选择单个文件并返回路径，`directory = true` 时改为选择单个文件夹，取消不回调 |
 | `secret` | `label, has_value, masked_hint?, placeholder?, on_change, on_clear`。不回显明文 |
 
 做搜索栏时，将 `p.text` 和 `p.action` 直接放在 `p.filter_bar` 的 `children` 中。横排的 `filter_bar` 和 `stack` 直接显示单行输入框，`label` 用作读屏名称，`placeholder` 提示输入内容。包在 `p.row` 里的文本仍需展开编辑。

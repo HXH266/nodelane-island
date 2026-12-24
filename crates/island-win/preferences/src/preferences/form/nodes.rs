@@ -1216,6 +1216,9 @@ fn input_label(node: &Node) -> &str {
                     PrefsInput::Text { .. } => "文本",
                     PrefsInput::Textarea { .. } => "多行文本",
                     PrefsInput::TimePicker { .. } => "时间",
+                    PrefsInput::FilePicker {
+                        directory: true, ..
+                    } => "文件夹",
                     PrefsInput::FilePicker { .. } => "文件",
                     PrefsInput::Select { .. } | PrefsInput::SearchSelect { .. } => "选项",
                     PrefsInput::MultiSelect { .. } => "多选",

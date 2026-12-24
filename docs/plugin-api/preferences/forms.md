@@ -47,6 +47,7 @@ island.preferences { mount = f.page { tabs = {
 - 文本与选择：`text`、`textarea`、`select`、`search_select`、`multiselect`、`tags`、`color`。
 - 数值与状态：`number`、`slider`、`range_pair`、`toggle`。
 - 其他：`time_picker`、`file_picker`、`secret`（仅草稿）。
+- `file_picker` 可设 `directory = true` 选择文件夹；也可传 `function(values) return ... end`，按当前草稿值在文件与文件夹之间切换按钮与对话框。
 
 除原控件的选项外，可设 `default`、`required` 和 `validate(value, values)`。范围对的默认值形如 `{ low = 10, high = 90 }`。校验通过返回 `nil`，失败返回提示；表单级 `validate(values)` 还可返回按字段键索引的错误表。
 
