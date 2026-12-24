@@ -1,5 +1,9 @@
 use std::f64::consts::{PI, TAU};
 
+pub(crate) fn frame_dt(dt: f32) -> f32 {
+    if dt > 0. { dt.min(0.05) } else { 0. }
+}
+
 /// Unit-mass spring parameters from the visual and motion specification.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpringPreset {
@@ -81,7 +85,7 @@ impl SpringPreset {
         )
     }
 
-    fn step(self, x: f64, v: f64, dt: f64, limit: f64) -> (f64, f64) {
+    pub(crate) fn step(self, x: f64, v: f64, dt: f64, limit: f64) -> (f64, f64) {
         let omega = TAU / self.response;
         let ratio = self.damping_fraction;
         let acceleration = -omega * (omega * x + 2.0 * ratio * v);
@@ -199,13 +203,24 @@ impl Spring {
     }
 
     pub fn advance_towards(&mut self, target: f32, dt: f32, preset: SpringPreset, limits: Limits) {
-        if (self.value == target && self.velocity == 0.) || dt.is_nan() || dt <= 0.0 {
+        self.advance_phase(target, frame_dt(dt), preset, limits);
+    }
+
+    // 展开时间轴先钳制真实帧间隔，再换算弹簧相位。重复钳制相位会让低刷新率下的回程错拍。
+    pub(crate) fn advance_phase(
+        &mut self,
+        target: f32,
+        dt: f32,
+        preset: SpringPreset,
+        limits: Limits,
+    ) {
+        if (self.value == target && self.velocity == 0.) || dt <= 0.0 {
             return;
         }
         let (offset, velocity) = preset.step(
             f64::from(self.value) - f64::from(target),
             f64::from(self.velocity.clamp(-limits.max_speed, limits.max_speed)),
-            f64::from(dt.min(0.05)),
+            f64::from(dt),
             f64::from(limits.max_speed),
         );
         if offset.abs() < f64::from(limits.displacement) && velocity.abs() < f64::from(limits.speed)

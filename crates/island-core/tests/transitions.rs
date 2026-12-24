@@ -496,14 +496,21 @@ fn the_new_title_waits_for_the_migrating_mark_to_clear_its_slot() {
         h.input(snapshot("a", 0, None, views));
         h.settle();
         h.open();
-        for _ in 0..50 {
-            h.tick(8);
+        let mut opening = Vec::new();
+        for _ in 0..42 {
+            h.tick(10);
             let mark = h.samples("mark")[0].rect;
+            opening.push(h.samples("title").first().map_or(0., |s| s.alpha));
             if let Some(title) = h.samples("title").first() {
                 assert!(title.rect.x >= mark.right() + 4., "t={}", h.now);
             }
         }
         assert!(h.samples("title")[0].alpha > 0.99);
+        h.input(Input::OutsideDown);
+        for expected in opening.into_iter().rev() {
+            near(h.samples("title").first().map_or(0., |s| s.alpha), expected);
+            h.tick(10);
+        }
     }
 }
 

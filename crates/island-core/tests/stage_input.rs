@@ -335,6 +335,12 @@ struct Host {
     stage: Stage<Monospace>,
     now: Duration,
 }
+
+fn advance_by(h: &mut Host, by: Duration) {
+    h.now += by;
+    h.stage.advance(by.as_secs_f32(), h.now);
+}
+
 impl Host {
     fn new(reduced: bool) -> Self {
         Self {
@@ -1018,6 +1024,14 @@ fn activated_banner_hands_its_outline_to_the_activity_without_collapsing() {
         .unwrap();
     // 模拟回调跨过几帧，先送正文快照，再核销本次点击。
     h.ticks(5);
+    assert_eq!(h.blob(&CARD).contour, card);
+    let mut fading = false;
+    h.stage.draw_commands(|c| {
+        if c.owner == &Owner::Alert(id("banner")) {
+            fading |= c.opacity > 0. && c.opacity < 1.;
+        }
+    });
+    assert!(fading, "交接只等待轮廓，旧提醒内容应立即淡出");
     activity.views.expanded.size = ExpandedSize::Xl;
     activity.views.expanded.center = Some(View::text("正文", TextStyle::Title));
     h.upsert(activity);

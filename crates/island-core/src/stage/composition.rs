@@ -615,7 +615,14 @@ impl<M: TextMeasurer> Stage<M> {
         let old_attachment = old.is_some_and(|t| t.anchor);
         let changed = old != Some(target);
         let ink_changed = old.is_none_or(|t| t.segments != target.segments);
-        let existed = self.body(&target.id).is_some();
+        let existing = self.body(&target.id);
+        let existed = existing.is_some();
+        if let Some((anchor, owner)) = target.expansion()
+            && existing.is_some_and(|b| b.owner.as_ref() != Some(owner))
+            && let Some(m) = self.expansions.iter_mut().find(|m| m.anchor == anchor)
+        {
+            m.change_owner();
+        }
         if !existed {
             self.create_body(target);
         }
@@ -741,7 +748,7 @@ impl<M: TextMeasurer> Stage<M> {
         b.dirty |= changed || !existed;
     }
 
-    fn retire_bodies(&mut self, targets: &[Target]) {
+    fn retire_bodies(&mut self, targets: &[Target], blur: &mut Vec<BlobId>) {
         let pivot = self.work_pivot();
         for b in &mut self.bodies {
             if targets.iter().any(|t| t.id == b.id) {
@@ -779,12 +786,17 @@ impl<M: TextMeasurer> Stage<M> {
                     b.shape = Preset::MORPH_COLLAPSE;
                 }
                 BlobId::Expanded(a) => {
+                    if new_exit && let Some(m) = self.expansions.iter_mut().find(|m| m.anchor == a)
+                    {
+                        m.begin_close(&b.geom);
+                    }
                     // 点击提醒后旧内容先淡出。沿用换主的 40 ms 入场间隔，让同锚点的新内容直接接管轮廓。
                     if new_exit
                         && !self.reduced
                         && self.interaction_anchor == Some(a)
                         && matches!(b.owner, Some(Owner::Alert(_)))
                     {
+                        blur.push(b.id);
                         b.wait_shape = Some(self.now.saturating_add(Duration::from_millis(40)));
                     }
                     if let Some(anchor) = targets.iter().find(|t| t.id == BlobId::Anchor(a)) {
@@ -812,6 +824,7 @@ impl<M: TextMeasurer> Stage<M> {
                         };
                         b.geom.target_at(origin, origin.capsule_radius(), pivot);
                         b.exponent.target = 2.;
+                        b.shadow.target = if anchor.segments.is_empty() { 0. } else { 1. };
                     } else if self.pin.is_some() && self.reduced && new_exit {
                         b.geom = BoxMotion::new_at(
                             b.geom.rect(),
@@ -819,12 +832,14 @@ impl<M: TextMeasurer> Stage<M> {
                             Some(b.geom.center()),
                         );
                         b.exponent.snap(b.exponent.value);
-                    } else if self.pin.is_some()
+                    } else if let Some(pin) = &self.pin
                         && !self.reduced
                         && let Some(origin) = self.last_targets.first().and_then(|t| t.origin)
                     {
                         b.geom.target_at(origin, origin.capsule_radius(), pivot);
                         b.exponent.target = 2.;
+                        // 直达首帧没有胶囊提供阴影。
+                        b.shadow.target = if pin.direct { 0. } else { 1. };
                     }
                     b.shape = Preset::MORPH_COLLAPSE;
                 }
@@ -872,7 +887,7 @@ impl<M: TextMeasurer> Stage<M> {
 
     pub(super) fn discard_expansion(&mut self) {
         self.clear_scroll();
-        self.departing.clear();
+        self.expansions.clear();
         self.bodies
             .retain(|b| !matches!(b.id, BlobId::Expanded(_)) && !b.id.more());
         self.content.discard_expansion();
@@ -906,13 +921,25 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     fn reconcile_expansions(&mut self, targets: &[Target]) {
+        // 收起只保留可沿原单元或首发位置倒放的展开。侧边读数、分组移除和降动效独立退场。
+        self.expansions.retain(|m| {
+            let id = BlobId::Expanded(m.anchor);
+            if let Some(t) = targets.iter().find(|t| t.id == id) {
+                return t.expansion().is_some();
+            }
+            !self.reduced
+                && self.bodies.iter().any(|b| b.id == id)
+                && (self.pin.is_some() || targets.iter().any(|t| t.id == BlobId::Anchor(m.anchor)))
+        });
         // 交接等到展开体真正入场才启动。收起或换主时仅终止本组旧墨迹的等待。
         for i in 0..self.last_targets.len() {
             if let Some((anchor, old)) = self.last_targets[i].expansion()
                 && !targets.iter().any(|t| t.expansion() == Some((anchor, old)))
             {
                 self.expansion_changed(anchor);
-                self.departing.retain(|(a, _)| *a != anchor);
+                if let Some(m) = self.expansions.iter_mut().find(|m| m.anchor == anchor) {
+                    m.departing = None;
+                }
             }
         }
         for (anchor, owner) in targets.iter().filter_map(Target::expansion) {
@@ -926,13 +953,17 @@ impl<M: TextMeasurer> Stage<M> {
                 None => self.expansion_changed(anchor),
                 _ => {}
             }
+            let source = self.bodies.iter().find(|b| b.id == BlobId::Anchor(anchor));
+            let motion = if let Some(m) = self.expansions.iter_mut().find(|m| m.anchor == anchor) {
+                m
+            } else {
+                let narrow = source.is_some_and(|b| b.shape == Preset::MORPH_ANCHOR);
+                self.expansions.push_mut(Expansion::new(anchor, narrow))
+            };
             if matches!(owner, Owner::Activity(_))
-                && targets.iter().any(|t| {
-                    t.id == BlobId::Anchor(anchor) && (self.reduced || t.segments.len() > 1)
-                })
+                && source.is_some_and(|b| self.reduced || b.segments.len() > 1)
             {
-                self.departing
-                    .push((anchor, crate::motion::AxisTransform::SCREEN));
+                motion.departing = Some(crate::motion::AxisTransform::SCREEN);
             }
         }
     }
@@ -980,7 +1011,7 @@ impl<M: TextMeasurer> Stage<M> {
             self.pressed = None;
             self.clear_pending_scroll();
             self.presentations.update(&[]);
-            self.departing.clear();
+            self.expansions.clear();
             self.last_targets.clear();
             self.hover_at = None;
             self.content.retain_hidden_owners(&self.arbiter);
@@ -1022,7 +1053,9 @@ impl<M: TextMeasurer> Stage<M> {
                     BlobId::Anchor(_) => !b.id.more(),
                 }
             });
-            self.departing.clear();
+            for motion in &mut self.expansions {
+                motion.departing = None;
+            }
             self.content.fullscreen_alert(decision);
         }
         let targets = self.targets();
@@ -1075,7 +1108,6 @@ impl<M: TextMeasurer> Stage<M> {
                 .iter()
                 .filter(visible)
                 .eq(self.last_targets.iter().filter(visible));
-        self.reconcile_expansions(&targets);
         // 应用目标会收窄甚至吸收锚点，须先在触发展开的这一帧命中 Compact。
         let open_page = self.opening_page(&targets, open_at);
         let mut plans = Vec::new();
@@ -1110,8 +1142,14 @@ impl<M: TextMeasurer> Stage<M> {
         {
             blur.push(id);
         }
-        self.retire_bodies(&targets);
+        self.retire_bodies(&targets, &mut blur);
+        self.reconcile_expansions(&targets);
         for target in &targets {
+            let resume = self
+                .expansions
+                .iter()
+                .find(|m| target.id == BlobId::Expanded(m.anchor) && m.rewind.is_some())
+                .map_or(Duration::ZERO, |m| Duration::from_secs_f32(m.time));
             for p in &target.segments {
                 let mut center = p.rect.midpoint();
                 let mut blob = target.id;
@@ -1126,6 +1164,7 @@ impl<M: TextMeasurer> Stage<M> {
                 }
                 plans.push(ContentPlan {
                     blob,
+                    resume,
                     owner: &p.owner,
                     layout: &p.layout,
                     center,

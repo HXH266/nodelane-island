@@ -7,7 +7,7 @@ pub(super) struct Pin {
     work_area: Option<(Point, Point)>,
     attached: bool,
     side: bool,
-    direct: bool,
+    pub(super) direct: bool,
     notify_layout: bool,
     reported: Option<Size>,
 }

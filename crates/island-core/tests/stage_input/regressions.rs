@@ -14,11 +14,6 @@ fn fullscreen_hide(fullscreen: bool) -> Input {
 #[path = "fusion.rs"]
 mod fusion;
 
-fn advance_by(h: &mut Host, by: Duration) {
-    h.now += by;
-    h.stage.advance(by.as_secs_f32(), h.now);
-}
-
 fn dock_rect(h: &Host) -> Rect {
     h.blob(&BlobId::Anchor(Anchor::Dock)).contour.rect()
 }
@@ -854,6 +849,107 @@ fn compact_waits_twenty_ms_for_idle_and_a_new_activity_cancels_that_shrink() {
     assert!(h.stage.is_settled());
     assert_eq!(h.stage.next_deadline(), None);
     assert_eq!(h.ticks(180), 0);
+}
+
+#[test]
+fn collapse_retraces_expansion_even_when_interrupted() {
+    for (sibling, duration, ms) in [
+        (false, 420, 10),
+        (true, 420, 10),
+        (true, 150, 10),
+        (true, 420, 20),
+    ] {
+        let mut h = Host::new(false);
+        let mut main = keyed_snapshot("main", 2);
+        main.views.expanded.bottom = Some(View::button(View::symbol("Clock")).key("button"));
+        h.upsert(main);
+        if sibling {
+            h.upsert(keyed_snapshot("second", 1));
+        }
+        h.ticks(180);
+        let compact = dock_rect(&h);
+        h.input(Input::OpenActivity(id("main"), false));
+        let sample = |h: &Host| {
+            let card = h.blob(&CARD);
+            assert_eq!(card.opacity, 1.);
+            let c = card.contour;
+            let r = element(h, &id("main")).1;
+            let mut button = (0., 0.);
+            h.stage.draw_commands(|cmd| {
+                if matches!(cmd.paint, Paint::Button(_)) {
+                    // 延迟边界前后可能相差数纳秒，只比较可见按钮的缩放。
+                    button = (cmd.opacity, cmd.scale * cmd.opacity);
+                }
+            });
+            [
+                c.center.x,
+                c.center.y,
+                c.blob.width,
+                c.blob.height,
+                c.blob.radius,
+                card.shadows.key.sigma,
+                h.segment("main").rect.width,
+                r.x,
+                r.y,
+                r.width,
+                r.height,
+                c.blob.exponent,
+                button.0,
+                button.1,
+            ]
+        };
+        let step = Duration::from_millis(ms);
+        let frames = (duration / ms) as usize;
+        let opening: Vec<_> = (0..frames)
+            .map(|_| {
+                advance_by(&mut h, step);
+                sample(&h)
+            })
+            .collect();
+        if duration == 420 {
+            h.ticks(180);
+        }
+        let check = |h: &Host, frame: usize| {
+            let actual = sample(h);
+            for (i, (a, b)) in actual.into_iter().zip(opening[frame - 1]).enumerate() {
+                assert!(
+                    (a - b).abs() < if i >= 11 { 0.002 } else { 0.06 },
+                    "sibling={sibling} frame={frame} index={i}: {a} vs {b}"
+                );
+            }
+        };
+        // 收起中段、内容已经隐去的末段各重开一次，再完整收回。
+        for turn in [11, 1, 0] {
+            // 同一胶囊来回切换单元，横向让行不应累加；仍与最初的展开逐帧对照。
+            if sibling && duration == 420 && turn == 0 {
+                for name in ["second", "main"] {
+                    h.input(Input::OpenActivity(id(name), false));
+                    for _ in 0..frames {
+                        advance_by(&mut h, step);
+                    }
+                    h.ticks(180);
+                }
+            }
+            h.input(Input::OutsideDown);
+            for frame in (turn + 1..=frames).rev() {
+                assert!(!h.blob(&CARD).interactive);
+                check(&h, frame);
+                advance_by(&mut h, step);
+            }
+            if turn > 0 {
+                h.input(Input::OpenActivity(id("main"), false));
+                check(&h, turn);
+                for frame in turn + 1..=frames {
+                    advance_by(&mut h, step);
+                    check(&h, frame);
+                }
+            }
+        }
+        assert_eq!(h.stage.frame().blobs.len(), 1);
+        assert_eq!(dock_rect(&h), compact);
+        h.ticks(180);
+        assert_eq!(h.ticks(144), 0);
+    }
 }
 
 #[test]

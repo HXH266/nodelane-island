@@ -32,6 +32,32 @@ fn settled_card(child: &mut Host) -> Rect {
 }
 
 #[test]
+fn wide_transient_retraces_the_speed_limited_expansion() {
+    for frames in [42, 10] {
+        let (mut h, mut child) = (Host::new(false), Host::new(false));
+        let t = panel(TransientAnchor::work_area(1., 0.));
+        h.input(Input::Command(HostCommand::Transient(t)));
+        assert!(sync(&mut h, &mut child, Point::default()));
+        let step = Duration::from_millis(10);
+        let opening: Vec<_> = (0..frames)
+            .map(|_| {
+                advance_by(&mut child, step);
+                let card = child.blob(&CARD);
+                (card.contour.rect().width, card.shadows.key.sigma)
+            })
+            .collect();
+        child.input(Input::OutsideDown);
+        for (width, shadow) in opening.into_iter().rev() {
+            let card = child.blob(&CARD);
+            near(card.contour.rect().width, width);
+            near(card.shadows.key.sigma, shadow);
+            advance_by(&mut child, step);
+        }
+        assert!(child.stage.frame().blobs.is_empty());
+    }
+}
+
+#[test]
 fn direct_root_reflows_in_place_without_a_capsule_or_stealing_focus() {
     for reduced in [false, true] {
         let (mut h, mut child) = (Host::new(reduced), Host::new(reduced));

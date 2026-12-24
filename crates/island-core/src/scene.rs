@@ -3,7 +3,7 @@ use crate::{
     SpringPreset as Preset,
     arbiter::{Decision, Owner},
     geometry::*,
-    motion::{BoxMotion, translated},
+    motion::{BoxMotion, Expansion, translated},
     spring::{Limits, Spring},
     view::{Color, Rect, Size},
 };
@@ -445,13 +445,22 @@ impl Body {
         })
     }
 
+    pub fn shape_dt(&self, dt: f32, now: std::time::Duration) -> f32 {
+        self.wait_shape
+            .map_or(dt, |at| dt.min(now.saturating_sub(at).as_secs_f32()))
+    }
+
     pub fn advance(
         &mut self,
         dt: f32,
         reduced: bool,
         now: std::time::Duration,
         fading_ink: Option<Rect>,
+        motion: Option<&Expansion>,
     ) {
+        let expanded = matches!(self.id, BlobId::Expanded(_));
+        let rewind = motion.and_then(|m| m.rewind.as_ref());
+        let morph_dt = motion.map_or(dt, |m| m.dt);
         let shape = if reduced {
             Preset::REDUCED_MORPH
         } else {
@@ -465,10 +474,8 @@ impl Body {
         // 轮廓等待交接或仍在遮盖旧内容时，同步暂停退场淡出。
         let mut retire_dt = 0.;
         if self.wait_shape.is_none_or(|at| at <= now) {
-            let shape_dt = self
-                .wait_shape
-                .take()
-                .map_or(dt, |at| dt.min(now.saturating_sub(at).as_secs_f32()));
+            let shape_dt = self.shape_dt(morph_dt, now);
+            self.wait_shape = None;
             retire_dt = shape_dt;
             let source = fading_ink.map(|ink| {
                 (
@@ -478,8 +485,18 @@ impl Body {
                     self.contour(true).ink_distance(ink),
                 )
             });
-            self.geom.advance(shape_dt, shape, position);
-            self.exponent.advance(shape_dt, shape, Limits::NORMALIZED);
+            if let Some(r) = rewind {
+                self.geom.rewind(r, expanded);
+                r.shape.apply(&mut self.exponent);
+            } else {
+                self.geom.advance(shape_dt, shape, position);
+                self.exponent.advance_phase(
+                    self.exponent.target,
+                    shape_dt,
+                    shape,
+                    Limits::NORMALIZED,
+                );
+            }
             if let Some((ink, geom, exponent, previous)) = source
                 && self.contour(true).ink_distance(ink) > previous.max(0.)
             {
@@ -505,7 +522,11 @@ impl Body {
             if !s.geom.settled() || !s.feedback.is_settled() || !s.scale.is_settled() {
                 self.content_revision = self.content_revision.wrapping_add(1);
                 // 单元坐标相对胶囊中心，须与外框同拍，才能抵消单侧收放时的中心位移。
-                s.geom.advance(dt, shape, shape);
+                if let Some(r) = rewind {
+                    s.geom.rewind(r, false);
+                } else {
+                    s.geom.advance(morph_dt, shape, shape);
+                }
                 s.feedback.advance(dt, preset, Limits::NORMALIZED);
                 s.scale.advance(dt, preset, Limits::NORMALIZED);
             }
@@ -538,30 +559,34 @@ impl Body {
                 self.nudge.target = 0.;
             }
         }
-        self.shadow.advance(
-            dt,
-            if self.bridge_motion == BridgeMotion::Stretching {
+        if let Some(r) = rewind {
+            r.shape.apply(&mut self.shadow);
+            if expanded {
+                // 展开体从实色槽位生成，回到首帧才交还给胶囊，不叠加透明度动画。
+                if r.done {
+                    self.opacity.snap(0.);
+                }
+            } else {
+                r.shape.apply(&mut self.opacity);
+            }
+        } else {
+            let shadow = if self.bridge_motion == BridgeMotion::Stretching {
                 micro
             } else {
                 shape
-            },
-            Limits::NORMALIZED,
-        );
-        self.opacity.advance(
-            if self.presence == Presence::Retiring {
-                retire_dt
-            } else {
-                dt
-            },
-            if reduced {
-                Preset::REDUCED_MORPH
-            } else if self.presence == Presence::Retiring && self.id.detached() {
+            };
+            self.shadow
+                .advance_phase(self.shadow.target, morph_dt, shadow, Limits::NORMALIZED);
+            let retiring = self.presence == Presence::Retiring;
+            let fade = if !reduced && retiring && self.id.detached() {
                 Preset::CONTENT
             } else {
                 shape
-            },
-            Limits::NORMALIZED,
-        );
+            };
+            let dt = if retiring { retire_dt } else { morph_dt };
+            self.opacity
+                .advance_phase(self.opacity.target, dt, fade, Limits::NORMALIZED);
+        }
         // 退场或被吸收的锚点首次过零即结束，避免回弹后重新成为整簇的光栅参照。
         if self.opacity.target == 0. && self.opacity.value < 0. {
             self.opacity.snap(0.);

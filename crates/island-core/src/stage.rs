@@ -41,7 +41,7 @@ use crate::{
         Viewport, contour_gap, smoothstep,
     },
     layout::{self, CompactKind, Layout, NodeId, Paint, TextMeasurer, ViewPath},
-    motion::BoxMotion,
+    motion::{BoxMotion, Expansion},
     placement::{clamp_outside, clamp_parked},
     prefs::window::Target as PreferencesTarget,
     scene::{
@@ -513,6 +513,7 @@ pub struct Stage<M> {
     parks: BTreeMap<GroupId, Park>,
     order: u64,
     bodies: Vec<Body>,
+    expansions: Vec<Expansion>,
     content: Content,
     frame: Frame,
     events: Vec<StageEvent>,
@@ -558,7 +559,6 @@ pub struct Stage<M> {
     focus: HashMap<Anchor, ActivityId>,
     /// 单元收缩或按钮触发展开体换档时，保留锚点和静止指针的原点击位置。
     stationary_click: Option<(BlobId, Point)>,
-    departing: Vec<(Anchor, crate::motion::AxisTransform)>,
     density_hover: Option<(BlobId, Owner)>,
     peek_origin: Option<PeekOrigin>,
     input_through: Duration,
@@ -591,6 +591,7 @@ impl<M: TextMeasurer> Stage<M> {
             parks: BTreeMap::new(),
             order: 0,
             bodies: Vec::new(),
+            expansions: Vec::new(),
             content: Content::default(),
             frame: Frame::default(),
             // 首次命中与跨画布切换复用预留容量，动画帧不为悬停事件分配内存。
@@ -634,7 +635,6 @@ impl<M: TextMeasurer> Stage<M> {
             last_targets: Vec::new(),
             focus: HashMap::new(),
             stationary_click: None,
-            departing: Vec::new(),
             density_hover: None,
             peek_origin: None,
             input_through: Duration::MAX,
@@ -1659,17 +1659,26 @@ impl<M: TextMeasurer> Stage<M> {
         if let Some(nav) = &mut self.navigation {
             nav.advance(dt, self.reduced);
         }
-        // 每个锚点只等自己的迁移墨迹。先采样展开体的旧坐标系，内容推进时再换回新坐标系。
-        self.departing.retain_mut(|(a, before)| {
+        // 只钳制真实帧间隔。展开尾段换算后的相位可超过 50 ms，循环读数仍用原始时间。
+        let frame_dt = crate::spring::frame_dt(dt);
+        // 每组只等自己的迁移墨迹。先采样旧坐标系，内容推进时再换回新坐标系。
+        self.expansions.retain_mut(|motion| {
             let body = |id| self.bodies.iter().find(|b| b.id == id);
-            let Some((source, dest)) = body(BlobId::Anchor(*a)).zip(body(BlobId::Expanded(*a)))
-            else {
+            let Some(card) = body(BlobId::Expanded(motion.anchor)) else {
                 return false;
             };
-            if !self.content.crosses_anchor(source, dest, self.reduced) {
-                return false;
+            if motion.departing.is_some() {
+                motion.departing = body(BlobId::Anchor(motion.anchor))
+                    .filter(|b| self.content.crosses_anchor(b, card, self.reduced))
+                    .map(|_| card.axes(self.reduced)[0]);
             }
-            *before = dest.axes(self.reduced)[0];
+            if !self.reduced {
+                // 提醒交接先等同组接管轮廓，再推进共用相位。
+                motion.advance(
+                    card.shape_dt(frame_dt, now),
+                    (card.presence == Presence::Retiring).then_some(&card.geom),
+                );
+            }
             true
         });
         for b in &mut self.bodies {
@@ -1683,15 +1692,20 @@ impl<M: TextMeasurer> Stage<M> {
             } else {
                 None
             };
-            let waiting = self
-                .departing
-                .iter()
-                .any(|(a, _)| b.id == BlobId::Anchor(*a));
+            let motion = self.expansions.iter().find(|m| m.anchor == *b.id.anchor());
+            let waiting =
+                matches!(b.id, BlobId::Anchor(_)) && motion.is_some_and(|m| m.departing.is_some());
             b.geom.hold_horizontal(waiting);
             for slot in &mut b.segments {
                 slot.geom.hold_horizontal(waiting);
             }
-            b.advance(dt, self.reduced, self.now, fading_ink);
+            b.advance(
+                frame_dt,
+                self.reduced,
+                self.now,
+                fading_ink,
+                motion.filter(|_| !self.reduced),
+            );
             // 降动效的宽高弹簧可能先触及限速，按实时尺寸贴边，避免旧胶囊从展开体后露出。
             if self.reduced
                 && let Some(pin) = &self.pin
@@ -1706,7 +1720,9 @@ impl<M: TextMeasurer> Stage<M> {
             }
         }
         self.content
-            .advance(dt, self.now, self.reduced, &self.bodies, &self.departing);
+            .advance(dt, self.now, self.reduced, &self.bodies, &self.expansions);
+        self.expansions
+            .retain(|m| !m.rewind.as_ref().is_some_and(|r| r.done));
         scene::bridges(&mut self.bodies, self.reduced, dt);
         self.finish_flights();
         self.bodies.retain(|b| {

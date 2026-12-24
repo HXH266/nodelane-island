@@ -7,7 +7,7 @@ use crate::{
     digits::Digits,
     geometry::{Contour, Point},
     layout::{Layout, NodeId, PagerLayout, Paint, Primitive, Slot, ViewPath},
-    motion::{AxisTransform, BoxMotion, scaled, translated},
+    motion::{AxisTransform, BoxMotion, Expansion, scaled, translated},
     scene::{Anchor, BlobId, Body, Presence, SceneBlob},
     spring::{Limits, Spring},
     view::{CanvasBrush, CanvasOp, Color, ContentTransition, ImageFit, Rect, Size},
@@ -101,7 +101,7 @@ impl Effect {
         let (scale, blur, preset, delay) = match (self, enter) {
             (Self::Activity, true) => (0.88, 6., Preset::CONTENT, 60),
             (Self::Activity, false) => (0.90, 4., Preset::CONTENT_EXIT, 0),
-            (Self::Expanded, true) => (0.86, 0., Preset::CONTENT, 50),
+            (Self::Expanded, true) => (0.86, 0., Preset::CONTENT, Expansion::CONTENT_DELAY_MS),
             (Self::Expanded, false) => (1., 0., Preset::EXPAND_FADEOUT, 0),
             (Self::Blur, true) => (0.94, 6., Preset::CONTENT, 40),
             (Self::Blur, false) => (0.94, 6., Preset::BLUR_EXIT, 0),
@@ -161,6 +161,8 @@ pub(crate) struct Track {
     fixed_center: Option<Point>,
     exit_clip: Option<Rect>,
     migrating: bool,
+    // 回程图元已挂回锚点；保留展开槽位、终点行框和实时锚点中心，供展开体反向避让。
+    return_route: Option<(Slot, Rect, Point)>,
 }
 fn value(p: &Paint) -> f32 {
     match p {
@@ -275,7 +277,14 @@ impl Track {
             buffer: buffer(&p.paint).map(Spring::new),
             effect,
             replacing: false,
-            start: (delay > 0).then(|| now.saturating_add(Duration::from_millis(delay))),
+            start: (delay > 0).then(|| {
+                let mut wait = Duration::from_millis(delay);
+                // 倒回入场延迟内再展开时，已回收的图元只补剩余的等待。
+                if effect == Effect::Expanded {
+                    wait = wait.saturating_sub(plan.resume);
+                }
+                now.saturating_add(wait)
+            }),
             digits: digits(&p.paint, reduced),
             feedback: Spring::new(0.),
             button_scale: Spring::new(1.),
@@ -286,6 +295,7 @@ impl Track {
             fixed_center: None,
             exit_clip: None,
             migrating: false,
+            return_route: None,
         }
     }
     fn exit(&mut self, effect: Effect, reduced: bool) {
@@ -318,6 +328,17 @@ impl Track {
         }
     }
     fn rebase(&mut self, old: &Body, new: &Body, reduced: bool) {
+        self.return_route = (!reduced
+            && old.presence == Presence::Retiring
+            && matches!(old.id, BlobId::Expanded(_))
+            && new.id == BlobId::Anchor(*old.id.anchor()))
+        .then(|| {
+            (
+                self.item.path.slot,
+                self.geom.target_rect(),
+                new.geom.center(),
+            )
+        });
         self.geom.hold_horizontal(false);
         let [sx, sy] = old.axes(reduced);
         let [dx, dy] = new.axes(reduced);
@@ -348,14 +369,44 @@ impl Track {
         let rect = translated(self.geom.rect(), center.x, center.y);
         body.contour(true).ink_distance(rect) > 0.
     }
-    fn advance(&mut self, dt: f32, now: Duration, reduced: bool) {
+    fn advance(
+        &mut self,
+        dt: f32,
+        now: Duration,
+        reduced: bool,
+        motion: Option<&Expansion>,
+        bodies: &[Body],
+    ) {
         let morph = if reduced {
             Preset::REDUCED_MORPH
         } else {
             self.morph
         };
-        self.geom.advance(dt, morph, morph);
-        self.font.advance(dt, morph, Limits::DIP);
+        let morph_dt = motion.map_or(dt, |m| m.dt);
+        let rewind = motion.and_then(|m| m.rewind.as_ref());
+        if let Some(r) = rewind
+            && matches!(self.blob, BlobId::Anchor(_))
+        {
+            if self.migrating
+                && let Some((_, _, center)) = &mut self.return_route
+                && let Some(body) = bodies.iter().find(|b| b.id == self.blob)
+            {
+                r.horizontal
+                    .migrate(&mut self.geom.x, center.x, &body.geom.x);
+                r.shape.migrate(&mut self.geom.y, center.y, &body.geom.y);
+                r.horizontal.apply(&mut self.geom.width);
+                r.shape.apply(&mut self.geom.height);
+                r.shape.apply(&mut self.geom.radius);
+                *center = body.geom.center();
+            } else {
+                self.geom.rewind(r, false);
+            }
+            r.shape.apply(&mut self.font);
+        } else {
+            self.geom.advance(morph_dt, morph, morph);
+            self.font
+                .advance_phase(self.font.target, morph_dt, morph, Limits::DIP);
+        }
         for sample in &mut self.samples {
             sample.advance(dt, Preset::DRAG, Limits::NORMALIZED);
         }
@@ -389,16 +440,31 @@ impl Track {
         self.feedback.advance(dt, micro, Limits::NORMALIZED);
         self.button_scale.advance(dt, micro, Limits::NORMALIZED);
         self.digits.advance(dt);
+        if let Some(r) = rewind
+            && !self.live
+            && self.effect == Effect::Expanded
+        {
+            // 倒放入场的 50 ms 延迟、透明度及缩放；实时读数和按压仍向前推进。
+            self.scale.target = self.effect.values(true, false, &self.item.paint).0;
+            r.content.apply(&mut self.alpha);
+            r.content.apply(&mut self.scale);
+            return;
+        }
         if self.start.is_some_and(|at| now < at) {
             return;
         }
+        let dt = if self.effect == Effect::Expanded {
+            morph_dt
+        } else {
+            dt
+        };
         let dt = self
             .start
             .take()
             .map_or(dt, |at| dt.min(now.saturating_sub(at).as_secs_f32()));
         let preset = self.effect.values(self.live, reduced, &self.item.paint).2;
         for s in [&mut self.alpha, &mut self.scale, &mut self.blur] {
-            s.advance(dt, preset, Limits::NORMALIZED);
+            s.advance_phase(s.target, dt, preset, Limits::NORMALIZED);
         }
         if self.replacing && self.appearance_settled() {
             self.replacing = false;
@@ -449,6 +515,7 @@ impl Track {
 
 pub(crate) struct ContentPlan<'a> {
     pub blob: BlobId,
+    pub resume: Duration,
     pub owner: &'a Owner,
     pub layout: &'a Layout,
     pub center: Point,
@@ -1746,8 +1813,9 @@ impl Content {
         now: Duration,
         reduced: bool,
         bodies: &[Body],
-        departing: &[(Anchor, AxisTransform)],
+        expansions: &[Expansion],
     ) {
+        let frame_dt = crate::spring::frame_dt(dt);
         for p in &mut self.pagers {
             let preset = if reduced {
                 Preset::REDUCED_CONTENT
@@ -1767,7 +1835,11 @@ impl Content {
                         .find(|b| b.id == p.blob)
                         .map_or(Preset::MORPH_RETARGET, |b| b.shape)
                 };
-                p.viewport.advance(dt, morph, morph);
+                let phase = expansions
+                    .iter()
+                    .find(|m| !reduced && m.anchor == *p.blob.anchor())
+                    .map_or(frame_dt, |m| m.dt);
+                p.viewport.advance(phase, morph, morph);
             }
         }
         // 合成器停帧时不补时；用有界双精度相位，长时间运行不损失高刷分辨率。
@@ -1782,10 +1854,11 @@ impl Content {
                 continue;
             }
             // 同帧可有多组墨迹离开原单元，横向冻结和坐标换算只跟随自己的锚点。
-            let departure = departing.iter().find(|(a, _)| a == t.blob.anchor());
+            let motion = expansions.iter().find(|m| m.anchor == *t.blob.anchor());
+            let departure = motion.and_then(|m| m.departing);
             let departing_ink =
                 if !reduced && t.live && t.migrating && matches!(t.blob, BlobId::Expanded(_)) {
-                    departure.and_then(|&(_, before)| {
+                    departure.and_then(|before| {
                         bodies
                             .iter()
                             .find(|b| b.id == t.blob)
@@ -1800,7 +1873,7 @@ impl Content {
             let waiting = departure.is_some() && matches!(t.blob, BlobId::Anchor(_))
                 || departing_ink.is_some();
             t.geom.hold_horizontal(waiting);
-            t.advance(dt, now, reduced);
+            t.advance(frame_dt, now, reduced, motion.filter(|_| !reduced), bodies);
             if let Some((_, after)) = departing_ink {
                 AxisTransform::SCREEN.rebase(&mut t.geom.x, after);
             }
@@ -1908,13 +1981,24 @@ impl Content {
             for t in self
                 .tracks
                 .iter()
-                .filter(|t| t.blob == body.id && t.migrating && t.live && t.alpha.value > 0.)
+                .filter(|t| t.migrating && t.live && t.alpha.value > 0.)
             {
-                if let Some((_, route)) = routes
-                    .iter_mut()
-                    .find(|(slot, _)| *slot == t.item.path.slot)
+                let (slot, area) = if t.blob == body.id {
+                    (t.item.path.slot, t.geom.rect().union(t.geom.target_rect()))
+                } else if body.presence == Presence::Retiring
+                    && t.blob == BlobId::Anchor(*body.id.anchor())
+                    && let Some((slot, dest, center)) = t.return_route
                 {
-                    let area = t.geom.rect().union(t.geom.target_rect());
+                    let current = translated(
+                        t.geom.rect(),
+                        center.x - body.geom.x.value,
+                        center.y - body.geom.y.value,
+                    );
+                    (slot, current.union(dest))
+                } else {
+                    continue;
+                };
+                if let Some((_, route)) = routes.iter_mut().find(|(s, _)| *s == slot) {
                     *route = Some(route.map_or(area, |r| r.union(area)));
                 }
             }
