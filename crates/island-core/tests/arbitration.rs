@@ -28,6 +28,7 @@ fn activity(id: ActivityId, channel: &str, priority: u8) -> HostCommand {
         channel: channel.into(),
         priority,
         active: false,
+        prevent_auto_hide: false,
         accent: None,
         views: ActivityViews::default(),
     }))

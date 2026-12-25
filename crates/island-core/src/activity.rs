@@ -276,6 +276,8 @@ pub struct ActivitySnapshot {
     pub priority: u8,
     /// 插件声明的当前状态，仅影响按需显示，不覆盖渠道策略或 Placement。
     pub active: bool,
+    /// 单元可见时请求其所在胶囊暂停自动隐藏，不改变仲裁或展开状态。
+    pub prevent_auto_hide: bool,
     /// 插件指定的强调色，缺省时使用 `Color::ACCENT_DEFAULT`。
     pub accent: Option<Color>,
     pub views: ActivityViews,

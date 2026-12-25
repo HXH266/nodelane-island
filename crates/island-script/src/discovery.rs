@@ -315,6 +315,7 @@ pub(crate) fn discover_watching(
             .map_err(|error| DiscoveryError::at(&path, error)),
         alert_sound: config.alert_sound,
         hide_policy: HidePolicy {
+            keep_visible_during_activity: config.keep_visible_during_activity.unwrap_or(true),
             fullscreen: config.fullscreen_hide.unwrap_or(true),
             maximized: config.maximized_hide,
             screenshot: config.screenshot_hide,

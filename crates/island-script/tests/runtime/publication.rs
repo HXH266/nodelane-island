@@ -201,6 +201,40 @@ fn activity_active_comes_from_the_view_and_a_bad_update_keeps_the_live_state() {
 }
 
 #[test]
+fn activity_hold_is_a_strict_view_flag_and_bad_updates_are_atomic() {
+    let f = Fixture::new();
+    f.plugin(
+        "hold",
+        r#"
+        local act
+        local function toggle()
+            assert(act.state.hold ~= 1)
+            if act.state.hold then
+                assert(not pcall(act.set, act, {hold=1}))
+                act:set{hold=false}
+            else
+                act:set{hold=true}
+            end
+        end
+        act=island.activity {state={prevent_auto_hide=true},view=function(s)
+            return {prevent_auto_hide=s.hold or nil,
+                expanded={center=island.ui.button(island.ui.text("toggle"),toggle)}}
+        end}
+    "#,
+    );
+    let host = f.start();
+    let first = activity(&host);
+    assert!(!first.prevent_auto_hide);
+    let click = button(Owner::Activity(first.id), &first.views, 0);
+    for hold in [true, false, true] {
+        assert!(host.route(click.clone()));
+        let next = activity(&host);
+        assert_eq!(next.prevent_auto_hide, hold);
+        assert!(!next.active);
+    }
+}
+
+#[test]
 fn custom_slot_sizes_validate_before_replacing_state_and_actions() {
     use island_core::{activity::ExpandedSize, view::Size};
 

@@ -295,8 +295,8 @@ impl<M: TextMeasurer> Stage<M> {
                 .as_ref()
                 .filter(|(.., o)| matches!(o, Owner::Activity(_)))
                 .map(|(tier, _, o)| (o, *tier));
-            let bar = self.auto_hide(a).is_bar();
-            let (mut segments, size) = if bar {
+            let mut bar = self.auto_hide(a).is_bar();
+            let (mut segments, size) = if bar && !self.may_reveal_for_activity(a) {
                 (Vec::new(), auto_hide::bar_size(side))
             } else if self.arbiter.hidden()
                 && attachment.is_none()
@@ -305,7 +305,16 @@ impl<M: TextMeasurer> Stage<M> {
                 // Hidden 不发布后台单元，但换屏仍须按真实停放尺寸对齐，不能退成 Idle。
                 (Vec::new(), self.parks[&id].size)
             } else {
-                self.capsule(a, self.owners(a), migration)
+                let layout = self.capsule(a, self.owners(a), migration);
+                if bar && !self.segments_request_hold(&layout.0) {
+                    (Vec::new(), auto_hide::bar_size(side))
+                } else {
+                    if bar {
+                        self.wake_anchor(a);
+                        bar = false;
+                    }
+                    layout
+                }
             };
             let park = match a {
                 Anchor::Dock | Anchor::More(..) => None,

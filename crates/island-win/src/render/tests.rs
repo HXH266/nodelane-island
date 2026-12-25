@@ -84,6 +84,7 @@ impl Desktop {
                 channel: "default".into(),
                 priority,
                 active: false,
+                prevent_auto_hide: false,
                 accent: None,
                 views,
             },

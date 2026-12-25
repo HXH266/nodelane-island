@@ -621,6 +621,41 @@ fn maximized_windows_fold_the_dock_only_outside_the_taskbar() {
 }
 
 #[test]
+fn activity_hold_ignores_folded_members_but_includes_minimal_ones() {
+    let mut h = crowded_taskbar(true);
+    h.stage.set_taskbars(taskbar(248.));
+    h.input(Input::DockPosition(DockPosition::TaskbarLeft));
+    h.ticks(180);
+    let names = ["one", "two", "three", "four", "five", "six", "seven"];
+    let folded = names
+        .into_iter()
+        .find(|name| h.stage.presentation(&id(name)).is_none())
+        .unwrap();
+    let minimal = names
+        .into_iter()
+        .find(|name| h.stage.presentation(&id(name)) == Some(Presentation::Minimal))
+        .unwrap();
+    let mut request = snapshot(folded, 1);
+    request.prevent_auto_hide = true;
+    h.upsert(request.clone());
+    h.input(Input::AutoHideDock(true));
+    h.ticks(700);
+    near(h.blob(&DOCK).contour.rect().height, 8.);
+    h.upsert(request);
+    h.ticks(180);
+    near(h.blob(&DOCK).contour.rect().height, 8.);
+    let mut request = snapshot(minimal, 1);
+    request.prevent_auto_hide = true;
+    h.upsert(request);
+    h.ticks(700);
+    assert_eq!(
+        h.stage.presentation(&id(minimal)),
+        Some(Presentation::Minimal)
+    );
+    assert_eq!(h.stage.next_deadline(), None);
+}
+
+#[test]
 fn taskbar_wheel_and_auto_hide_keep_every_frame_inside_the_hit_slot() {
     let mut h = crowded_taskbar(false);
     for position in [DockPosition::TaskbarLeft, DockPosition::TaskbarRight] {

@@ -1864,6 +1864,17 @@ fn environment() {
     }
     keypress(&prefs, "enter");
     assert!(matches!(next(), Ok(Command::AutoHideDelay(delay)) if delay.seconds() == 0));
+    for enabled in [false, true] {
+        click(&prefs, 1030., 455.);
+        assert!(
+            matches!(next(), Ok(Command::KeepVisibleDuringActivity(value)) if value == enabled)
+        );
+    }
+    drive(&prefs, |p, _, cx| {
+        p.scroll.set_offset(point(px(0.), px(-433.)));
+        cx.notify();
+    });
+    settle(&prefs);
     click(&prefs, 1030., 521.);
     assert!(matches!(
         next(),

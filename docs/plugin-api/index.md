@@ -12,7 +12,7 @@ Windows 11 / Windows 10 22H2 x64 · LuaJIT 2.1（Lua 5.1 语义）· 内核 API 
 - [HTTP 请求](http.md) — 同步请求、异步回调和取消。
 - [Windows 系统通知](notifications.md) — 订阅指定或所有应用、专属适配优先、替换与撤回。
 - [常驻胶囊临时定位](positioning.md) — 按屏幕和交互状态协调 Dock 与多个 Detached Blob。
-- [发布与预览](publication.md) — [Activity 活跃状态与按需显示](publication.md#activity)、一次提醒、[临时岛的定位与伸缩支点](publication.md#首发与定位)、[单根 View](publication.md#展开布局)和[单行输入试验](views/content.md#临时岛单行输入试验)。
+- [发布与预览](publication.md) — [Activity 活跃状态与按需显示](publication.md#activity)、[活动进行时保持显示](publication.md#活动进行时保持显示)、一次提醒、[临时岛的定位与伸缩支点](publication.md#首发与定位)、[单根 View](publication.md#展开布局)和[单行输入试验](views/content.md#临时岛单行输入试验)。
 
 ## 组织界面
 

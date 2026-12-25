@@ -419,6 +419,9 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
         Command::Scale(value) => s.environment.scale = *value,
         Command::MinimalThreshold(value) => s.environment.minimal_threshold = *value,
         Command::AutoHideDock(value) => s.environment.auto_hide_dock = *value,
+        Command::KeepVisibleDuringActivity(value) => {
+            s.environment.hide_policy.keep_visible_during_activity = *value
+        }
         Command::AutoHideDelay(value) => s.environment.auto_hide_delay = *value,
         Command::WindowHide(WindowMode::Maximized, enabled) => {
             s.environment.hide_policy.maximized = *enabled
