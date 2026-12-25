@@ -111,7 +111,7 @@ note = island.activity {
 | `enter_behavior` | 多行默认 `"newline"`；设为 `"submit"` 后 `Enter` 确认、`Shift+Enter` 换行。单行仅支持 `"submit"`，可省略。`Ctrl+Enter` 始终确认。 |
 | `max_length` | 整数 1–32,767，默认 32,767，按 Windows UTF-16 单元计。换行占 CRLF 两个单元，替换选区后空间不足时按回车换行无效。粘贴后若有单个换行符无法补成 CRLF，会用空格保留分隔。传入正文超限会报错。编辑时调低上限不会截断已有草稿。 |
 | `readonly` | 默认 `false`。只读时可以聚焦、移动光标、选择和复制，不接受修改。 |
-| `autofocus` | 默认 `false`。设为 `true` 后，用户单击或用键盘展开 Activity 时自动聚焦一次。悬停展开、预览和刷新不抢焦点。 |
+| `autofocus` | 默认 `false`。设为 `true` 后，用户单击、键盘展开或在操作回调中显式展开 Activity 时自动聚焦一次。悬停展开、预览和刷新不抢焦点。 |
 | `style`、`font`、`font_size`、`color` | `style` 沿用 `ui.text` 的字号角色，默认 `subtitle`。可用本机字族名（最多 31 个 UTF-16 单元）和 8–48 DIP 的字号覆盖。正文颜色接受 `#RRGGBB` / `#RRGGBBAA`，默认为白色。 |
 | `selection` | `{ start = 0, length = 0 }`，两项均为 0–32,767 的整数，省略 `length` 表示光标。进入编辑时优先于点击位置；在新快照中改变选区值可再次定位，越界截到文末。 |
 

@@ -223,6 +223,46 @@ fn autofocus(app: &mut App, input: Input, now: &mut Duration) -> Result<HWND, Er
 }
 
 #[test]
+fn reopen_editor_in_expanded_activity_accepts_native_input() -> Result<(), Error> {
+    fixture(|app, rx, _| {
+        let mut now = Duration::ZERO;
+        let open = || Input::OpenActivity(ActivityId::new("region", "editor"), false);
+        app.stage.handle(activity("editor", 1), now);
+        settle(&mut app.stage, &mut now);
+        app.stage.handle(open(), now);
+        settle(&mut app.stage, &mut now);
+        app.draw(false, now)?;
+        for multiline in [false, true, true, false] {
+            let mut options = single_line();
+            options.style.multiline = multiline;
+            app.stage.handle(note("原", options), now);
+            settle(&mut app.stage, &mut now);
+            app.draw(false, now)?;
+            assert!(app.editor.is_none(), "刷新不能借焦点");
+            app.stage.handle(open(), now);
+            settle(&mut app.stage, &mut now);
+            app.sync_hook(now)?;
+            let child = app.editor.as_ref().expect("明确展开后应能输入").hwnd();
+            // SAFETY: 消息只送到本线程测试窗口新建的 EDIT，缓冲区长度由切片指定。
+            unsafe {
+                assert_eq!(GetFocus(), child);
+                PostMessageW(Some(child), WM_CHAR, WPARAM('改' as usize), LPARAM(1))?;
+            }
+            app.messages(rx, Instant::now() - now, &mut |_| {})?;
+            let mut text = [0u16; 8];
+            // SAFETY: 子窗口仍由当前测试持有，GetWindowTextW 按切片长度写入。
+            let len = unsafe { GetWindowTextW(child, &mut text) };
+            assert_eq!(String::from_utf16_lossy(&text[..len as usize]), "原改");
+            app.stage.handle(activity("editor", 1), now);
+            settle(&mut app.stage, &mut now);
+            app.sync_hook(now)?;
+            assert!(app.editor.is_none());
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn screenshot_hide_excludes_and_restores_the_render_window_and_editor() -> Result<(), Error> {
     fixture(|app, _, _| {
         app.apply_screenshot_hide(true);
