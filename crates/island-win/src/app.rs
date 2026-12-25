@@ -115,6 +115,7 @@ struct App {
     return_focus_after_press: bool,
     tracker: monitor::Tracker,
     renderer: Option<Renderer>,
+    backdrop: bool,
     _power: Option<DisplayPower>,
     display_on: Option<bool>,
     render_window: Window,
@@ -126,7 +127,6 @@ struct App {
     desktop: Option<Desktop>,
     taskbar: Option<taskbar::Watcher>,
     gaps: Vec<taskbar::Gaps>,
-    reservation: taskbar::Reservation,
     monitor_point: Arc<Mutex<(i32, i32)>>,
     inputs: Vec<Message>,
     region: InputRegion,
@@ -200,6 +200,7 @@ impl App {
             return_focus_after_press: false,
             tracker: monitor::Tracker::default(),
             renderer: None,
+            backdrop: false,
             _power: None,
             display_on: None,
             render_window,
@@ -211,7 +212,6 @@ impl App {
             desktop: None,
             taskbar: None,
             gaps: Vec::new(),
-            reservation: taskbar::Reservation::default(),
             monitor_point: Arc::new(Mutex::new((display.work.left, display.work.top))),
             inputs: Vec::new(),
             region: InputRegion::default(),
@@ -394,15 +394,58 @@ impl App {
             .map_or_else(|| self.display.point(screen), |d| d.point(screen))
     }
 
-    fn apply_screenshot_hide(&self, hide: bool) {
+    fn apply_screenshot_hide(&self, hide: bool) -> bool {
         // 正文编辑框是输入窗的子窗口。Windows 只能在顶层窗口设置捕获限制，两个窗口须同步切换。
+        let mut applied = true;
         for window in self
             .surfaces()
             .flat_map(|w| [&w.render_window, &w.input_window])
         {
             if let Err(error) = window.exclude_from_capture(hide) {
+                applied = false;
                 tracing::warn!(%error, "screenshot exclusion failed");
             }
+        }
+        applied
+    }
+
+    fn sync_backdrop(&mut self) {
+        let requested = self
+            .stage
+            .theme()
+            .is_some_and(|t| t.backdrop && t.shader.is_some());
+        if self.backdrop != requested {
+            self.set_backdrop(requested);
+        }
+    }
+
+    fn set_backdrop(&mut self, requested: bool) {
+        // 诊断模式会回读最终合成结果。任何一个顶层窗无法排除时，所有簇一起退回无桌面材质。
+        let requested = requested && !self.testing();
+        let hide = self.stage.hide_policy().screenshot;
+        let excluded = self.apply_screenshot_hide(hide || requested);
+        if requested && !excluded && !hide {
+            self.apply_screenshot_hide(false);
+        }
+        self.backdrop = requested && excluded;
+        if let Some(t) = &mut self.transient {
+            t.window.backdrop = self.backdrop;
+        }
+        if !self.backdrop {
+            self.reset_backdrop();
+        }
+    }
+
+    fn reset_backdrop(&mut self) {
+        let reset = |w: &mut Self| {
+            if let Some(renderer) = &mut w.renderer {
+                renderer.begin_backdrop(None, Duration::ZERO);
+                w.redraw = true;
+            }
+        };
+        reset(self);
+        if let Some(t) = &mut self.transient {
+            reset(&mut t.window);
         }
     }
 
@@ -576,6 +619,15 @@ impl App {
         if reason == WM_POWERBROADCAST && msg.lParam.0 != 0 {
             self.display_on = Some(msg.lParam.0 > 0);
         }
+        if self.backdrop
+            && matches!(
+                reason,
+                WM_DISPLAYCHANGE | WM_WTSSESSION_CHANGE | WM_POWERBROADCAST
+            )
+        {
+            // 换桌面或熄屏可能先于下一次绘制，立即归还旧会话持有的桌面帧。
+            self.reset_backdrop();
+        }
         if !self.testing() {
             match reduced_motion() {
                 Ok(reduced) => self.stage.handle(Input::ReducedMotion(reduced), now),
@@ -704,9 +756,16 @@ impl App {
                     }
                 }
                 Message::Input(Input::BeginNavigation) => self.begin_navigation(now)?,
+                Message::Input(Input::Theme(theme)) => {
+                    self.stage.handle(Input::Theme(theme), now);
+                    self.sync_backdrop();
+                }
                 Message::Input(Input::HidePolicy(policy, _)) => {
                     if policy != *self.stage.hide_policy() {
-                        self.apply_screenshot_hide(policy.screenshot);
+                        // 桌面取样期间必须保持自排除；撤销时按最新用户偏好恢复。
+                        if !self.backdrop {
+                            self.apply_screenshot_hide(policy.screenshot);
+                        }
                         self.sample_foreground(now, Some(policy));
                     }
                 }
@@ -792,6 +851,14 @@ impl App {
             if let Some(refresh) = self.foreground.as_mut().and_then(|w| w.message(&msg)) {
                 let bars = refresh.then(|| self.sync_top_bars(now));
                 self.sample_foreground_with(now, None, bars.as_deref());
+                // 复用前台切换和移动通知刷新静态玻璃，不订阅桌面逐帧更新。
+                if self.backdrop {
+                    self.redraw |= self.windows_visible && !self.stage.concealed();
+                    if let Some(t) = &mut self.transient {
+                        let w = &mut t.window;
+                        w.redraw |= w.windows_visible && !w.stage.concealed();
+                    }
+                }
                 // Explorer 重启和窗口切换时复核旧订阅，弥补任务栏没有发出 UIA 事件的情况。
                 if refresh && let Some(w) = self.taskbar.as_ref().filter(|w| w.active()) {
                     w.refresh();
@@ -920,9 +987,7 @@ impl App {
         }
         self.follow_monitor(now)?;
         self.sync_hook(now)?;
-        let position = self.stage.committed_dock_position();
         if let Some(w) = &self.taskbar {
-            self.reservation.update(position, self.display);
             w.set_active(self.stage.watches_taskbar());
         }
         dispatch(&mut self.stage);
@@ -932,6 +997,9 @@ impl App {
     fn discard_renderer(&mut self) {
         if let Some(t) = &mut self.transient {
             t.window.discard_renderer();
+        }
+        if let Some(editor) = &mut self.editor {
+            let _ = editor.presented(false);
         }
         self.renderer = None;
         self.burst = None;
@@ -1630,12 +1698,22 @@ impl App {
         // A reveal can be dismissed after SW_SHOWNA but before the first visible Blob.
         changed
             || self.redraw
+            || self.editor.as_ref().is_some_and(editor::Editor::dirty)
             || self.needs_windows() != self.windows_visible
             || self.renderer.is_none() && !self.stage.frame().blobs.is_empty()
+            || self
+                .transient
+                .as_ref()
+                .is_some_and(|t| t.window.renderer.is_none())
     }
 
     fn needs_clock(&self) -> bool {
         !self.stage.is_settled()
+            || self.stage.theme_animated()
+                && self
+                    .renderer
+                    .as_ref()
+                    .is_some_and(Renderer::has_theme_shader)
             || self.stage.has_pending_hover()
             || (self.renderer.is_none() || self.redraw) && !self.stage.frame().blobs.is_empty()
     }
@@ -1677,12 +1755,24 @@ impl App {
     }
 
     fn create_renderer(&mut self) -> Result<(), Error> {
+        debug_assert!(!self.stage.is_transient());
         self.renderer = Some(Renderer::new(
             self.render_window.0,
             self.display.scale,
             self.layouts.clone(),
             #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
             self.test,
+        )?);
+        // 旧设备上的着色器失败会撤销桌面取样，新设备首帧须按当前主题重新申请。
+        self.sync_backdrop();
+        Ok(())
+    }
+
+    fn create_sibling(&mut self, renderer: &Renderer) -> windows::core::Result<()> {
+        self.renderer = Some(renderer.sibling(
+            self.render_window.0,
+            self.display.scale,
+            self.layouts.clone(),
         )?);
         Ok(())
     }
@@ -1693,15 +1783,42 @@ impl App {
         let has_blobs = !self.stage.frame().blobs.is_empty();
         let show = self.needs_windows();
         let visibility_changed = show != self.windows_visible;
-        if self.renderer.is_none() && has_blobs {
+        if self.renderer.is_none() && (has_blobs || self.transient.is_some()) {
             self.create_renderer()?;
         }
+        let window = (self.backdrop && show && has_blobs && !self.stage.concealed())
+            .then(|| self.window_bounds().0);
+        let mut redraw = false;
         if let Some(renderer) = &mut self.renderer {
+            renderer.begin_backdrop(window, now);
             renderer.draw_desktop(
                 &self.stage,
                 overlay.then_some(&self.stats),
                 self.desktop.as_ref(),
+                self.editor.as_ref().map(editor::Editor::source),
             )?;
+            // 后处理目标也可能在绘制中途失败，须在安装本帧输入区前确认最终使用的合成路径。
+            self.stage
+                .set_theme_shader_active(renderer.has_theme_shader());
+            if let Some(editor) = &mut self.editor {
+                editor.presented(renderer.has_editor_pixels())?;
+            }
+            redraw = renderer.finish_backdrop();
+            let disable_backdrop =
+                self.backdrop && !self.stage.is_transient() && !renderer.has_theme_shader();
+            // 同屏只能有一个桌面复制会话。主窗重建或临时岛单独丢失合成树后仍共用同一设备。
+            if let Some(t) = &mut self.transient
+                && t.window.renderer.is_none()
+                && let Err(error) = t.window.create_sibling(renderer)
+            {
+                if device_loss(&error) {
+                    return Err(error.into());
+                }
+                self.transient_failed(error.into(), now);
+            }
+            if disable_backdrop {
+                self.set_backdrop(false);
+            }
         }
         // 临时窗必须先用交接后的实际来源覆盖试绘帧，才能显示。
         self.set_windows_visible(show)?;
@@ -1718,7 +1835,7 @@ impl App {
             self.sync_cursor(now)?;
             self.sync_reading_cursor(now)?;
         }
-        self.redraw = false;
+        self.redraw = redraw;
         if has_blobs {
             self.stats.frame += 1;
         }
@@ -1983,7 +2100,7 @@ fn run_app<F: FnMut(StageEvent)>(
         }
         let now = Instant::now();
         let elapsed = previous.map_or(Duration::ZERO, |last| now.duration_since(last));
-        let moving = !app.stage.is_settled();
+        let moving = !app.stage.is_settled() || app.stage.theme_animated();
         if moving && (options.stats || probing) {
             app.sample_display();
         }

@@ -6,12 +6,6 @@ enum DwellAction<'a> {
     Expand(&'a Hit),
 }
 
-// 两端像素中心各自舍入到 f32 DIP，差值最多偏一个坐标末位。
-fn rounding_error(a: f32, b: f32) -> f32 {
-    let magnitude = a.abs().max(b.abs());
-    magnitude.next_up() - magnitude
-}
-
 impl Press {
     pub(super) fn blank_click_anchor(&self) -> Option<Anchor> {
         // 右键按松手位置打开菜单或拖动整组，不借用空隙的关闭权限。
@@ -45,14 +39,72 @@ impl<M: TextMeasurer> Stage<M> {
         self.hit_test_at(p, false).0
     }
 
+    pub(super) fn press_area(&self, hit: &Hit) -> Option<PressArea> {
+        let body = self.body(&hit.blob)?;
+        // 只有整体缩放的胶囊本体需要保留按下轮廓，单元和控件各有自己的热区。
+        if hit.control().is_some()
+            || body.in_expansion
+            || body.segments.len() > 1
+            || !self.allows_input(hit.blob)
+            || hit.blob.more() && !self.more_ready(hit.blob)
+        {
+            return None;
+        }
+        let blob = self
+            .frame
+            .blobs
+            .iter()
+            .find(|b| b.interactive && b.id == hit.blob && b.owner == hit.owner)?;
+        Some(PressArea {
+            contour: blob.contour,
+            shape: blob.shape.clone(),
+            // 另存去掉悬停和按压缩放的轮廓，用于识别布局本身的变化。
+            layout: body.contour(true),
+        })
+    }
+
+    fn held_capsule(&self, press: &Press, p: Point, hit: Option<&Hit>) -> Option<Hit> {
+        let start = press.capsule.as_ref()?;
+        if !press.clickable || press.gesture == Gesture::Right {
+            return None;
+        }
+        if let Some(h) = hit
+            && (p != press.origin
+                || h.blob != press.hit.blob
+                || h.owner != press.hit.owner
+                || h == &press.hit)
+        {
+            return None;
+        }
+        // 仅补偿按压反馈；重排或换主题改变了实际外形时，不能借旧轮廓续按。
+        let current = self.press_area(&press.hit)?;
+        if current.layout != start.layout || current.shape != start.shape {
+            return None;
+        }
+        if hit.is_some() {
+            // 缩放时同一胶囊内的按钮可能扫过静止指针。把按下点投回当前轮廓，
+            // 只有原位置仍属胶囊本体才续按，真正换入的控件仍能取消点击。
+            let from = start.contour;
+            let to = current.contour;
+            let at = Point::new(
+                to.center.x + (p.x - from.center.x) * to.blob.width / from.blob.width,
+                to.center.y + (p.y - from.center.y) * to.blob.height / from.blob.height,
+            );
+            return self.hit_test(at).filter(|h| *h == press.hit);
+        }
+        let distance = match &start.shape {
+            Some(shape) => shape.sdf(start.contour, p),
+            None => start.contour.sdf(p),
+        };
+        (distance <= 0.).then(|| press.hit.clone())
+    }
+
     fn hit_test_at(&self, p: Point, with_canvas: bool) -> (Option<Hit>, Option<HoveredCanvas>) {
         let Some(b) = self.frame.hit(p) else {
             return (None, None);
         };
         // prominent 的锚点仍属于 Island，不能把它当成外部点击，也不能命中普通单元或按钮。
-        if !self.allows_input(b.id)
-            || b.id.more() && (!self.more_ready(b.id) || b.contour.sdf(p) > 0.)
-        {
+        if !self.allows_input(b.id) || b.id.more() && (!self.more_ready(b.id) || b.sdf(p) > 0.) {
             return (
                 Some(Hit {
                     blob: b.id,
@@ -78,23 +130,15 @@ impl<M: TextMeasurer> Stage<M> {
             let slot = self
                 .segments(&b.id)
                 .filter(|s| {
-                    // The closed Segment retains its seam as the collapse hit target.
-                    let r = if s.rect.width.min(s.rect.height) < 4. {
-                        Rect::around(
-                            s.rect.midpoint(),
-                            Size::new(s.rect.width.max(4.), s.rect.height.max(4.)),
-                        )
+                    // 只给迁移后闭合的单元保留收起热区，主题指定的窄单元不能侵入相邻留白。
+                    let r = if s.rect.width == 0. {
+                        Rect::around(s.rect.midpoint(), Size::new(4., s.rect.height))
                     } else {
                         s.rect
                     };
                     r.contains(p.x, p.y)
                 })
-                .min_by_key(|s| {
-                    (
-                        !matches!(s.owner, Owner::Overflow(_)),
-                        s.rect.width.min(s.rect.height) >= 4.,
-                    )
-                });
+                .min_by_key(|s| (!matches!(s.owner, Owner::Overflow(_)), s.rect.width > 0.));
             owner = slot.map(|s| s.owner.clone());
         }
         let slot_owner = owner.clone();
@@ -241,6 +285,10 @@ impl<M: TextMeasurer> Stage<M> {
                     .map(|p| &p.hit)
             })
             .or_else(|| self.slider.as_ref().filter(|s| s.dragging).map(|s| &s.hit));
+        // 自绘状态使用和宿主相同的命中判定，即使主题禁用了缩放也要更新一次。
+        let targets = [hovered.map(|h| h.blob), pressed.map(|h| h.blob)];
+        self.dirty |= self.theme_feedback != targets && self.theme_shader_active();
+        self.theme_feedback = targets;
         fn button(hit: &Hit) -> Option<(&BlobId, &Owner, &NodeId)> {
             Some((&hit.blob, hit.owner.as_ref()?, &hit.control()?.0))
         }
@@ -248,6 +296,10 @@ impl<M: TextMeasurer> Stage<M> {
             hovered.and_then(button),
             pressed.and_then(button),
             self.reduced,
+            self.theme
+                .as_ref()
+                .and_then(|t| t.press_scale)
+                .unwrap_or(0.94),
         );
         for b in self
             .bodies
@@ -263,24 +315,26 @@ impl<M: TextMeasurer> Stage<M> {
                 .as_ref()
                 .filter(|d| b.id == BlobId::Anchor(Anchor::Detached(d.id)));
             let dragging = drag.is_some() || self.dock_drag.is_some() && b.id.dock();
-            b.micro = if down { Preset::PRESS } else { Preset::MICRO };
+            let theme = self.theme.as_deref();
+            let press_scale = theme.and_then(|t| t.press_scale).unwrap_or(0.96);
+            let hover_scale = theme.and_then(|t| t.hover_scale);
+            b.pressed = down;
             let multi = b.segments.len() > 1;
-            // 满槽时放大会越过可点击边界，任务栏悬停只保留描边与单元反馈。
-            b.scale.target = if self.reduced
-                || !down
-                    && (b.taskbar_slot.is_some()
-                        || b.id.dock() && self.dock_position.taskbar()
-                        || drag.is_some_and(|d| d.taskbar.is_some()))
-            {
+            // 仅实测空隙内允许主题主动放大；预览和避让仍不放大。Body::transform 逐帧约束回弹。
+            let taskbar = b.taskbar_slot.is_some()
+                || b.id.dock() && self.dock_position.taskbar()
+                || drag.is_some_and(|d| d.taskbar.is_some());
+            let taskbar_hover = hover && b.taskbar_slot.is_some() && hover_scale.is_some();
+            b.scale.target = if self.reduced || !down && taskbar && !taskbar_hover {
                 1.
             } else if dragging {
                 1.04
             } else if b.in_expansion || multi {
                 1.
             } else if down {
-                0.96
+                press_scale
             } else if hover {
-                if b.owner.is_none() { 1.04 } else { 1.025 }
+                hover_scale.unwrap_or(if b.owner.is_none() { 1.04 } else { 1.025 })
             } else {
                 1.
             };
@@ -308,7 +362,11 @@ impl<M: TextMeasurer> Stage<M> {
                 } else {
                     0.
                 };
-                segment.scale.target = if down && !self.reduced { 0.96 } else { 1. };
+                segment.scale.target = if down && !self.reduced {
+                    press_scale
+                } else {
+                    1.
+                };
             }
         }
     }
@@ -499,6 +557,11 @@ impl<M: TextMeasurer> Stage<M> {
             return false;
         };
         let (hit, canvas) = self.hit_test_at(p, self.can_hover_canvas());
+        let hit = self
+            .pressed
+            .as_ref()
+            .and_then(|press| self.held_capsule(press, p, hit.as_ref()))
+            .or(hit);
         self.canvas_hover = canvas;
         self.canvas_synced = true;
         if let Some(press) = &mut self.pressed
@@ -524,7 +587,10 @@ impl<M: TextMeasurer> Stage<M> {
                         .then(|| self.now.saturating_add(HOVER_DELAY))
                 }
             });
-            self.hover = hit;
+        }
+        // 同一 Key 换位后仍是同一目标，但松手事件必须使用最新的 ViewPath。
+        self.hover = hit;
+        if changed {
             self.feedback();
         }
         self.hold_reading();
@@ -913,7 +979,11 @@ impl<M: TextMeasurer> Stage<M> {
         };
         let landing_contour = if lagging {
             let rect = Rect::around(center, size);
-            crate::geometry::Contour::new(rect, rect.capsule_radius(), 2.)
+            crate::geometry::Contour::new(
+                rect,
+                body.geom.radius.target.min(rect.capsule_radius()),
+                body.exponent.target,
+            )
         } else {
             contour
         };
@@ -957,7 +1027,7 @@ impl<M: TextMeasurer> Stage<M> {
         let drag = self.drag.as_mut().expect("脱离 Blob 拖动中");
         drag.minimal = false;
         let anchor = Anchor::Detached(drag.id);
-        let (_, mut size) = self.capsule(anchor, self.owners(anchor), None);
+        let (segments, mut size) = self.capsule(anchor, self.owners(anchor), None);
         let drag = self.drag.take().expect("脱离 Blob 拖动中");
         let Some(body) = self.body(&BlobId::Anchor(anchor)) else {
             return;
@@ -986,11 +1056,13 @@ impl<M: TextMeasurer> Stage<M> {
                 .filter(|(k, _)| **k != drag.id)
                 .map(|(_, p)| Rect::around(p.center, p.size))
                 .collect();
+            size = self.parking_size(&segments, size, edge);
             landing = clamp_parked(viewport, zone, center, size, &others, edge);
             if landing.is_none() && edge.is_some() {
                 // 整条边都放不下时按自由横排重新测量；仅工作区也无处可放才归位。
                 edge = None;
-                size = self.capsule(anchor, self.owners(anchor), None).1;
+                let (segments, preview) = self.capsule(anchor, self.owners(anchor), None);
+                size = self.parking_size(&segments, preview, edge);
                 landing = clamp_outside(viewport, zone, center, size, &others);
             }
         }
@@ -1077,7 +1149,8 @@ impl<M: TextMeasurer> Stage<M> {
             && click
             && press.clickable
             && let Some(p) = self.cursor
-            && let Some(hit) = self.hit_test(p)
+            // Up 已通过 pointer_move 复核本帧命中，包括按压缩放补偿。
+            && let Some(hit) = self.hover.clone()
         {
             if press.gesture == Gesture::Right {
                 self.open_menu(hit, p, false);

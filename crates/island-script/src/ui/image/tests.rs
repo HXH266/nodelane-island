@@ -80,6 +80,45 @@ fn decoder_limits_live_variants_but_does_not_pin_pixels() -> Result<()> {
 }
 
 #[test]
+fn theme_textures_skip_view_budgets_but_keep_wic_and_d3d_limits() -> Result<()> {
+    let _com = crate::pump::Apartment::new().into_lua_err()?;
+    let mut view = Decoder::new(None)?;
+    let mut theme = Decoder::for_theme()?;
+    assert_eq!(theme.byte_limit(), u32::MAX as usize);
+    let target = (None, ImageFit::Stretch);
+    let png = |width| {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::GrayImage::new(width, 1)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    };
+    // 完整 IEND 后补足编码长度，只需解码一个像素。
+    let mut bytes = png(1);
+    bytes.resize(MAX_BYTES + 1, 0);
+    assert!(view.encoded(&bytes, target).is_err());
+    assert_eq!(theme.encoded(&bytes, target)?.natural, (1, 1));
+    assert!(theme.encoded(&png(16_385), target).is_err());
+    assert!(theme.encoded(b"\x89PNG\r\n\x1a\n", target).is_err());
+
+    // SAFETY: 使用 1 位黑白图检查超过两项像素预算的尺寸，无需分配完整 BGRA 输出。
+    let bitmap = unsafe {
+        theme.factory.CreateBitmap(
+            8192,
+            4097,
+            &GUID_WICPixelFormatBlackWhite,
+            WICBitmapCacheOnLoad,
+        )
+    }
+    .into_lua_err()?;
+    assert!(view.dimensions(&bitmap).is_err());
+    let size = theme.dimensions(&bitmap)?;
+    assert_eq!(size, (8192, 4097));
+    assert!(view.check_budget(size).is_err());
+    theme.check_budget(size)
+}
+
+#[test]
 fn extreme_blur_is_bounded_and_respects_alpha_on_a_single_column() -> Result<()> {
     let lua = Lua::new();
     let opts = lua.load("{blur=3e38, brightness=2, saturation=3}").eval()?;

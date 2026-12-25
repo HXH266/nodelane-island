@@ -152,18 +152,22 @@ impl GenerationState {
         })
     }
 
-    fn resume_clock(&self) {
+    pub(crate) fn theme_epoch(&self) -> Option<u64> {
+        self.watchdog.upgrade()?.theme_epoch(self.handle)
+    }
+
+    fn resume_clock(&self, new_dispatch: bool) {
         let (start, since) = execution_time();
         self.lua_busy_since_ms.store(since, Ordering::Release);
         if let Some(watchdog) = self.watchdog.upgrade() {
-            watchdog.update(self.handle, Some(start + watchdog::LIMIT));
+            watchdog.update(self.handle, Some(start + watchdog::LIMIT), new_dispatch);
         }
     }
 
     fn pause_clock(&self) -> bool {
         let running = self.lua_busy_since_ms.swap(0, Ordering::AcqRel) != 0;
         if running && let Some(watchdog) = self.watchdog.upgrade() {
-            watchdog.update(self.handle, None);
+            watchdog.update(self.handle, None, false);
         }
         running
     }
@@ -174,7 +178,7 @@ impl GenerationState {
         let running = self.pause_clock();
         let result = wait();
         if running {
-            self.resume_clock();
+            self.resume_clock(false);
         }
         result
     }
@@ -212,7 +216,7 @@ impl GenerationState {
         let outermost = !self.in_dispatch.load(Ordering::Relaxed);
         if outermost {
             self.in_dispatch.store(true, Ordering::Relaxed);
-            self.resume_clock();
+            self.resume_clock(true);
         }
         Dispatch(outermost.then_some(self))
     }
@@ -330,7 +334,7 @@ extern "C" fn busy_end(handle: u64) {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
             == Ok(1)
     {
-        g.resume_clock();
+        g.resume_clock(false);
     }
 }
 

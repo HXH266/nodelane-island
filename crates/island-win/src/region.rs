@@ -1,6 +1,6 @@
 use crate::native::{Desktop, Display, Projection, Window};
 use island_core::{
-    geometry::{Contour, Point},
+    geometry::{Contour, Point, Polygon},
     scene::{Anchor, Cluster, Frame, MAX_CLUSTER_BLOBS},
     view::Rect,
 };
@@ -34,6 +34,7 @@ impl Drop for Region {
 #[derive(Default, PartialEq)]
 struct Shape {
     members: [Option<(Contour, Option<Rect>)>; MAX_CLUSTER_BLOBS],
+    polygons: [Option<Polygon>; MAX_CLUSTER_BLOBS],
     links: [Option<(u8, u8, f32)>; MAX_CLUSTER_BLOBS - 1],
 }
 
@@ -55,6 +56,7 @@ impl Shape {
             let b = &f.blobs[i];
             if b.interactive {
                 s.members[slot] = Some((b.contour, b.taskbar_slot));
+                s.polygons[slot] = b.shape.clone();
             }
         }
         for (slot, e) in c.hit_folds(&f.blobs).enumerate() {
@@ -78,11 +80,12 @@ impl Shape {
             if let Some(slot) = slot {
                 projection.clip = Some(client_rect(d, slot));
             }
-            contour_rows(projection, c, rows);
+            contour_rows(projection, c, self.polygons[i].as_ref(), rows);
         }
         // 锚点与展开体的平直段有公共横坐标时，每行的各距离场及 smooth-min
         // 都从该处向两侧单调递增，可以二分找边界，避免逐帧逐像素算整片液桥。
-        let axis = (left <= right).then(|| left.midpoint(right));
+        let axis = (left <= right && self.polygons.iter().all(Option::is_none))
+            .then(|| left.midpoint(right));
         // A fold adds interior only where both previous fields are within k of
         // their contour. Bound that patch, then use the same component SDF as Stage.
         for &(a, b, k) in self.links.iter().flatten() {
@@ -106,17 +109,20 @@ impl Shape {
                 continue;
             }
             scan_patch(d, rows, patch, axis, |p| {
-                cluster.hit(&frame.blobs, p).is_some()
+                cluster.hit_field(&frame.blobs, p).0
             });
         }
     }
 }
 
-fn contour_rows(d: Projection, c: Contour, rows: &mut Vec<RECT>) {
+fn contour_rows(d: Projection, c: Contour, shape: Option<&Polygon>, rows: &mut Vec<RECT>) {
     // 和 Stage 一样在物理像素中心判定，避免反解圆角再取整时恰好多拦或漏掉一列。
-    scan_patch(d, rows, client_rect(d, c.rect()), Some(c.center.x), |p| {
-        c.sdf(p) <= 0.
-    });
+    let area = client_rect(d, c.rect());
+    if let Some(shape) = shape {
+        scan_patch(d, rows, area, None, |p| shape.sdf(c, p));
+    } else {
+        scan_patch(d, rows, area, Some(c.center.x), |p| c.sdf(p));
+    }
 }
 // Each scanline is a complete GDI band. A bridge can split into multiple runs.
 fn scan_patch(
@@ -124,7 +130,7 @@ fn scan_patch(
     rows: &mut Vec<RECT>,
     mut area: RECT,
     axis: Option<f32>,
-    hit: impl Fn(Point) -> bool,
+    sdf: impl Fn(Point) -> f32,
 ) {
     // 工作区并集的外接矩形可能包含任务栏和屏间空隙，不能在那里拦截鼠标。
     if let Some(clip) = d.clip {
@@ -136,8 +142,8 @@ fn scan_patch(
             return;
         }
     }
-    let contains = |x, y| hit(d.point(x, y));
     if let Some(axis) = axis {
+        let contains = |x, y| sdf(d.point(x, y)) <= 0.;
         let split = d.x + (axis * d.scale).round() as i32;
         let split = split.clamp(area.left, area.right);
         for y in area.top..area.bottom {
@@ -165,25 +171,26 @@ fn scan_patch(
         }
         return;
     }
-    // 横向错开的多个 Blob 可能在同一行形成多个独立区间。
+    // 凹多边形和液桥可能一行多段。各距离场沿 x 的斜率绝对值最多为 1，
+    // smooth-min 的导数也是两者的加权平均，可在不越过边界的前提下按距离跳步。
     for y in area.top..area.bottom {
         let mut x = area.left;
         while x < area.right {
-            if !contains(x, y) {
-                x += 1;
-                continue;
+            let distance = sdf(d.point(x, y));
+            let step = ((distance.abs() * d.scale) as i32).clamp(1, area.right - x);
+            if distance <= 0. {
+                if let Some(row) = rows.last_mut().filter(|r| r.top == y && r.right == x) {
+                    row.right += step;
+                } else {
+                    rows.push(RECT {
+                        left: x,
+                        right: x + step,
+                        top: y,
+                        bottom: y + 1,
+                    });
+                }
             }
-            let left = x;
-            x += 1;
-            while x < area.right && contains(x, y) {
-                x += 1;
-            }
-            rows.push(RECT {
-                left,
-                right: x,
-                top: y,
-                bottom: y + 1,
-            });
+            x += step;
         }
     }
 }
@@ -351,14 +358,14 @@ impl InputRegion {
             self.rows.extend_from_slice(part);
         }
         if let Some(c) = menu {
-            contour_rows(project(c.center.x), c, &mut self.rows);
+            contour_rows(project(c.center.x), c, None, &mut self.rows);
         }
         if let Some(top) = top_slot {
             let mut d = project(top.midpoint().x);
             d.clip = Some(client_rect(d, top));
             for b in &frame.blobs {
                 if b.interactive && *b.id.anchor() == Anchor::Dock {
-                    contour_rows(d, b.contour, &mut self.rows);
+                    contour_rows(d, b.contour, b.shape.as_ref(), &mut self.rows);
                 }
             }
         }
@@ -393,6 +400,70 @@ impl InputRegion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concave_polygon_region_matches_pixel_centers_at_fractional_dpi() -> Result<()> {
+        let polygon = Polygon::new(vec![
+            Point::new(0., 0.),
+            Point::new(0.25, 0.),
+            Point::new(0.5, 0.75),
+            Point::new(0.75, 0.),
+            Point::new(1., 0.),
+            Point::new(1., 1.),
+            Point::new(0., 1.),
+        ])
+        .unwrap();
+        let c = Contour::new(Rect::new(-11.25, 9.5, 96., 24.), 12., 2.);
+        let mut rows = Vec::new();
+        for scale in [1., 1.25, 1.5, 2.] {
+            let d = Projection::local(scale);
+            rows.clear();
+            contour_rows(d, c, Some(&polygon), &mut rows);
+            let (region, bounds) = scan_region(&rows)?;
+            let area = client_rect(d, c.rect());
+            for y in area.top..area.bottom {
+                for x in area.left..area.right {
+                    // SAFETY: 测试持有有效的独立 HRGN，查询坐标相对于输入窗左上角。
+                    let hit = unsafe { PtInRegion(region.0, x - bounds.left, y - bounds.top) };
+                    assert_eq!(hit.as_bool(), polygon.sdf(c, d.point(x, y)) <= 0.);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn polygon_change_invalidates_cached_rows_even_if_bounds_are_unchanged() {
+        use island_core::{Stage, geometry::Viewport, layout::Monospace};
+        use std::time::Duration;
+
+        let work = Rect::new(0., 0., 800., 600.);
+        let mut stage = Stage::new(
+            Viewport {
+                monitor: work,
+                work,
+            },
+            false,
+            Monospace,
+        );
+        for i in 1..=120 {
+            stage.advance(0.01, Duration::from_millis(i * 10));
+        }
+        let mut frame = Frame {
+            blobs: stage.frame().blobs.clone(),
+            clusters: stage.frame().clusters.clone(),
+        };
+        let cluster = &frame.clusters[0];
+        let old = Shape::from_cluster(&frame, cluster);
+        frame.blobs[0].shape = Polygon::new(vec![
+            Point::new(0., 0.),
+            Point::new(1., 0.),
+            Point::new(0.5, 1.),
+        ]);
+        let new = Shape::from_cluster(&frame, cluster);
+        assert!(old != new && new == Shape::from_cluster(&frame, cluster));
+    }
+
     #[test]
     fn nonconvex_bridge_scanlines_are_disjoint_horizontal_bands() -> Result<()> {
         let area = RECT {
@@ -409,11 +480,15 @@ mod tests {
         let mut rows = Vec::new();
         let d = Projection::local(1.);
         scan_patch(d, &mut rows, area, None, |p| {
-            contains(p.x as i32, p.y as i32)
+            if contains(p.x as i32, p.y as i32) {
+                -1.
+            } else {
+                1.
+            }
         });
         // 另一簇在前两行与原区间相接，后两行部分重叠；仅第三行仍保留空隙。
         scan_patch(d, &mut rows, area, None, |p| {
-            if p.y < 2. { p.x >= 2. } else { p.x >= 4. }
+            if p.y < 2. { 2. - p.x } else { 4. - p.x }
         });
         merge_rows(&mut rows);
         assert_eq!(

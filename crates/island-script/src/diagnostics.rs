@@ -8,7 +8,10 @@ use island_core::{
     AutoHideDelay, DockPosition, IslandScale, MinimalThreshold, MonitorPolicy, ReducedMotionPolicy,
     activity::{DetachedGroup, HostCommand, Residency},
     hotkey::{Bindings, CommandTarget, CommandTargets},
-    prefs::{PluginHealth, window::Activity},
+    prefs::{
+        PluginHealth,
+        window::{Activity, ThemeChoice, ThemeStatus},
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -51,6 +54,7 @@ pub struct PluginDiagnostics {
     /// 仅在该代插件已处理 Settings 后递增，避免用写入请求时的旧状态生成预览。
     pub settings_revision: u64,
     pub capabilities: PrefsCapabilities,
+    pub theme: ThemeStatus,
     pub activities: Vec<Activity>,
     pub commands: Arc<CommandTargets>,
     pub recent_log: Vec<PluginLogEntry>,
@@ -82,6 +86,7 @@ pub struct GlobalPreferences {
     pub auto_hide_delay: AutoHideDelay,
     pub expand_on_hover: bool,
     pub monitor_policy: MonitorPolicy,
+    pub theme: ThemeChoice,
     pub dock_position: DockPosition,
     pub scale: IslandScale,
     pub minimal_threshold: MinimalThreshold,
@@ -374,6 +379,7 @@ impl Diagnostics {
             expand_on_hover: found.expand_on_hover,
             alert_sound: found.alert_sound.clone(),
             monitor_policy: found.monitor_policy,
+            theme: found.theme.clone(),
             dock_position: found.dock_position,
             scale: found.scale,
             minimal_threshold: found.minimal_threshold,
@@ -578,10 +584,11 @@ impl PluginRouter {
             .into_iter()
             .map(|entry| {
                 let id = &entry.spec.id;
-                let (generation, visible) = self.presentations(id);
+                let (sender, visible) = self.presentations(id);
                 // 目录快照与路由分两次读取。换源交接期间不能把新 VM 的能力挂到旧 Header。
-                let current = generation
-                    .as_deref()
+                let current = sender
+                    .as_ref()
+                    .map(|s| s.state.as_ref())
                     .filter(|g| Arc::ptr_eq(&entry.history, &g.history));
                 let active = current.filter(|g| g.is_active());
                 let (activities, commands) = active
@@ -637,6 +644,10 @@ impl PluginRouter {
                     .unwrap_or_default();
                 PluginDiagnostics {
                     spec: entry.spec,
+                    theme: sender
+                        .as_ref()
+                        .filter(|_| active.is_some() && health.running())
+                        .map_or(ThemeStatus::Unavailable, |s| s.theme_status()),
                     health,
                     activities,
                     commands,

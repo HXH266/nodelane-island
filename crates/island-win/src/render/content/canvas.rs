@@ -2,7 +2,7 @@ use super::{Painter, color, rect, rounded};
 use island_core::{
     DrawCommand,
     layout::{Paint, Slot},
-    view::{CanvasBrush, CanvasGradient, CanvasOp, Color, GradientKind, MAX_GRADIENT_STOPS, Rect},
+    view::{CanvasBrush, CanvasGradient, CanvasOp, Color, GradientKind, Rect},
 };
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -21,6 +21,7 @@ use windows_numerics::Vector2;
 pub(super) struct Cache {
     paths: HashMap<usize, (Weak<[CanvasOp]>, ID2D1PathGeometry)>,
     gradients: HashMap<usize, (Weak<CanvasGradient>, ID2D1Brush)>,
+    stops: Vec<D2D1_GRADIENT_STOP>,
 }
 
 impl Cache {
@@ -44,21 +45,21 @@ type LastStops<'a> = Option<(&'a CanvasGradient, ID2D1GradientStopCollection1)>;
 fn gradient_stops(
     dc: &ID2D1DeviceContext,
     g: &CanvasGradient,
+    stops: &mut Vec<D2D1_GRADIENT_STOP>,
 ) -> Result<ID2D1GradientStopCollection1> {
-    let mut stops = [D2D1_GRADIENT_STOP::default(); MAX_GRADIENT_STOPS];
-    if !(2..=stops.len()).contains(&g.stops.len()) {
+    if g.stops.len() < 2 || u32::try_from(g.stops.len()).is_err() {
         return Err(E_INVALIDARG.into());
     }
-    for (stop, &(position, tint)) in stops.iter_mut().zip(&g.stops) {
-        *stop = D2D1_GRADIENT_STOP {
-            position,
-            color: color(tint, 1.),
-        };
-    }
+    // 仅新画刷需要转换，复用同一设备的暂存空间。
+    stops.clear();
+    stops.extend(g.stops.iter().map(|&(position, tint)| D2D1_GRADIENT_STOP {
+        position,
+        color: color(tint, 1.),
+    }));
     // SAFETY: 色标在创建时复制。输入为直通颜色，D2D 在 sRGB 中按预乘透明度插值。
     unsafe {
         dc.CreateGradientStopCollection(
-            &stops[..g.stops.len()],
+            stops,
             D2D1_COLOR_SPACE_SRGB,
             D2D1_COLOR_SPACE_SRGB,
             D2D1_BUFFER_PRECISION_8BPC_UNORM,
@@ -72,11 +73,12 @@ fn gradient<'a>(
     dc: &ID2D1DeviceContext,
     g: &'a CanvasGradient,
     last: &mut LastStops<'a>,
+    scratch: &mut Vec<D2D1_GRADIENT_STOP>,
 ) -> Result<ID2D1Brush> {
     // 一次画布回放只借用上次新建的色标；中心、半径和方向仍由各自的画刷决定。
     let stops = match last {
         Some((prev, stops)) if prev.stops == g.stops => &*stops,
-        _ => &last.insert((g, gradient_stops(dc, g)?)).1,
+        _ => &last.insert((g, gradient_stops(dc, g, scratch)?)).1,
     };
     // SAFETY: 色标集合与画刷在同一设备上创建，画刷持有集合引用。
     unsafe {
@@ -284,7 +286,8 @@ impl Painter {
                             a: mix(tint.a),
                         };
                     }
-                    self.solid.SetColor(&color(tint, c.opacity));
+                    self.solid
+                        .SetColor(&color(self.layouts.tint(tint), c.opacity));
                     &self.solid
                 }
                 CanvasBrush::Gradient(g) => {
@@ -292,7 +295,8 @@ impl Painter {
                     let (_, brush) = match entry {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => {
-                            entry.insert((Arc::downgrade(g), gradient(dc, g, last)?))
+                            let brush = gradient(dc, g, last, &mut self.canvas_cache.stops)?;
+                            entry.insert((Arc::downgrade(g), brush))
                         }
                     };
                     brush.SetOpacity(c.opacity);

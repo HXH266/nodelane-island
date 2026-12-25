@@ -12,7 +12,7 @@ use island_core::{
         store::{Action, HistoryEntry, Item, Screenshot, Source, Status, StoreImage},
         window::{
             Activity, AppUpdate, ChannelEdit, Installer, MonitorInfo, Plugin, Session, Shortcut,
-            UpdateStage,
+            ThemeChoice, ThemeStatus, UpdateStage,
         },
     },
     stage::WindowMode,
@@ -415,6 +415,18 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
         Command::Autostart(value) => s.environment.autostart = *value,
         Command::Motion(value) => s.environment.reduced_motion = *value,
         Command::Monitor(value) => s.environment.monitor_policy = *value,
+        Command::Theme(value) => {
+            s.environment.theme = value.clone();
+            for p in Arc::make_mut(&mut s.plugins) {
+                if p.theme != ThemeStatus::Unavailable {
+                    p.theme = match value {
+                        ThemeChoice::Builtin => ThemeStatus::Candidate,
+                        ThemeChoice::Plugin(id) if p.id != *id => ThemeStatus::Candidate,
+                        _ => ThemeStatus::Active,
+                    };
+                }
+            }
+        }
         Command::DockPosition(value) => s.environment.dock_position = *value,
         Command::Scale(value) => s.environment.scale = *value,
         Command::MinimalThreshold(value) => s.environment.minimal_threshold = *value,
@@ -879,6 +891,11 @@ pub fn catalog() -> Snapshot {
             listens_to_settings: true,
             dynamic_preferences: id == "clock",
             preview: true,
+            theme: if id == "clock" {
+                ThemeStatus::Active
+            } else {
+                ThemeStatus::Unavailable
+            },
             settings_revision: 0,
             log: "功能测试：示例日志".into(),
         });

@@ -2,6 +2,7 @@
 use crate::{
     activity::{ActivityViews, ExpandedSize, Extent, Presentation, TransientRoot},
     geometry::{Contour, MIN_COMPACT, Point},
+    theme::{CapsuleMetrics, ExpandedMetrics, LayoutMetrics},
     view::*,
 };
 use std::{collections::HashSet, ops::Range, sync::Arc};
@@ -10,6 +11,12 @@ use std::{collections::HashSet, ops::Range, sync::Arc};
 /// wrapping and ellipsis inside the resulting layout box.
 pub trait TextMeasurer {
     fn measure(&self, text: &str, style: TextStyle, max_width: f32, lines: u8) -> Size;
+
+    fn set_theme(&self, _theme: Option<&Arc<crate::theme::Theme>>) {}
+
+    fn theme(&self) -> Option<Arc<crate::theme::Theme>> {
+        None
+    }
 
     /// 变宽字体保留首尾时，省略后实际占宽可能不同于尾部截断。
     fn measure_text(&self, text: &Text, max_width: f32, lines: u8) -> Size {
@@ -214,6 +221,8 @@ pub struct SpanRun {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextRun {
     pub text: Text,
+    /// 布局、字号过渡和数字滚动使用同一份主题度量。
+    pub metrics: TextMetrics,
     /// 仅滚动时测量未省略的整行宽度（DIP），不参与 Slot 分配。
     pub natural_width: f32,
     /// 省略排版和滚动整行中可见的字形区间；空数组表示没有可采样的墨迹。
@@ -719,7 +728,7 @@ impl Node<'_> {
             ViewKind::Ring(r) => {
                 if let Some(child) = self.children.first_mut() {
                     let side = width.min(self.size.height - p.top.max(0.) - p.bottom.max(0.));
-                    child.fit_width((side - 2. * r.ring.stroke(side)).max(0.), m);
+                    child.fit_width((side - 2. * m.ring(r.ring).stroke(side)).max(0.), m);
                 }
                 return;
             }
@@ -742,6 +751,7 @@ impl Node<'_> {
 
 struct Measure<'a> {
     text: &'a dyn TextMeasurer,
+    theme: Option<Arc<crate::theme::Theme>>,
     previous_scroll: Option<&'a Primitive>,
     tier: Option<ExpandedSize>,
     in_button: bool,
@@ -756,6 +766,7 @@ impl<'a> Measure<'a> {
     ) -> Self {
         Self {
             text,
+            theme: text.theme(),
             previous_scroll: None,
             tier,
             in_button: false,
@@ -763,6 +774,52 @@ impl<'a> Measure<'a> {
             omit: expanded.map(|l| &l.keys),
         }
     }
+    fn controls(&self) -> &crate::theme::controls::Controls {
+        crate::theme::controls::Controls::get(self.theme.as_deref())
+    }
+
+    // 中心子树的换行、最终内径与绘制共用同一环宽。
+    fn ring(&self, mut ring: Ring) -> Ring {
+        let style = self.controls().dial(ring.gauge);
+        ring.width = style.stroke_width.or(ring.width);
+        ring.round = style.round.unwrap_or(ring.round);
+        ring
+    }
+
+    fn toggle_size(&self, slot: Slot) -> Size {
+        let size = match slot.presentation() {
+            Presentation::Expanded => Size::new(44., 26.),
+            Presentation::Compact => Size::new(34., 20.),
+            Presentation::Minimal => Size::new(22., 13.),
+        };
+        let style = &self.controls().toggle;
+        let width = style.width.unwrap_or(size.width * self.control_scale());
+        let height = style.height.unwrap_or(size.height * self.control_scale());
+        Size::new(width, height)
+    }
+
+    fn control_scale(&self) -> f32 {
+        self.theme
+            .as_ref()
+            .and_then(|t| t.control_scale)
+            .unwrap_or(1.)
+    }
+
+    fn button_height(&self, slot: Slot) -> f32 {
+        let height = if slot == Slot::Bottom { 38. } else { 36. };
+        self.theme
+            .as_ref()
+            .and_then(|t| t.button_height)
+            .unwrap_or(height * self.control_scale())
+    }
+
+    fn button_radius(&self, rect: Rect, custom: Option<f32>) -> f32 {
+        let radius = rect.capsule_radius();
+        custom
+            .or_else(|| self.theme.as_ref().and_then(|t| t.button_radius))
+            .map_or(radius, |r| r.min(radius))
+    }
+
     fn root<'v>(&mut self, view: Option<&'v View>, slot: Slot, width: f32) -> Option<Node<'v>> {
         self.node(view?, slot, &mut Vec::new(), None, Axis::Horizontal, width)
     }
@@ -903,7 +960,11 @@ impl<'a> Measure<'a> {
             {
                 // 单行输入随同排其他控件分配余宽，不随查询文字伸缩。
                 flex_x = true;
-                Size::new(0., options.style.line_height())
+                let mut style = options.style.clone();
+                if let Some(theme) = &self.theme {
+                    style.apply_theme(theme);
+                }
+                Size::new(0., style.line_height())
             }
             ViewKind::ScrollText { .. } | ViewKind::TextEditor { .. } => {
                 if !matches!(slot, Slot::Bottom | Slot::Root) || !path.is_empty() || top.is_none() {
@@ -933,21 +994,34 @@ impl<'a> Measure<'a> {
                     ));
                     path.pop();
                 }
-                square(22.)
+                square(self.controls().dial(r.ring.gauge).size.unwrap_or(22.))
             }
-            ViewKind::Spinner { size: None, .. } => square(22.),
-            ViewKind::Spinner { size: Some(s), .. } => square(*s),
-            ViewKind::Toggle { .. } => toggle_size(slot),
+            ViewKind::Spinner { size, .. } => {
+                square(self.controls().spinner.size.or(*size).unwrap_or(22.))
+            }
+            ViewKind::Toggle { .. } => self.toggle_size(slot),
             ViewKind::Progress(_) | ViewKind::ProgressBar(_) | ViewKind::Slider { .. } => {
-                flex_x = true;
-                Size::new(0., if top.is_some() { 6. } else { 4. })
+                // 按钮内和锚点内的滑块按只读进度条测量，与下方生成的 Paint 一致。
+                let controls = self.controls();
+                let (w, h) = if top.is_some()
+                    && !self.in_button
+                    && matches!(view.kind, ViewKind::Slider { .. })
+                {
+                    (controls.slider.width, controls.slider.height)
+                } else {
+                    (None, controls.progress.height)
+                };
+                flex_x = w.is_none();
+                let default = self.control_scale() * if top.is_some() { 6. } else { 4. };
+                Size::new(w.unwrap_or(0.), h.unwrap_or(default))
             }
             ViewKind::Segmented { value, options, .. } => {
                 let selected = options.iter().find(|o| o.key == *value)?;
                 // 按钮内按只读标签的自然宽度排版，避免弹性列把文字挤到左侧。
                 if top.is_some() && !self.in_button {
                     flex_x = true;
-                    Size::new(0., if slot == Slot::Bottom { 38. } else { 36. })
+                    let height = self.controls().segmented.height;
+                    Size::new(0., height.unwrap_or_else(|| self.button_height(slot)))
                 } else {
                     self.text
                         .measure(&selected.label, TextStyle::Label, width, 1)
@@ -971,10 +1045,12 @@ impl<'a> Measure<'a> {
                 self.in_button = nested;
                 path.pop();
                 let inner = children.first()?.size;
-                let min = if top.is_some() {
-                    if slot == Slot::Bottom { 38. } else { 36. }
+                let min = if let Some(h) = self.controls().button.height {
+                    h
+                } else if top.is_some() {
+                    self.button_height(slot)
                 } else {
-                    22.
+                    22. * self.control_scale()
                 };
                 Size::new(inner.width.max(min), inner.height.max(min))
             }
@@ -1087,11 +1163,11 @@ impl<'a> Measure<'a> {
                 if count == 1 {
                     return;
                 }
-                // 只占用展开体原有右内边距，给滑块端点和按钮焦点环留出空间。
+                // 页码相对整个展开体定位，不随分页器所在的 Slot 移动。
                 let size = indicator_size(count);
                 let height = size.height.min((out.size.height - 32.).max(0.));
                 rect = Rect::new(
-                    out.size.width - 11.,
+                    out.size.width - (PAGE_MARKS_WIDTH + size.width) * 0.5,
                     (out.size.height - height) * 0.5,
                     size.width,
                     height,
@@ -1152,7 +1228,7 @@ impl<'a> Measure<'a> {
                 if width <= 0. || rect.height <= 0. || opacity <= 0. || out.pager.is_some() {
                     return;
                 }
-                let (content, style, color, editor) = match &n.view.kind {
+                let (content, mut style, color, mut editor) = match &n.view.kind {
                     ViewKind::ScrollText { style, color, .. } => {
                         (content, (*style).into(), *color, None)
                     }
@@ -1168,14 +1244,31 @@ impl<'a> Measure<'a> {
                         },
                         options.style.clone(),
                         Some(if content.is_empty() {
-                            Color::TEXT_TERTIARY
+                            self.controls()
+                                .editor
+                                .placeholder
+                                .unwrap_or(Color::TEXT_TERTIARY)
                         } else {
-                            options.color
+                            self.controls().editor.foreground.unwrap_or(options.color)
                         }),
                         Some((content.clone(), options.clone())),
                     ),
                     _ => unreachable!(),
                 };
+                // 字体属于软换行缓存键，阅读态和原生编辑态要一起切换。
+                if let Some(theme) = &self.theme {
+                    style.apply_theme(theme);
+                    if let Some((_, options)) = &mut editor {
+                        let options = Arc::make_mut(options);
+                        options.style = style.clone();
+                        options.color = theme
+                            .controls
+                            .editor
+                            .foreground
+                            .unwrap_or(options.color)
+                            .themed(Some(theme));
+                    }
+                }
                 // 标题和按钮刷新时保留正文排版，不与另一篇同文的退场图层共享缓存。
                 let lines = if let Some(old) = self.previous_scroll
                     && old.id == n.id
@@ -1199,7 +1292,9 @@ impl<'a> Measure<'a> {
             }
             ViewKind::Text(t) => {
                 // 至少保留一行供排版；不足一行时由绘制端按实际高度裁剪富文本。
-                let capacity = (rect.height / t.style.metrics().line_height) as u8;
+                let metrics = t.style.themed(self.theme.as_deref());
+                // 浮点乘除的尾差不能让恰好容纳的最后一行消失。
+                let capacity = (rect.height / metrics.line_height + 1e-5) as u8;
                 let lines = self.lines(t);
                 let text = Text {
                     lines: lines.min(capacity.max(1)),
@@ -1250,6 +1345,7 @@ impl<'a> Measure<'a> {
                 };
                 Paint::Text(TextRun {
                     text,
+                    metrics,
                     natural_width,
                     spans,
                     full_spans,
@@ -1301,7 +1397,7 @@ impl<'a> Measure<'a> {
             ViewKind::Canvas(c) => Paint::Canvas(c.clone()),
             ViewKind::Toggle { value, color, .. } => {
                 // 窄 Slot 等比收小，宽 frame 只留白，避免端盖相交或把开关拉成长条。
-                let size = toggle_size(n.path.slot);
+                let size = self.toggle_size(n.path.slot);
                 let scale = (rect.width / size.width)
                     .min(rect.height / size.height)
                     .min(1.);
@@ -1309,7 +1405,7 @@ impl<'a> Measure<'a> {
                     rect.midpoint(),
                     Size::new(size.width * scale, size.height * scale),
                 );
-                radius = rect.height * 0.5;
+                radius = self.controls().toggle.radius.unwrap_or(rect.height * 0.5);
                 Paint::Toggle(Toggle {
                     value: *value,
                     color: *color,
@@ -1344,7 +1440,7 @@ impl<'a> Measure<'a> {
                                 id,
                                 path: n.path.clone(),
                                 rect,
-                                radius: rect.width.min(rect.height) * 0.5,
+                                radius: self.button_radius(rect, self.controls().segmented.radius),
                                 opacity,
                                 paint,
                                 parent_button: None,
@@ -1367,13 +1463,14 @@ impl<'a> Measure<'a> {
                     return;
                 }
                 Paint::Text(TextRun {
+                    metrics: TextStyle::Label.themed(self.theme.as_deref()),
                     text: Text {
                         content: options[selected].label.clone(),
                         spans: Arc::default(),
                         truncate: Truncate::Tail,
                         scroll: None,
                         style: TextStyle::Label,
-                        color: None,
+                        color: self.controls().segmented.foreground,
                         fill_color: None,
                         reveal: TextReveal::Sweep,
                         lines: 1,
@@ -1387,31 +1484,32 @@ impl<'a> Measure<'a> {
                 })
             }
             ViewKind::ProgressBar(p) => {
-                radius = rect.height * 0.5;
+                radius = self.controls().progress.radius.unwrap_or(rect.height * 0.5);
                 Paint::ProgressBar(*p)
             }
             ViewKind::Progress(p) | ViewKind::Slider { progress: p, .. } => {
-                radius = rect.height * 0.5;
                 // 锚点保留拖出手势；按钮内的进度也不能截走外层动作。
                 if n.path.slot.presentation() == Presentation::Expanded
                     && button.is_none()
                     && matches!(n.view.kind, ViewKind::Slider { .. })
                 {
+                    radius = self.controls().slider.radius.unwrap_or(rect.height * 0.5);
                     Paint::Slider(*p)
                 } else {
+                    radius = self.controls().progress.radius.unwrap_or(rect.height * 0.5);
                     Paint::Progress(*p)
                 }
             }
             ViewKind::Ring(p) => {
                 radius = rect.width.min(rect.height) * 0.5;
-                Paint::Ring(p.ring)
+                Paint::Ring(self.ring(p.ring))
             }
             ViewKind::Spinner { color, .. } => {
                 radius = rect.width.min(rect.height) * 0.5;
                 Paint::Spinner(*color)
             }
             ViewKind::Button { options, .. } => {
-                radius = rect.height * 0.5;
+                radius = self.button_radius(rect, self.controls().button.radius);
                 let mut button = options.clone();
                 if button.accessible_name.is_none() {
                     button.accessible_name = n.first_label();
@@ -1434,14 +1532,20 @@ impl<'a> Measure<'a> {
                 ViewKind::Button { options, .. } => {
                     if options.loading {
                         // 仍按原内容测量，加载标记只替换墨迹，不抢占子树的 Key。
-                        let side = 16_f32.min(rect.width).min(rect.height);
+                        let style = self.controls();
+                        let side = style
+                            .spinner
+                            .size
+                            .unwrap_or(16.)
+                            .min(rect.width.min(rect.height));
+                        let color = style.button.foreground.unwrap_or(Color::TEXT_PRIMARY);
                         out.primitives.push(Primitive {
                             id: NodeId::Path(child.path.clone()),
                             path: child.path.clone(),
                             rect: Rect::around(rect.midpoint(), square(side)),
                             radius: 0.,
                             opacity,
-                            paint: Paint::Spinner(Some(Color::TEXT_PRIMARY)),
+                            paint: Paint::Spinner(Some(color)),
                             parent_button: Some(n.id.clone()),
                             page: None,
                         });
@@ -1451,7 +1555,7 @@ impl<'a> Measure<'a> {
                     (rect, Some(&n.id), options.disabled)
                 }
                 ViewKind::Ring(r) => {
-                    let inner = (radius - r.ring.stroke(2. * radius)).max(0.);
+                    let inner = (radius - self.ring(r.ring).stroke(2. * radius)).max(0.);
                     let (x, y) = rect.center();
                     (
                         Rect::new(x - inner, y - inner, 2. * inner, 2. * inner),
@@ -1473,10 +1577,11 @@ impl<'a> Measure<'a> {
             );
             if disabled {
                 // 禁用整棵子树，作者指定的高亮色和嵌套动作也不能越过外层按钮。
+                let muted = self.controls().button.disabled_foreground;
                 for p in &mut out.primitives[start..] {
                     match &mut p.paint {
                         Paint::Text(run) => {
-                            run.text.color = Some(Color::TEXT_DISABLED);
+                            run.text.color = Some(muted.unwrap_or(Color::TEXT_DISABLED));
                             // 局部画刷优先于整段颜色；禁用时也要去掉局部着色和高亮。
                             run.text.spans = Arc::default();
                             run.spans = None;
@@ -1484,7 +1589,7 @@ impl<'a> Measure<'a> {
                             run.has_plain_text = true;
                         }
                         Paint::Symbol(s) => {
-                            s.color = Some(Color::ICON_DISABLED);
+                            s.color = Some(muted.unwrap_or(Color::ICON_DISABLED));
                             s.badge = None;
                         }
                         Paint::Button(b) => b.disabled = true,
@@ -1493,6 +1598,20 @@ impl<'a> Measure<'a> {
                             p.opacity *= f32::from(Color::ICON_DISABLED.a) / 255.;
                         }
                         _ => p.opacity *= f32::from(Color::ICON_DISABLED.a) / 255.,
+                    }
+                }
+            } else if matches!(n.view.kind, ViewKind::Button { .. })
+                && let Some(color) = self.controls().button.foreground
+            {
+                for p in &mut out.primitives[start..] {
+                    // 嵌套按钮已经按自身的禁用状态处理过前景。
+                    if p.parent_button.as_ref() != Some(&n.id) {
+                        continue;
+                    }
+                    match &mut p.paint {
+                        Paint::Text(run) => run.text.color = Some(color),
+                        Paint::Symbol(s) => s.color = Some(color),
+                        _ => {}
                     }
                 }
             }
@@ -1515,8 +1634,15 @@ impl<'a> Measure<'a> {
     }
 }
 
+// 页码中心距右缘 9 DIP，两侧对称留白，避开滑块端点和按钮焦点环。
+const PAGE_MARKS_WIDTH: f32 = 18.;
+
 fn indicator_size(count: u8) -> Size {
     Size::new(4., 12. + 9. * f32::from(count - 1))
+}
+
+fn has_page_marks(view: &View) -> bool {
+    matches!(&view.kind, ViewKind::Pager { pages, .. } if pages.len() > 1)
 }
 
 // 直径 22 DIP 时相邻圆心相距 16 DIP。
@@ -1528,13 +1654,6 @@ fn avatar_span(count: usize) -> f32 {
 
 fn square(side: f32) -> Size {
     Size::new(side, side)
-}
-fn toggle_size(slot: Slot) -> Size {
-    match slot.presentation() {
-        Presentation::Expanded => Size::new(44., 26.),
-        Presentation::Compact => Size::new(34., 20.),
-        Presentation::Minimal => Size::new(22., 13.),
-    }
 }
 fn inset(rect: Rect, p: Insets) -> Rect {
     let x = p.left.clamp(0., rect.width);
@@ -1618,15 +1737,33 @@ pub fn compact(
     anchor: Option<&Layout>,
     text: &dyn TextMeasurer,
 ) -> Layout {
+    let metrics = LayoutMetrics::get(text.theme().as_deref()).capsule;
+    compact_with_metrics(views, max_width, kind, anchor, text, &metrics)
+}
+
+pub(crate) fn compact_with_metrics(
+    views: &ActivityViews,
+    max_width: f32,
+    kind: CompactKind,
+    anchor: Option<&Layout>,
+    text: &dyn TextMeasurer,
+    c: &CapsuleMetrics,
+) -> Layout {
     let mut m = Measure::new(text, None, anchor);
-    let leading = m.root(views.compact_leading.as_ref(), Slot::CompactLeading, 132.);
-    let trailing = m.root(views.compact_trailing.as_ref(), Slot::CompactTrailing, 132.);
+    let max_width = max_width.max(0.);
+    let limit = c.slot_max_width.min(max_width);
+    let leading = m.root(views.compact_leading.as_ref(), Slot::CompactLeading, limit);
+    let trailing = m.root(
+        views.compact_trailing.as_ref(),
+        Slot::CompactTrailing,
+        limit,
+    );
     // 单 Slot 按迁移前的声明判断，展开时只检查该根是否还有内容。
     let fit = (views.compact_leading.is_none() || views.compact_trailing.is_none())
         && leading.as_ref().or(trailing.as_ref()).is_some_and(|n| {
             n.view.common.frame.width == Width::Fit && n.max.width > 0. && n.max.height > 0.
         });
-    let slot_width = |n: Option<&Node<'_>>| n.map_or(0., |n| n.max.width.min(132.));
+    let slot_width = |n: Option<&Node<'_>>| n.map_or(0., |n| n.max.width.min(limit));
     let lw = slot_width(leading.as_ref());
     let rw = slot_width(trailing.as_ref());
     let left = leading
@@ -1637,25 +1774,36 @@ pub fn compact(
         .as_ref()
         .or(leading.as_ref())
         .map_or(12., |n| edge_padding(n, false));
-    let (left, right, gap, min, max, height) = match kind {
+    let (left, right, gap, min, max, height, y) = match kind {
         CompactKind::Single => {
-            let height = MIN_COMPACT.height;
+            let height = c.compact_height;
             let min = if anchor.is_some() || fit {
                 height
             } else if leading.is_none() && trailing.is_none() {
-                216.
+                c.compact_empty_width
             } else {
-                MIN_COMPACT.width
+                c.compact_min_width
             };
-            (left, right, 20., min, max_width.min(320.), height)
+            (
+                c.compact_padding_x.unwrap_or(left),
+                c.compact_padding_x.unwrap_or(right),
+                c.compact_gap,
+                min,
+                max_width.min(c.compact_max_width),
+                height,
+                c.compact_padding_y,
+            )
         }
         CompactKind::Segment { first, last } => (
-            if first && left == 6. { 2. } else { 8. },
-            if last && right == 6. { 2. } else { 8. },
-            6.,
-            26.,
+            c.segment_padding_x
+                .unwrap_or(if first && left == 6. { 2. } else { 8. }),
+            c.segment_padding_x
+                .unwrap_or(if last && right == 6. { 2. } else { 8. }),
+            c.segment_slot_gap,
+            c.segment_min_width,
             max_width,
-            26.,
+            c.segment_cross(),
+            c.segment_padding_y,
         ),
     };
     let gap = if leading.is_some() && trailing.is_some() {
@@ -1663,7 +1811,12 @@ pub fn compact(
     } else {
         0.
     };
-    let width = (left + lw + gap + rw + right).max(min).min(max);
+    let width = if leading.is_none() && trailing.is_none() {
+        // 空槽没有光学边距，主题可以将空胶囊收窄到两侧内边距之和以下。
+        min.min(max)
+    } else {
+        (left + lw + gap + rw + right).max(min).min(max)
+    };
     let room = (width - left - gap - right).max(0.);
     // 遇到胶囊或单元的宽度下限，只平分多出的空白，保留两端各自的光学边距。
     let inset = if fit {
@@ -1672,18 +1825,19 @@ pub fn compact(
         0.
     };
     let slot_w = |w: f32, other: f32| w.min((room - other.min(room * 0.5)).max(0.));
-    let mut out = blank(Size::new(width, height), height * 0.5);
+    let mut out = blank(Size::new(width, height), height.min(width) * 0.5);
     out.capsule_background(views.background.as_ref(), text);
+    let content_height = (height - 2. * y).max(0.);
     let tw = slot_w(rw, lw);
     m.slot(
         leading,
-        Rect::new(left + inset, (height - 24.) * 0.5, slot_w(lw, rw), 24.),
+        Rect::new(left + inset, y, slot_w(lw, rw), content_height),
         Align::Start,
         &mut out,
     );
     m.slot(
         trailing,
-        Rect::new(width - right - tw - inset, (height - 24.) * 0.5, tw, 24.),
+        Rect::new(width - right - tw - inset, y, tw, content_height),
         Align::End,
         &mut out,
     );
@@ -1697,7 +1851,7 @@ pub fn compact(
     out
 }
 
-// 竖排和 Minimal 共用 22 DIP 内容宽度，只有竖排允许按内容增高。
+// Minimal 宽高固定；只有竖排 Compact 按内容增高。两者都保持文字正向。
 pub(crate) fn narrow(
     views: &ActivityViews,
     view: Option<&View>,
@@ -1705,13 +1859,31 @@ pub(crate) fn narrow(
     max_height: f32,
     anchor: Option<&Layout>,
     text: &dyn TextMeasurer,
+    c: &CapsuleMetrics,
 ) -> Layout {
     let mut m = Measure::new(text, None, anchor);
-    let node = m.root(view, slot, 22.);
-    let height = node
-        .as_ref()
-        .map_or(26., |n| (n.max.height + 4.).clamp(26., max_height));
-    let mut out = blank(Size::new(26., height), 13.);
+    let vertical = slot == Slot::CompactVertical;
+    let (width, x, y) = if vertical {
+        (
+            c.segment_cross(),
+            c.vertical_padding_x,
+            c.vertical_padding_y,
+        )
+    } else {
+        (c.minimal_width, c.minimal_padding_x, c.minimal_padding_y)
+    };
+    let inner = (width - 2. * x).max(0.);
+    let node = m.root(view, slot, inner);
+    let height = if vertical {
+        node.as_ref()
+            .map_or(0., |n| n.max.height + 2. * y)
+            .max(c.vertical_segment_min_height)
+            .min(c.vertical_segment_max_height)
+    } else {
+        c.minimal_height
+    }
+    .min(max_height.max(0.));
+    let mut out = blank(Size::new(width, height), width.min(height) * 0.5);
     out.capsule_background(
         views
             .background_vertical
@@ -1721,7 +1893,7 @@ pub(crate) fn narrow(
     );
     m.slot(
         node,
-        Rect::new(2., 2., 22., height - 4.),
+        Rect::new(x, y, inner, (height - 2. * y).max(0.)),
         Align::Center,
         &mut out,
     );
@@ -1729,17 +1901,19 @@ pub(crate) fn narrow(
 }
 
 pub fn minimal(views: &ActivityViews, anchor: Option<&Layout>, text: &dyn TextMeasurer) -> Layout {
+    let metrics = LayoutMetrics::get(text.theme().as_deref()).capsule;
     narrow(
         views,
         views.minimal.as_ref(),
         Slot::Minimal,
-        26.,
+        metrics.minimal_height,
         anchor,
         text,
+        &metrics,
     )
 }
 
-pub(crate) fn more(text: &dyn TextMeasurer) -> Layout {
+pub(crate) fn more(text: &dyn TextMeasurer, side: f32) -> Layout {
     // 画布留出热区内的空白，避免分数 DPI 下圆点边缘被裁剪。
     let dots = View::canvas(
         26.,
@@ -1752,15 +1926,21 @@ pub(crate) fn more(text: &dyn TextMeasurer) -> Layout {
     );
     let mut m = Measure::new(text, None, None);
     let node = m.root(Some(&dots), Slot::Overflow, 26.);
-    let mut out = blank(square(26.), 13.);
-    m.slot(node, Rect::new(0., 0., 26., 26.), Align::Center, &mut out);
+    let mut out = blank(square(side), side * 0.5);
+    m.slot(node, Rect::new(0., 0., side, side), Align::Center, &mut out);
     out
 }
 
 // 只用 Compact 两侧内容之间的空白，不占插件 Slot 或扩张单元。
-pub(crate) fn more_hint(out: &mut Layout, above: bool, below: bool, text: &dyn TextMeasurer) {
-    let mut left = 12.;
-    let mut right = out.size.width - 12.;
+pub(crate) fn more_hint(
+    out: &mut Layout,
+    above: bool,
+    below: bool,
+    padding: f32,
+    text: &dyn TextMeasurer,
+) {
+    let mut left = padding;
+    let mut right = out.size.width - padding;
     for p in &out.primitives {
         match p.path.slot {
             Slot::CompactLeading => left = f32::max(left, p.rect.right()),
@@ -1782,7 +1962,7 @@ pub(crate) fn more_hint(out: &mut Layout, above: bool, below: bool, text: &dyn T
     let node = m.root(Some(&hint), Slot::Overflow, right - left);
     m.slot(
         node,
-        Rect::new(left, 5., right - left, 24.),
+        Rect::new(left, 0., right - left, out.size.height),
         Align::Center,
         out,
     );
@@ -1810,7 +1990,9 @@ pub fn expanded(
     monitor_width: f32,
     text: &dyn TextMeasurer,
 ) -> Layout {
-    expanded_with_scroll(views, tier, Size::new(monitor_width, f32::MAX), text, None)
+    let metrics = LayoutMetrics::get(text.theme().as_deref()).tier(tier);
+    let limits = Size::new(monitor_width, f32::MAX);
+    expanded_with_scroll(views, tier, limits, text, None, metrics)
 }
 
 pub(crate) fn transient_root(
@@ -1831,12 +2013,10 @@ pub(crate) fn transient_root(
     // 仅借用 XL 的控件度量。先定宽、重排换行，再按实际内容决定高度。
     let mut m = Measure::new(text, Some(ExpandedSize::Xl), None);
     m.previous_scroll = previous_scroll;
-    // 分栏已有右内边距；单根分页器须在测量、换行和命中时都给页码留出位置。
-    let gutter = match &root.view.kind {
-        ViewKind::Pager { pages, .. } if pages.len() > 1 => {
-            (18. - root.view.common.padding.right).max(0.)
-        }
-        _ => 0.,
+    let gutter = if has_page_marks(&root.view) {
+        (PAGE_MARKS_WIDTH - root.view.common.padding.right).max(0.)
+    } else {
+        0.
     };
     let mut node = m.root(
         Some(&root.view),
@@ -1878,7 +2058,12 @@ pub(crate) fn transient_root(
         root.max.height,
         limits.height,
     );
-    let mut out = blank(Size::new(w, h), 40f32.min(w.min(h) * 0.5));
+    let radius = m
+        .theme
+        .as_ref()
+        .and_then(|t| t.expanded_radius)
+        .unwrap_or(40.);
+    let mut out = blank(Size::new(w, h), radius.min(w.min(h) * 0.5));
     if let Some(n) = node {
         let rect = aligned(
             &n,
@@ -1897,32 +2082,49 @@ pub(crate) fn expanded_with_scroll(
     limits: Size,
     text: &dyn TextMeasurer,
     previous_scroll: Option<&Primitive>,
+    metrics: ExpandedMetrics,
 ) -> Layout {
     let v = &views.expanded;
     let (_, height, r) = tier.dimensions(f32::MAX);
     let preferred = tier.preferred_size(v.width, v.height);
-    let w = preferred.width.min(ExpandedSize::width_limit(limits.width));
-    let h = preferred.height.min(limits.height.max(1.));
+    // 业务插件声明的轴保留原有尺寸契约；主题只填补缺省轴，不受内置档位下限约束。
+    let w = if v.width.is_some() {
+        preferred.width
+    } else {
+        metrics.width.unwrap_or(preferred.width)
+    }
+    .min(ExpandedSize::width_limit(limits.width));
+    let desired_height = if v.height.is_some() {
+        preferred.height
+    } else {
+        metrics.height.unwrap_or(preferred.height)
+    };
+    let h = desired_height.min(limits.height.max(1.));
     let mut spec = tier_metrics(tier);
     // 相对档位压缩时先收紧留白；加高只扩展正文，S 没有正文，唯一一行居中。
     let shortage = (height - h).max(0.);
     let trim = (shortage * 0.5).min(spec.y - 12.);
     spec.y -= trim;
     spec.gap = (spec.gap - (shortage - 2. * trim)).max(4.);
-    if tier == ExpandedSize::S && h > height {
-        spec.y = (h - spec.row) * 0.5;
-    }
     // 极矮的来源侧可能不足最小分栏高度。等比压缩纵向度量，保留底栏且不越过锚点。
     let ratio = (h / height.min(100.)).min(1.);
     spec.row *= ratio;
-    spec.y *= ratio;
-    spec.gap *= ratio;
+    spec.y = metrics.padding_y.unwrap_or(spec.y * ratio).min(h * 0.5);
+    spec.gap = metrics.row_gap.unwrap_or(spec.gap * ratio);
     // 极窄时先收紧两侧留白和空栏，尽量给顶行留出一个标准按钮的宽度。
     let spare = |width: f32| ((width - 36.) * 0.5).max(0.);
-    let x = spec.x.min(spare(w));
+    let x = metrics
+        .padding_x
+        .unwrap_or_else(|| spec.x.min(spare(w)))
+        .min(w * 0.5);
     let width = w - 2. * x;
     let mut m = Measure::new(text, Some(tier), None);
     m.previous_scroll = previous_scroll;
+    let r = m
+        .theme
+        .as_ref()
+        .and_then(|t| t.expanded_radius)
+        .unwrap_or(r);
     let mut out = blank(Size::new(w, h), r.min(w.min(h) * 0.5));
     let background = v.background.as_ref().filter(|v| v.is_background());
     if let Some(layer) = m.root(background, Slot::Background, w) {
@@ -1930,36 +2132,81 @@ pub(crate) fn expanded_with_scroll(
         m.seen.clear();
     }
     // 顶行高度只分配纵向空间，左栏宽度仍按档位，避免换页时中栏文字重新换行。
-    let mut row = spec.row;
-    if tier != ExpandedSize::S
-        && let Some(requested) = v.header_height
-    {
-        let mut limit = h - 2. * spec.y;
+    let inner = (h - 2. * spec.y).max(0.);
+    let mut row = metrics.header_height.unwrap_or(spec.row).min(inner);
+    if tier == ExpandedSize::S {
+        spec.y = (h - row) * 0.5;
+    } else if let Some(requested) = v.header_height {
+        let mut limit = inner;
         if v.bottom.is_some() {
             // 至少给正文留一个滑块的命中高度；矮屏原本不足时不再挤占。
-            limit = (limit - spec.gap - SLIDER_HIT_HEIGHT * ratio).max(spec.row);
+            limit = (limit - spec.gap - SLIDER_HIT_HEIGHT * ratio).max(spec.row.min(inner));
         }
-        row = (requested * ratio).clamp(0., limit);
-        if row == 0. {
-            spec.gap = 0.;
-        }
+        // 只有来源侧不足时才缩放业务显式顶行。主题主动选用矮档位时仍按声明的 DIP 排版。
+        let scale = (h / desired_height.min(height.min(100.))).min(1.);
+        row = (requested * scale).clamp(0., limit);
     }
+    let row_gap = if row == 0. {
+        0.
+    } else {
+        spec.gap.min(inner - row)
+    };
+    let y = spec.y + row + row_gap;
+    let bottom_height = (h - spec.y - y).max(0.);
+    // 页码可能覆盖另一行的控件。分配列宽前补足右侧留白，让测量、绘制和命中共用同一内框。
+    let marks = row > 0.
+        && [&v.leading, &v.center, &v.trailing]
+            .into_iter()
+            .flatten()
+            .any(has_page_marks)
+        || tier != ExpandedSize::S
+            && bottom_height > 0.
+            && v.bottom.as_ref().is_some_and(has_page_marks);
+    let gutter = |edge: Option<&View>| {
+        if !marks {
+            return 0.;
+        }
+        // 只有分页器位于本行最右侧时，它的右内边距才能抵扣本行的留白。
+        let padding = edge
+            .filter(|v| has_page_marks(v))
+            .map_or(0., |v| v.common.padding.right.max(0.));
+        (PAGE_MARKS_WIDTH - x - padding).max(0.)
+    };
     if row > 0. {
-        let gap = 12.0f32.min(spare(width));
+        let extra = gutter(v.trailing.as_ref());
+        let width = (width - extra).max(0.);
+        let gap = metrics
+            .column_gap
+            .unwrap_or_else(|| 12.0f32.min(spare(width)))
+            .min(width * 0.5);
         let room = width - 2. * gap;
-        // 窄屏允许中栏截断，左右栏最多占 1/4、1/2，避免把顶行操作挤成零宽。
-        let mut lw = spec.row.min(room * 0.25);
-        if v.leading.is_none() {
+        // 内置列宽在窄屏按比例收紧；指定列宽时只受本行剩余空间约束。
+        let mut lw = metrics
+            .leading_width
+            .unwrap_or_else(|| spec.row.min(room * 0.25))
+            .min(room);
+        if metrics.leading_width.is_none() && v.leading.is_none() {
             lw = lw.min(spare(room));
         }
-        let max_trailing = 88.0f32.min(room * 0.5);
+        let min_trailing = metrics.trailing_min_width.unwrap_or(36.);
+        let max_trailing = metrics
+            .trailing_max_width
+            .unwrap_or_else(|| {
+                88.0f32
+                    .min(room * 0.5)
+                    .max(metrics.trailing_min_width.unwrap_or(0.))
+            })
+            .min(room - lw);
         let leading = m.root(v.leading.as_ref(), Slot::Leading, lw);
         let center = m.root(v.center.as_ref(), Slot::Center, (room - lw).max(0.));
         let trailing = m.root(v.trailing.as_ref(), Slot::Trailing, max_trailing);
-        let tw = trailing
-            .as_ref()
-            .map_or(36f32.min(spare(room)), |n| n.max.width.clamp(36., 88.))
-            .min(max_trailing);
+        let tw = match &trailing {
+            Some(n) => n.max.width.max(min_trailing),
+            None => metrics
+                .trailing_min_width
+                .unwrap_or_else(|| 36f32.min(spare(room))),
+        }
+        .min(max_trailing);
         let center_rect = Rect::new(x + lw + gap, spec.y, (room - lw - tw).max(0.), row);
         m.slot(
             leading,
@@ -1970,17 +2217,17 @@ pub(crate) fn expanded_with_scroll(
         m.slot(center, center_rect, Align::Start, &mut out);
         m.slot(
             trailing,
-            Rect::new(w - x - tw, spec.y, tw, row),
+            Rect::new(w - x - extra - tw, spec.y, tw, row),
             Align::End,
             &mut out,
         );
     }
     if tier != ExpandedSize::S {
+        let width = (width - gutter(v.bottom.as_ref())).max(0.);
         let bottom = m.root(v.bottom.as_ref(), Slot::Bottom, width);
-        let y = spec.y + row + spec.gap;
         m.slot(
             bottom,
-            Rect::new(x, y, width, h - spec.y - y),
+            Rect::new(x, y, width, bottom_height),
             Align::Start,
             &mut out,
         );

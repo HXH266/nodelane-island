@@ -10,6 +10,12 @@ pub(crate) const BRIDGE_GAP: f32 = 6.5;
 pub(crate) const SWITCH_MARGIN: f32 = 8.;
 pub const BLEED: f32 = 48.0;
 
+// 两端物理坐标各自舍入到 f32 DIP，差值最多偏一个坐标末位。
+pub(crate) fn rounding_error(a: f32, b: f32) -> f32 {
+    let magnitude = a.abs().max(b.abs());
+    magnitude.next_up() - magnitude
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Blob {
     pub width: f32,
@@ -31,7 +37,9 @@ impl Blob {
         } else if self.exponent == 2.0 {
             qx.hypot(qy)
         } else {
-            (qx.powf(self.exponent) + qy.powf(self.exponent)).powf(self.exponent.recip())
+            // 和着色器一样先归一化，避免高次幂在大轮廓上溢出。
+            let m = qx.max(qy);
+            m * (1. + (qx.min(qy) / m).powf(self.exponent)).powf(self.exponent.recip())
         };
         distance - self.radius
     }
@@ -50,6 +58,84 @@ impl Point {
         (self.x - other.x).hypot(self.y - other.y)
     }
 }
+
+/// 主题持有归一化顶点；帧快照和输入区缓存只共享这份不可变数据。
+#[derive(Clone, Debug)]
+pub struct Polygon(std::sync::Arc<[Point]>);
+
+impl PartialEq for Polygon {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+impl Polygon {
+    pub fn new(mut points: Vec<Point>) -> Option<Self> {
+        let unit = 0. ..=1.;
+        if points
+            .iter()
+            .any(|p| !unit.contains(&p.x) || !unit.contains(&p.y))
+        {
+            return None;
+        }
+        points.dedup();
+        if points.first() == points.last() {
+            points.pop();
+        }
+        let [a, b, rest @ ..] = points.as_slice() else {
+            return None;
+        };
+        // 自交多边形的有向面积可以为零，按是否存在非共线点判断退化。
+        if rest
+            .iter()
+            .all(|p| (b.x - a.x) * (p.y - a.y) == (b.y - a.y) * (p.x - a.x))
+        {
+            return None;
+        }
+        Some(Self(points.into()))
+    }
+
+    pub fn points(&self) -> &[Point] {
+        &self.0
+    }
+
+    pub fn sdf(&self, c: Contour, p: Point) -> f32 {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return f32::INFINITY;
+        }
+        // 先缩放再算线段距离，非等比伸缩时仍与像素着色器、液桥同量纲。
+        let local = |v: Point| Point::new((v.x - 0.5) * c.blob.width, (v.y - 0.5) * c.blob.height);
+        let p = Point::new(p.x - c.center.x, p.y - c.center.y);
+        let mut a = local(self.0[self.0.len() - 1]);
+        let mut nearest = f32::INFINITY;
+        let mut inside = false;
+        for &v in self.points() {
+            let b = local(v);
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let (x, y) = (p.x - a.x, p.y - a.y);
+            let cross = dx * y - dy * x;
+            // 水平射线按奇偶填充。半开区间只计一次公共顶点，边界距离为零。
+            if (a.y > p.y) != (b.y > p.y) && cross * dy > 0. {
+                inside = !inside;
+            }
+            let along = x * dx + y * dy;
+            let len2 = dx * dx + dy * dy;
+            let d2 = if along <= 0. {
+                x * x + y * y
+            } else if along >= len2 {
+                let (x, y) = (p.x - b.x, p.y - b.y);
+                x * x + y * y
+            } else {
+                cross * cross / len2
+            };
+            nearest = nearest.min(d2);
+            a = b;
+        }
+        let distance = nearest.sqrt();
+        if inside { -distance } else { distance }
+    }
+}
+
 impl Rect {
     pub(crate) fn capsule_radius(self) -> f32 {
         self.width.min(self.height) * 0.5
@@ -73,6 +159,15 @@ impl Rect {
             self.y - d,
             self.width + 2. * d,
             self.height + 2. * d,
+        )
+    }
+    pub fn intersection(self, other: Self) -> Self {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        Self::new(
+            x,
+            y,
+            (self.right().min(other.right()) - x).max(0.),
+            (self.bottom().min(other.bottom()) - y).max(0.),
         )
     }
     pub fn union(self, other: Self) -> Self {
@@ -204,31 +299,31 @@ pub struct Taskbar {
 }
 
 impl Taskbar {
-    pub const MIN_WIDTH: f32 = MIN_COMPACT.width + 2. * TOP_MARGIN;
-    pub const MIN_HEIGHT: f32 = MIN_COMPACT.height;
-
-    pub(crate) fn slot(&self, position: DockPosition) -> Option<Rect> {
+    pub(crate) fn slot(&self, position: DockPosition, minimum: Size) -> Option<Rect> {
         let gap = match position {
             DockPosition::TaskbarLeft => &self.left,
             DockPosition::TaskbarRight => &self.right,
             _ => return None,
         };
-        // 两端各留 8 DIP；不够一个常规 Compact 时，宁可退回同侧工作区。
+        // 两端各留 8 DIP，剩余实测宽度全部用于排版和悬停。
         let start = gap.start.max(self.bounds.x);
         let end = gap.end.min(self.bounds.right());
-        // 混合缩放的副屏坐标相减可能损失最后一位，恰好预留的整槽仍应可用。
-        if end - start + (end.next_up() - end) < Self::MIN_WIDTH
-            || self.bounds.height < Self::MIN_HEIGHT
+        // 混合缩放的副屏坐标相减可能损失最后一位，恰好够宽的空隙仍应可用。
+        let width = end - start - 2. * TOP_MARGIN;
+        if width <= 0.
+            || self.bounds.height <= 0.
+            || end - start + rounding_error(start, end) < minimum.width
+            || self.bounds.height + rounding_error(self.bounds.y, self.bounds.bottom())
+                < minimum.height
         {
             return None;
         }
-        let width = (end - start - 2. * TOP_MARGIN).clamp(MIN_COMPACT.width, 480.);
-        let x = if position == DockPosition::TaskbarLeft {
-            start + TOP_MARGIN
-        } else {
-            end - TOP_MARGIN - width
-        };
-        Some(Rect::new(x, self.bounds.y, width, self.bounds.height))
+        Some(Rect::new(
+            start + TOP_MARGIN,
+            self.bounds.y,
+            width,
+            self.bounds.height,
+        ))
     }
 }
 
@@ -324,6 +419,23 @@ impl DockPosition {
 }
 
 impl Viewport {
+    /// 每屏独占一段逻辑横轴。偏心拖动时簇中心可能越过屏幕边缘，投影与裁剪仍须选同一屏。
+    pub fn nearest_x<T>(screens: &[T], x: f32, view: impl Fn(&T) -> Self) -> Option<&T> {
+        let distance = |screen: &T| {
+            let r = view(screen).monitor;
+            (r.x - x).max(x - r.right()).max(0.)
+        };
+        screens
+            .iter()
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+    }
+
+    /// 底部保留带在 UIA 空隙不可用时仍属于系统。
+    pub fn taskbar_top(self) -> Option<f32> {
+        let y = self.work.bottom();
+        (y < self.monitor.bottom()).then_some(y)
+    }
+
     pub fn dock(self) -> Point {
         self.dock_zone().midpoint()
     }
@@ -363,8 +475,8 @@ impl Viewport {
     }
 
     // 沿锚点主轴至少重叠一个端盖直径，以便液桥连续。
-    fn align_attachment(start: f32, span: f32, center: f32, length: f32) -> f32 {
-        let overlap = 34.0f32.min(span).min(length);
+    fn align_attachment(start: f32, span: f32, center: f32, length: f32, diameter: f32) -> f32 {
+        let overlap = diameter.min(span).min(length);
         (center - length * 0.5).clamp(start - (length - overlap), start + (span - overlap))
     }
 
@@ -376,30 +488,45 @@ impl Viewport {
         size: Size,
         left: bool,
         absorbed: bool,
+        gap: f32,
     ) -> Rect {
         let x = match (left, absorbed) {
             (true, true) => anchor.x,
             (false, true) => anchor.right() - size.width,
-            (true, false) => anchor.right() + 6.,
-            (false, false) => anchor.x - 6. - size.width,
+            (true, false) => anchor.right() + gap,
+            (false, false) => anchor.x - gap - size.width,
         };
-        let y = Self::align_attachment(anchor.y, anchor.height, cy, size.height);
+        let y = Self::align_attachment(anchor.y, anchor.height, cy, size.height, anchor.width);
         self.fit_rect(x, y, size)
     }
 
     pub fn attached_rect(self, anchor: Rect, cx: f32, size: Size, absorbed: bool) -> Rect {
-        let x = Self::align_attachment(anchor.x, anchor.width, cx, size.width);
+        self.attached_rect_with_gap(anchor, cx, size, absorbed, 6.)
+    }
+
+    pub(crate) fn attached_rect_with_gap(
+        self,
+        anchor: Rect,
+        cx: f32,
+        size: Size,
+        absorbed: bool,
+        gap: f32,
+    ) -> Rect {
+        let x = Self::align_attachment(anchor.x, anchor.width, cx, size.width, anchor.height);
         if anchor.y >= self.work.bottom() {
             // 任务栏内的锚点已留出液桥间距，正文贴工作区下沿，不能再多扣 8 DIP。
             let mut rect = self.fit_rect(x, self.work.bottom(), size);
-            rect.y = self.work.bottom().min(anchor.y - 6.) - size.height;
+            rect.y = (self.work.bottom().min(anchor.y - gap) - size.height).max(self.work.y);
             return rect;
         }
-        let below = anchor.bottom() + 6.;
+        // 净距大于整屏余量时先压缩间隔，避免顶边锚点错误翻面后被展开体覆盖。
+        let room = self.work.height - 2. * TOP_MARGIN - anchor.height - size.height;
+        let gap = gap.min(room.max(0.));
+        let below = anchor.bottom() + gap;
         let y = if absorbed {
             anchor.y
         } else if below + size.height > self.work.bottom() - 8. {
-            anchor.y - 6. - size.height
+            anchor.y - gap - size.height
         } else {
             below
         };
@@ -545,7 +672,8 @@ pub fn contour_gap(a: Contour, b: Contour) -> f32 {
         let norm = if an == 2. {
             x.hypot(y)
         } else {
-            (x.powf(an) + y.powf(an)).powf(1. / an)
+            let m = x.max(y);
+            m * (1. + (x.min(y) / m).powf(an)).powf(1. / an)
         };
         let g = (norm - ar - br).max(2. * floor);
         if g * 0.5 >= -ar.min(br) {
@@ -592,7 +720,11 @@ pub fn contour_gap(a: Contour, b: Contour) -> f32 {
         ordinate(ra, an, u) + ordinate(rb, bn, x - u) >= y
     };
     let mut lo = floor;
-    let mut hi = dx.hypot(dy);
+    let mut hi = if an < 2. || bn < 2. {
+        dx + dy
+    } else {
+        dx.hypot(dy)
+    };
     for _ in 0..48 {
         let mid = (hi + lo) * 0.5;
         if intersects(mid) {

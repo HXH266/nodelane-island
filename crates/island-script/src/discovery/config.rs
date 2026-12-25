@@ -10,7 +10,7 @@ use island_core::{
     hotkey::Bindings,
     prefs::{
         AlertSound, BUILTIN_SOUNDS, ChannelMeta, PluginSound, SettingValue, SettingValues,
-        SettingsSchema, ValidationError,
+        SettingsSchema, ValidationError, window::ThemeChoice,
     },
     stage::{HidePolicy, ReducedMotionPolicy},
 };
@@ -36,6 +36,8 @@ pub(super) struct Config {
     pub expand_on_hover: bool,
     #[serde(default, deserialize_with = "monitor_policy")]
     pub monitor_policy: MonitorPolicy,
+    #[serde(default, deserialize_with = "theme")]
+    pub theme: ThemeChoice,
     #[serde(default, deserialize_with = "dock_position")]
     pub dock_position: DockPosition,
     #[serde(default, rename = "scale_percent", deserialize_with = "fixed_scale")]
@@ -114,6 +116,22 @@ pub fn monitor_policy_to_toml(policy: MonitorPolicy) -> Value {
         MonitorPolicy::Cursor => "cursor".into(),
         MonitorPolicy::Foreground => "foreground".into(),
         MonitorPolicy::Monitor(id) => format!("monitor:{id:08x}").into(),
+    }
+}
+
+fn theme<'de, D: serde::Deserializer<'de>>(input: D) -> Result<ThemeChoice, D::Error> {
+    let value = String::deserialize(input)?;
+    match value.as_str() {
+        "auto" => Ok(ThemeChoice::Auto),
+        "builtin" => Ok(ThemeChoice::Builtin),
+        // 插件本身也可叫 auto 或 builtin。尚未加载时只校验 ID，保留用户的选择。
+        _ => value
+            .strip_prefix("plugin:")
+            .filter(|id| crate::crash::valid_id(id))
+            .map(|id| ThemeChoice::Plugin(id.into()))
+            .ok_or_else(|| {
+                serde::de::Error::custom("theme 应为 auto、builtin 或 plugin:<插件 ID>")
+            }),
     }
 }
 

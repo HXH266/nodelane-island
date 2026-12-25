@@ -21,9 +21,20 @@ struct Generation {
     sender: Sender,
     // Taken on expiry. The next dispatch or return from an exempt wait starts a new interval.
     deadline: Option<Instant>,
+    dispatch_expired: bool,
     // Completion can win the schedule lock just after expiry, before the waiter runs.
     detected: u64,
     queued: u64,
+}
+
+impl Generation {
+    fn expire(&mut self, now: Instant) {
+        if self.deadline.take_if(|at| *at <= now).is_some() {
+            // 同批 Lua 回调或 FXC 即使迟到返回，也不能重新覆盖已回收的主题。
+            self.dispatch_expired = true;
+            self.detected += 1;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -68,6 +79,7 @@ impl Watchdog {
                 Generation {
                     sender,
                     deadline: None,
+                    dispatch_expired: false,
                     detected: 0,
                     queued: 0,
                 },
@@ -85,14 +97,27 @@ impl Watchdog {
         }
     }
 
-    pub fn update(&self, handle: u64, deadline: Option<Instant>) {
+    pub fn theme_epoch(&self, handle: u64) -> Option<u64> {
+        let schedule = self.schedule.lock().expect("watchdog schedule");
+        let g = schedule.generations.get(&handle)?;
+        // 等待线程可能还未取得锁，FXC 返回时也要按真实截止时间检查。
+        (!g.dispatch_expired && g.deadline.is_none_or(|at| at > Instant::now()))
+            .then_some(g.detected)
+    }
+
+    pub fn update(&self, handle: u64, deadline: Option<Instant>, new_dispatch: bool) {
         let now = Instant::now();
         let mut schedule = self.schedule.lock().expect("watchdog schedule");
         let Some(g) = schedule.generations.get_mut(&handle) else {
             return;
         };
-        let old = std::mem::replace(&mut g.deadline, deadline);
-        g.detected += u64::from(old.is_some_and(|at| at <= now));
+        let old = g.deadline;
+        g.expire(now);
+        // 背压或原生等待结束仍在同一批回调，只有回到消息泵才允许重新申请。
+        if new_dispatch {
+            g.dispatch_expired = false;
+        }
+        g.deadline = deadline;
         // An earlier one-shot already covers this deadline. Parking the last
         // executing generation cancels the timer.
         if deadline.is_some_and(|at| schedule.armed.is_some_and(|armed| armed <= at))
@@ -184,9 +209,7 @@ impl Watchdog {
             let now = Instant::now();
             let mut expired = Vec::new();
             for g in schedule.generations.values_mut() {
-                if g.deadline.take_if(|at| *at <= now).is_some() {
-                    g.detected += 1;
-                }
+                g.expire(now);
                 if g.queued != g.detected {
                     expired.push((g.sender.clone(), g.queued..g.detected));
                     g.queued = g.detected;

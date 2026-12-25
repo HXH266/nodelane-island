@@ -311,7 +311,11 @@ impl Track {
         }
     }
 
-    pub(super) fn sample_time(&mut self, time: &mut Sampling) -> bool {
+    pub(super) fn sample_time(
+        &mut self,
+        time: &mut Sampling,
+        theme: Option<&super::Theme>,
+    ) -> bool {
         self.finish_visible_interval(time.now);
         let width = self.item.rect.width;
         let Paint::Text(run) = &self.item.paint else {
@@ -327,16 +331,33 @@ impl Track {
                 Paint::Series(s) => (s.color, width),
                 _ => return false,
             };
-            return color.unwrap_or(self.accent).a > 0
-                && self
-                    .item
-                    .paint
-                    .binding()
-                    .is_some_and(|b| time.watch(b, distance, 0. ..1.));
+            let start = if super::fill_visible(
+                &self.item,
+                color.unwrap_or(self.accent),
+                theme,
+                &mut self.canvas_visible,
+            ) {
+                0.
+            } else if let Some(buffer) = self.buffer
+                && buffer.value < 1.
+                && let Some(surface) = theme.and_then(|t| t.controls.progress.buffer.as_ref())
+                && super::surface_visible(surface, self.item.rect, theme, &mut self.buffer_visible)
+            {
+                // 缓冲默认沿用前景。仅缓冲可见时，进度超过缓冲弹簧的当前端点才改变绘制长度。
+                buffer.value.max(0.)
+            } else {
+                return false;
+            };
+            return self
+                .item
+                .paint
+                .binding()
+                .is_some_and(|b| time.watch(b, distance, start..1.));
         };
         let text = &run.text;
-        let base = text.style.color(text.color);
-        let fill = text.fill_color.unwrap_or(self.accent);
+        let base = text.style.color(text.color).themed(theme);
+        let fill = text.fill_color.unwrap_or(self.accent).themed(theme);
+        let span_color = |span: &TextSpan| span.color.map_or(base, |c| c.themed(theme));
         let last = self.text_offset;
         let mut wait_for_ink = false;
         self.text_offset = if let Some(scroll) = text.scroll
@@ -346,7 +367,7 @@ impl Track {
         {
             let visible = run.has_plain_text && base.a > 0
                 || text.spans.iter().any(|span| {
-                    let ink = span.color.unwrap_or(base);
+                    let ink = span_color(span);
                     let p = span.progress.map_or(0., |b| b.sample(time.now));
                     p > 0. && fill.a > 0
                         || ink.a > 0
@@ -379,7 +400,7 @@ impl Track {
         let mut dirty = self.text_offset != last;
         let mut sample = |span: &TextSpan, runs: &[SpanRun]| {
             let Some(b) = span.progress else { return false };
-            let ink = span.color.unwrap_or(base);
+            let ink = span_color(span);
             // 填色前后完全相同，或两端都透明时，没有可见边界需要推进。
             if ink == fill || ink.a == 0 && fill.a == 0 {
                 return false;

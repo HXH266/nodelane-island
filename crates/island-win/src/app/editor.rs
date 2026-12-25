@@ -3,23 +3,24 @@ use island_core::{
     layout::{Paint, SCROLL_GUTTER},
     stage::TextEdit,
     view::{
-        EDITOR_LIMIT, EditorEvent, EditorOptions, NEWLINES, Rect, TextSelection, editor_char_units,
-        editor_units,
+        Color, EDITOR_LIMIT, EditorEvent, EditorOptions, NEWLINES, Rect, TextSelection,
+        editor_char_units, editor_units,
     },
 };
 use windows::{
     Win32::{
         Graphics::Gdi::{
             ANTIALIASED_QUALITY, CreateFontIndirectW, DEFAULT_CHARSET, HFONT, InvalidateRect,
-            LOGFONTW,
+            LF_FACESIZE, LOGFONTW,
         },
         UI::{
             Controls::{
-                EM_GETSEL, EM_LIMITTEXT, EM_LINEFROMCHAR, EM_LINESCROLL, EM_REPLACESEL,
+                EM_GETSEL, EM_LIMITTEXT, EM_LINEFROMCHAR, EM_LINESCROLL, EM_REPLACESEL, EM_SCROLL,
                 EM_SCROLLCARET, EM_SETEXTENDEDSTYLE, EM_SETMARGINS, EM_SETREADONLY, EM_SETSEL,
                 ES_EX_ALLOWEOL_CR, ES_EX_ALLOWEOL_LF, ES_EX_CONVERT_EOL_ON_PASTE,
             },
             Input::Ime::{GCS_COMPSTR, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext},
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         },
     },
     core::{HSTRING, Owned, Result as WinResult},
@@ -31,6 +32,7 @@ pub(super) struct Editor {
     font: Option<Owned<HFONT>>,
     bounds: RECT,
     alpha: u8,
+    composited: bool,
     scale: f32,
     wheel: i32,
     // ES_MULTILINE 只能在创建时指定；切换模式留到下次激活，不能销毁当前撤销栈。
@@ -39,9 +41,60 @@ pub(super) struct Editor {
     pending_selection: Option<TextSelection>,
     pending_high: Option<WPARAM>,
     options: Arc<EditorOptions>,
+    background: Color,
     original: (Arc<str>, TextSelection),
     range: (usize, usize),
     edit: TextEdit,
+}
+
+// USER32 在 DispatchMessage 内处理光标闪烁，通常不会进入子类过程。
+const WM_SYSTIMER: u32 = 0x0118;
+
+unsafe extern "system" fn observe_edit(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    // 同步的选区、滚动、输入法和辅助功能操作可能直接在 DC 上绘制，不经过消息泵的 WM_PAINT。
+    // SAFETY: 仅使用本线程 EDIT 的用户数据位合并失效；原参数完整交还系统控件。
+    unsafe {
+        if matches!(
+            msg,
+            WM_PAINT
+                | WM_SIZE
+                | WM_SETFONT
+                | WM_SETTEXT
+                | WM_KEYDOWN
+                | WM_CHAR
+                | WM_LBUTTONDOWN
+                | WM_LBUTTONDBLCLK
+                | WM_LBUTTONUP
+                | WM_CONTEXTMENU
+                | WM_HSCROLL
+                | WM_VSCROLL
+                | WM_IME_STARTCOMPOSITION
+                | WM_IME_COMPOSITION
+                | WM_IME_ENDCOMPOSITION
+                | WM_IME_NOTIFY
+                | WM_IME_SETCONTEXT
+                | WM_SETFOCUS
+                | WM_KILLFOCUS
+                | EM_SETSEL
+                | EM_REPLACESEL
+                | EM_SETREADONLY
+                | EM_SCROLL
+                | EM_SCROLLCARET
+                | EM_LINESCROLL
+        ) || msg == WM_MOUSEMOVE && w.0 & MK_LBUTTON.0 as usize != 0
+            || msg == WM_TIMER && GetCapture() == hwnd
+        {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1);
+        }
+        DefSubclassProc(hwnd, msg, w, l)
+    }
 }
 
 // Lua 以字符定位；EDIT 以 UTF-16 定位，换行额外占一个 CR。越界光标落在文末。
@@ -69,9 +122,86 @@ fn selection(text: &str, (start, end): (usize, usize)) -> TextSelection {
     result
 }
 
+#[test]
+fn edit_packs_both_colors_and_blends_translucent_text() {
+    assert_eq!(
+        editor_colors(Color::rgba(0xFF000080), Color::rgb(0x0000FF)),
+        0x00FF0000_007F0080
+    );
+}
+
+fn editor_face_name(font: Option<&str>) -> [u16; LF_FACESIZE as usize] {
+    let mut name = [0; LF_FACESIZE as usize];
+    // GDI 不使用 DirectWrite 的中文回退表，未指定字族时沿用微软雅黑。
+    let family = font.unwrap_or("Microsoft YaHei UI");
+    // lfFaceName 必须保留结尾 NUL。整名放不下就用系统自带的 Segoe UI，
+    // 避免截断代理对或误选同前缀的其他字族。
+    let family = if family.encode_utf16().nth(name.len() - 1).is_some() {
+        "Segoe UI"
+    } else {
+        family
+    };
+    for (dst, unit) in name.iter_mut().zip(family.encode_utf16()) {
+        *dst = unit;
+    }
+    name
+}
+
+#[test]
+fn editor_face_name_keeps_whole_surrogate_pairs_and_a_terminator() {
+    let fits = format!("{}😀", "A".repeat(29));
+    let name = editor_face_name(Some(&fits));
+    assert_eq!(name[31], 0);
+    assert_eq!(String::from_utf16(&name[..31]).unwrap(), fits);
+
+    let long = format!("A{fits}");
+    let fallback = editor_face_name(Some(&long));
+    assert_eq!(fallback, editor_face_name(Some("Segoe UI")));
+    assert_eq!(fallback[8], 0);
+}
+
 impl Editor {
     pub(super) fn hwnd(&self) -> HWND {
         self.window.0
+    }
+
+    pub(super) fn dirty(&self) -> bool {
+        // SAFETY: 父输入窗保存颜色，子窗独立保存合成所用的失效位。
+        self.composited && unsafe { GetWindowLongPtrW(self.hwnd(), GWLP_USERDATA) != 0 }
+    }
+
+    pub(super) fn source(&self) -> (HWND, bool) {
+        (self.hwnd(), !self.composited || self.dirty())
+    }
+
+    pub(super) fn presented(&mut self, composite: bool) -> WinResult<()> {
+        let h = self.hwnd();
+        // 首次成功显示合成结果后才淡出原生层；移除观察过程不改变焦点、选区和撤销栈。
+        // SAFETY: 子类过程不持有 Rust 指针，注册和撤销均在拥有 EDIT 的线程完成。
+        unsafe {
+            if composite != self.composited {
+                if composite {
+                    if !SetWindowSubclass(h, Some(observe_edit), 0, 0).as_bool() {
+                        return Ok(());
+                    }
+                } else {
+                    let _ = RemoveWindowSubclass(h, Some(observe_edit), 0);
+                }
+                self.composited = composite;
+                self.set_alpha(self.alpha)?;
+            }
+            if composite {
+                SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+            }
+        }
+        Ok(())
+    }
+
+    fn set_alpha(&self, alpha: u8) -> WinResult<()> {
+        // 分层窗口完全透明时鼠标会穿透；合成时只保留可命中的最低非零透明度。
+        let alpha = if self.composited { alpha.min(1) } else { alpha };
+        // SAFETY: 本线程持有分层子窗口，LWA_ALPHA 只使用常量透明度。
+        unsafe { SetLayeredWindowAttributes(self.hwnd(), COLORREF(0), alpha, LWA_ALPHA) }
     }
 
     fn new(parent: HWND, edit: TextEdit, options: Arc<EditorOptions>) -> WinResult<Self> {
@@ -117,6 +247,7 @@ impl Editor {
             font: None,
             bounds: RECT::default(),
             alpha: 0,
+            composited: false,
             scale: 0.,
             wheel: 0,
             multiline: options.style.multiline,
@@ -124,15 +255,17 @@ impl Editor {
             pending_selection: None,
             pending_high: None,
             original: (edit.text.clone(), edit.selection),
+            background: Color::ISLAND_BG,
             range: (0, 0),
             options,
             edit,
         })
     }
 
-    fn configure(&mut self, parent: HWND, next: &Arc<EditorOptions>) {
+    fn configure(&mut self, parent: HWND, next: &Arc<EditorOptions>, background: Color) {
         let first = self.font.is_none();
-        if !first && Arc::ptr_eq(&self.options, next) && self.pending_selection.is_none() {
+        let repaint = first || self.background != background;
+        if !repaint && Arc::ptr_eq(&self.options, next) && self.pending_selection.is_none() {
             return;
         }
         // 不提前套用另一种模式的回车策略，否则多行草稿可能意外提交。
@@ -140,13 +273,12 @@ impl Editor {
             self.submit_on_enter = next.submit_on_enter;
         }
         let h = self.hwnd();
-        if first || self.options.color != next.color || self.options.readonly != next.readonly {
-            let c = next.color;
-            let channel = |v: u8| (u32::from(v) * u32::from(c.a) + 127) / 255;
-            let rgb = channel(c.r) | channel(c.g) << 8 | channel(c.b) << 16;
+        if repaint || self.options.color != next.color || self.options.readonly != next.readonly {
+            self.background = background;
+            let colors = editor_colors(next.color, background);
             // SAFETY: 本线程输入窗只有一个 EDIT 子窗口，用户数据只保存颜色整数。
             unsafe {
-                SetWindowLongPtrW(parent, GWLP_USERDATA, rgb as isize);
+                SetWindowLongPtrW(parent, GWLP_USERDATA, colors);
                 SendMessageW(
                     h,
                     EM_SETREADONLY,
@@ -201,8 +333,7 @@ impl Editor {
         // 当前帧的透明度包含迁移遮挡。只改变子窗合成，不隐藏窗口或释放焦点。
         let alpha = (opacity * 255.).round() as u8;
         if self.font.is_none() || self.alpha != alpha {
-            // SAFETY: 本线程持有分层子窗口，LWA_ALPHA 只使用常量透明度。
-            unsafe { SetLayeredWindowAttributes(h, COLORREF(0), alpha, LWA_ALPHA)? };
+            self.set_alpha(alpha)?;
             self.alpha = alpha;
         }
         if r != self.bounds {
@@ -222,23 +353,16 @@ impl Editor {
         }
         if self.scale != scale {
             let style = &self.options.style;
-            let mut spec = LOGFONTW {
-                lfHeight: -(style.size * scale).round() as i32,
-                lfWeight: style.role.metrics().weight.into(),
+            // 阅读态已解析主题倍率。EDIT 只换算一次 DPI，舍入为零会误用系统默认字号。
+            let metrics = style.metrics();
+            let spec = LOGFONTW {
+                lfHeight: -((metrics.size * scale).round() as i32).max(1),
+                lfWeight: metrics.weight.into(),
                 lfCharSet: DEFAULT_CHARSET,
                 lfQuality: ANTIALIASED_QUALITY,
+                lfFaceName: editor_face_name(style.font.as_deref()),
                 ..Default::default()
             };
-            // GDI 不使用 DirectWrite 的中文回退表，显式指定相同字族，避免中文变成宋体。
-            for (dst, unit) in spec.lfFaceName.iter_mut().zip(
-                style
-                    .font
-                    .as_deref()
-                    .unwrap_or("Microsoft YaHei UI")
-                    .encode_utf16(),
-            ) {
-                *dst = unit;
-            }
             // SAFETY: CreateFontIndirectW 复制参数，替换成功后才释放旧字体。
             unsafe {
                 let font = Owned::new(CreateFontIndirectW(&spec));
@@ -484,8 +608,13 @@ impl App {
             return Err(E_UNEXPECTED.into());
         };
         let (text, options) = run.editor.as_ref().ok_or(E_UNEXPECTED)?;
+        let background = self
+            .stage
+            .theme()
+            .and_then(|t| t.controls.editor.background)
+            .unwrap_or(Color::ISLAND_BG);
         if let Some(editor) = &mut self.editor {
-            editor.configure(self.input_window.0, options);
+            editor.configure(self.input_window.0, options, background);
             return editor.place(cmd.rect, cmd.opacity, projection);
         }
         let (range, row) = if let Some(sel) = options.selection {
@@ -518,7 +647,7 @@ impl App {
             },
             options.clone(),
         )?;
-        editor.configure(self.input_window.0, options);
+        editor.configure(self.input_window.0, options, background);
         editor.place(cmd.rect, cmd.opacity, projection)?;
         // 键盘导航已有归还目标，不能用输入窗自身覆盖它。
         if self.keyboard_focus.is_none() {
@@ -537,6 +666,10 @@ impl App {
                 && editor.hwnd().0 as usize == msg.wParam.0
             {
                 editor.changed(&mut self.stage);
+                if editor.composited {
+                    // SAFETY: 只标记本次 EN_CHANGE 对应的在用子窗。
+                    unsafe { SetWindowLongPtrW(editor.hwnd(), GWLP_USERDATA, 1) };
+                }
             }
             return Ok(true);
         }
@@ -549,6 +682,10 @@ impl App {
 
     fn editor_message(&mut self, msg: &MSG, now: Duration) -> Result<(), Error> {
         let editor = self.editor.as_mut().expect("消息目标是当前编辑框");
+        if editor.composited && msg.message == WM_SYSTIMER {
+            // SAFETY: 仅响应系统已投递给此 EDIT 的闪烁消息，不启动额外时钟。
+            unsafe { SetWindowLongPtrW(msg.hwnd, GWLP_USERDATA, 1) };
+        }
         if msg.message == WM_CHAR {
             // WM_CHAR 分条投递代理对，收齐才交给 EDIT，防止异步采样把高代理误当成粘贴残片。
             let unit = msg.wParam.0;

@@ -202,7 +202,7 @@ impl Desktop {
 
     pub fn taskbar(&self, bar: &crate::taskbar::Gaps) -> Option<island_core::geometry::Taskbar> {
         let r = bar.bounds;
-        // 只接受与当前工作区吻合的底部任务栏。自动隐藏、竖排和过期的屏幕快照不占位。
+        // 只接受与当前工作区吻合的底部任务栏，忽略自动隐藏、竖排和过期快照。
         let s = self
             .screens
             .iter()
@@ -239,15 +239,7 @@ impl Desktop {
         if !input && let [s] = self.screens.as_slice() {
             return Projection::local(s.display.scale);
         }
-        // 拖动时中心可能已经越过屏幕边缘，仍按最近的逻辑工作区绘制。
-        let s = self
-            .screens
-            .iter()
-            .min_by(|a, b| {
-                let distance = |v: Rect| (v.x - x).max(x - v.right()).max(0.);
-                distance(a.view.monitor).total_cmp(&distance(b.view.monitor))
-            })
-            .expect("桌面至少有一个显示器");
+        let s = Viewport::nearest_x(&self.screens, x, |s| s.view).expect("桌面至少有一个显示器");
         let d = s.display;
         let (origin, clip) = if input {
             (self.input, d.work)

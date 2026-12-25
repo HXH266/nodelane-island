@@ -1,6 +1,4 @@
 //! UIA 可能跨进程等待 Explorer，所有 COM 对象都留在后台 MTA。
-use crate::native::{Display, Window};
-use island_core::{DockPosition, geometry::Taskbar};
 use std::{
     mem::ManuallyDrop,
     ops::Range,
@@ -25,34 +23,6 @@ use windows::{
 };
 
 pub(super) const CHANGED: u32 = WM_APP + 21;
-
-/// 可选扩展只读这个不可见窗口的矩形。窗口随进程销毁，异常退出也会释放占位。
-#[derive(Default)]
-pub(super) struct Reservation(Option<(RECT, Window)>);
-
-impl Reservation {
-    pub fn update(&mut self, position: DockPosition, d: Display) {
-        let mut r = d.taskbar_bounds();
-        if !position.taskbar() || ((r.bottom - r.top) as f32) < Taskbar::MIN_HEIGHT * d.scale {
-            self.0 = None;
-            return;
-        }
-        let width = (Taskbar::MIN_WIDTH * d.scale).ceil() as i32;
-        if position == DockPosition::TaskbarLeft {
-            r.right = r.left + width;
-        } else {
-            r.left = r.right - width;
-        }
-        if self.0.as_ref().is_some_and(|(old, _)| *old == r) {
-            return;
-        }
-        self.0 = None;
-        match Window::new(w!("NodeLane Island taskbar"), WINDOW_EX_STYLE(0), r) {
-            Ok(window) => self.0 = Some((r, window)),
-            Err(error) => tracing::warn!(%error, "taskbar reservation unavailable"),
-        }
-    }
-}
 
 #[derive(Clone, PartialEq, Debug)]
 pub(super) struct Gaps {
@@ -441,47 +411,5 @@ fn property_callback_leaves_the_variant_owned_by_uia() -> Result<()> {
     assert_eq!(Arc::weak_count(&signal), 2);
     drop(ManuallyDrop::into_inner(value));
     assert_eq!(Arc::weak_count(&signal), 1);
-    Ok(())
-}
-
-#[test]
-fn reservation_matches_physical_side_and_dies_on_undock() -> Result<()> {
-    let _desktop = crate::native::init_desktop()?;
-    let rect = RECT {
-        left: -1920,
-        bottom: 1080,
-        ..Default::default()
-    };
-    let d = Display {
-        rect,
-        work: RECT {
-            bottom: 1008,
-            ..rect
-        },
-        scale: 1.5,
-        hz: 60,
-    };
-    let mut slot = Reservation::default();
-    for (pos, left) in [
-        (DockPosition::TaskbarLeft, -1920),
-        (DockPosition::TaskbarRight, -276),
-    ] {
-        slot.update(pos, d);
-        let (_, window) = slot.0.as_ref().unwrap();
-        let mut r = RECT::default();
-        // SAFETY: 在创建线程上查询本测试持有的标记窗口。
-        unsafe {
-            assert!(!IsWindowVisible(window.0).as_bool());
-            GetWindowRect(window.0, &mut r)?;
-        }
-        assert_eq!(
-            (r.left, r.top, r.right, r.bottom),
-            (left, 1008, left + 276, 1080)
-        );
-    }
-    let hwnd = slot.0.as_ref().unwrap().1.0;
-    slot.update(DockPosition::BottomRight, d);
-    // SAFETY: IsWindow 只检查已释放的句柄值。
-    assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
     Ok(())
 }

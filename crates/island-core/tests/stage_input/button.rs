@@ -199,6 +199,37 @@ fn a_stationary_edge_press_survives_the_visual_shrink() {
 }
 
 #[test]
+fn extreme_press_scale_keeps_the_button_and_its_label_finite() {
+    let mut h = open(
+        false,
+        action("+", Button::default()).frame(Some(106.), Some(38.)),
+    );
+    let mut theme = island_core::theme::Theme {
+        press_scale: Some(f32::MAX),
+        ..Default::default()
+    };
+    theme.transitions.max_speed_normalized = 0.;
+    h.input(Input::Theme(Some(theme.into())));
+    h.ticks(180);
+    let p = center(&h);
+    h.input(left_down(p));
+    let mut grew = false;
+    for _ in 0..120 {
+        h.tick();
+        h.stage.draw_commands(|c| {
+            assert!(c.rect.right().is_finite() && c.rect.bottom().is_finite());
+            assert!(c.scale.is_finite() && c.radius.is_finite());
+            grew |= matches!(c.paint, Paint::Button(_)) && c.button_scale > 1.;
+        });
+    }
+    assert!(grew);
+    h.input(Input::Up(p));
+    h.ticks(180);
+    assert!(h.stage.is_settled());
+    assert_eq!(center(&h), p);
+}
+
+#[test]
 fn an_inert_replacement_blocks_compact_and_lower_buttons_before_its_first_frame() {
     for stacked in [false, true] {
         let snapshot = |top: View| {

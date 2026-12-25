@@ -2392,6 +2392,115 @@ fn leave_resumes_banner_stay_and_starts_exact_user_collapse_only_once() {
 }
 
 #[test]
+fn a_shrinking_capsule_keeps_the_press_without_extending_public_hit_testing() {
+    let mut h = Host::new(false);
+    h.input(Input::Theme(Some(
+        island_core::theme::Theme {
+            press_scale: Some(0.5),
+            ..Default::default()
+        }
+        .into(),
+    )));
+    h.upsert(snapshot("a", 1));
+    h.ticks(180);
+    let dock = h.blob(&DOCK).contour;
+    near(dock.blob.width, 168.);
+    let p = Point::new(dock.center.x + 60., dock.center.y);
+    h.input(left_down(p));
+    h.ticks(180);
+    near(h.blob(&DOCK).contour.blob.width, 84.);
+    assert!(h.stage.hit_test(p).is_none());
+    assert!(h.stage.theme_motion(DOCK).pressed);
+    h.input(Input::Up(p));
+    assert_eq!(
+        h.stage.arbiter().decision().expanded(Anchor::Dock),
+        Some(&Owner::Activity(id("a")))
+    );
+}
+
+#[test]
+fn a_button_crossing_a_stationary_capsule_press_does_not_steal_it() {
+    for release_over_button in [true, false] {
+        let mut h = Host::new(false);
+        h.input(Input::Theme(Some(
+            island_core::theme::Theme {
+                press_scale: Some(0.5),
+                ..Default::default()
+            }
+            .into(),
+        )));
+        let mut a = snapshot("a", 1);
+        a.views.compact_trailing = Some(
+            View::button(View::symbol("Play"))
+                .key("play")
+                .frame(Some(24.), Some(24.)),
+        );
+        h.upsert(a);
+        h.ticks(180);
+        let center = h.center(Anchor::Dock);
+        let p = Point::new(center.x + 45., center.y);
+        assert!(h.stage.hit_test(p).unwrap().button.is_none());
+        h.input(left_down(p));
+        for _ in 0..60 {
+            h.tick();
+            if h.stage.hit_test(p).is_some_and(|hit| hit.button.is_some()) {
+                break;
+            }
+        }
+        assert!(h.stage.hit_test(p).unwrap().button.is_some());
+        if !release_over_button {
+            h.ticks(180);
+        }
+        h.input(Input::Up(p));
+        assert_eq!(
+            h.stage.arbiter().decision().expanded(Anchor::Dock),
+            Some(&Owner::Activity(id("a")))
+        );
+    }
+}
+
+#[test]
+fn leaving_the_pressed_polygon_or_cutting_it_away_cancels_the_click() {
+    use island_core::{geometry::Polygon, theme::Theme};
+
+    let theme = |right| {
+        Input::Theme(Some(
+            Theme {
+                press_scale: Some(0.5),
+                shape: Polygon::new(vec![
+                    Point::new(0., 0.),
+                    Point::new(right, 0.),
+                    Point::new(right, 1.),
+                    Point::new(0., 1.),
+                ]),
+                ..Default::default()
+            }
+            .into(),
+        ))
+    };
+    for switch in [false, true] {
+        let mut h = Host::new(false);
+        h.input(theme(0.875));
+        h.upsert(snapshot("a", 1));
+        h.ticks(180);
+        let c = h.center(Anchor::Dock);
+        let p = Point::new(c.x + 62., c.y);
+        h.input(left_down(p));
+        h.ticks(180);
+        assert!(h.stage.theme_motion(DOCK).pressed);
+        if switch {
+            h.input(theme(0.5));
+            h.input(theme(0.875));
+        } else {
+            // 初始多边形右边界在中心右侧 63 DIP，移出 1 DIP 仍未达到起拖阈值。
+            h.input(Input::Move(Point::new(c.x + 64., c.y)));
+        }
+        h.input(Input::Up(p));
+        assert!(!h.stage.arbiter().decision().any_expanded());
+    }
+}
+
+#[test]
 fn a_shrinking_anchor_preserves_the_click_until_two_dip_of_pointer_motion() {
     for switch in [false, true] {
         let mut h = Host::new(false);

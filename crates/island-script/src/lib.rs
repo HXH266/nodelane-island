@@ -22,6 +22,7 @@ mod secrets;
 mod shadow;
 mod subscriptions;
 mod supervisor;
+mod theme;
 mod ui;
 mod watch;
 mod watchdog;

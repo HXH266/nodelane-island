@@ -1,4 +1,5 @@
 use super::*;
+use island_core::theme::controls::RingStyle;
 
 // 固定半径路径只由量程和段数决定。尺寸、方向、起点和逐帧读数均不进入缓存键。
 const RADIUS: f32 = 64.;
@@ -37,8 +38,14 @@ fn track(dc: &ID2D1DeviceContext, count: u8, step: f32, arc: f32) -> Result<ID2D
 }
 
 impl Painter {
-    pub(super) fn ring(&mut self, p: Ring, c: &DrawCommand<'_>, r: Rect) -> Result<()> {
-        let dc = &self.dc;
+    pub(super) fn ring(
+        &mut self,
+        p: Ring,
+        c: &DrawCommand<'_>,
+        r: Rect,
+        style: &RingStyle,
+    ) -> Result<()> {
+        let dc = self.dc.clone();
         let side = r.height.min(r.width);
         if c.scale <= 1e-4 || side <= 0. {
             return Ok(());
@@ -76,7 +83,7 @@ impl Painter {
         let gauge_path = p.gauge && !round;
         let (shape, index) = (usize::from(gauge_path), usize::from(count - 1));
         if (gauge_path || count > 1) && self.ring_paths[shape][index].is_none() {
-            self.ring_paths[shape][index] = Some(track(dc, count, step, arc)?);
+            self.ring_paths[shape][index] = Some(track(&dc, count, step, arc)?);
         }
         let path = if let Some(path) = self.ring_paths[shape][index].as_ref() {
             let s = radius / RADIUS;
@@ -86,14 +93,14 @@ impl Painter {
             let transform = Matrix3x2::scale(if p.clockwise { s } else { -s }, s)
                 * Matrix3x2::rotation(p.start_angle)
                 * Matrix3x2::translation(x, y);
-            Some((path, transform, stroke / s))
+            Some((path.clone(), transform, stroke / s))
         } else {
             None
         };
         // SAFETY: 上下文和缓存路径同属 UI 线程；绘制后恢复单位变换，所有遮罩按逆序弹出。
         unsafe {
-            let draw = |brush: &ID2D1SolidColorBrush| {
-                if let Some((path, transform, width)) = path {
+            let draw = |brush: &ID2D1Brush| {
+                if let Some((ref path, transform, width)) = path {
                     dc.SetTransform(&transform);
                     dc.DrawGeometry(path, brush, width, None);
                     dc.SetTransform(&Matrix3x2::identity());
@@ -101,16 +108,56 @@ impl Painter {
                     dc.DrawEllipse(&orbit, brush, stroke, None);
                 }
             };
-            for (t, tint) in [
-                (1., Color::SURFACE_SUBTLE),
-                (value, p.color.unwrap_or(c.accent)),
+            for (t, tint, surface) in [
+                (1., Color::SURFACE_SUBTLE, &style.background),
+                (value, p.color.unwrap_or(c.accent), &style.fill),
             ] {
                 // 零值不留圆点，满环走无接缝的整圆。
                 if t <= 0. || (radius <= 0. && t < 1.) {
                     continue;
                 }
-                if t >= 1. && !(round && p.gauge) {
-                    draw(self.ink(tint, c.opacity));
+                let full = t >= 1. && !(round && p.gauge);
+                // 圆头与弧身重叠，整层统一叠加透明度。
+                let pattern;
+                let (brush, opacity): (&ID2D1Brush, f32) = if let Some(Surface::Canvas(canvas)) =
+                    surface
+                {
+                    let area = if let Some((_, _, width)) = path {
+                        let outer = RADIUS + width * 0.5;
+                        Rect::new(-outer, -outer, 2. * outer, 2. * outer)
+                    } else {
+                        Rect::around(r.midpoint(), Size::new(side, side))
+                    };
+                    let layer = round && !full;
+                    pattern = self.pattern(c, canvas, area, if layer { 1. } else { c.opacity })?;
+                    if path.is_some() {
+                        // 抵消分段路径的起点旋转和逆时针镜像，换量程时画布仍固定在表盘上。
+                        let mut matrix = Matrix3x2::identity();
+                        pattern.GetTransform(&mut matrix);
+                        let flip = if p.clockwise { 1. } else { -1. };
+                        pattern.SetTransform(
+                            &(matrix
+                                * Matrix3x2::rotation(-p.start_angle)
+                                * Matrix3x2::scale(flip, 1.)),
+                        );
+                    }
+                    (&pattern, if layer { c.opacity } else { 1. })
+                } else {
+                    let tint = match surface {
+                        Some(Surface::Color(color)) => *color,
+                        _ => tint,
+                    };
+                    let mut ink = color(self.layouts.tint(tint), c.opacity);
+                    let opacity = if round && !full {
+                        std::mem::replace(&mut ink.a, 1.)
+                    } else {
+                        1.
+                    };
+                    self.solid.SetColor(&ink);
+                    (&self.solid, opacity)
+                };
+                if full {
+                    draw(brush);
                     continue;
                 }
                 // 按有效弧长插值，跳过缝隙。逆时针区间从终点起算。
@@ -122,9 +169,8 @@ impl Painter {
                     p.start_angle - inset - sweep
                 }
                 .rem_euclid(360.);
-                // 圆头和弧身重合处只合成一次透明度；不透明时省去整层。
-                let opacity = color(tint, c.opacity).a;
-                let brush = if round && opacity < 1. {
+                let patterned = matches!(surface, Some(Surface::Canvas(_)));
+                if round && (opacity < 1. || patterned) {
                     dc.PushLayer(
                         &D2D1_LAYER_PARAMETERS1 {
                             contentBounds: rect(bounds),
@@ -133,13 +179,15 @@ impl Painter {
                         },
                         None,
                     );
-                    self.ink(Color { a: 255, ..tint }, 1.)
-                } else {
-                    self.ink(tint, c.opacity)
-                };
+                }
                 let legacy = path.is_none() && p.start_angle == 0. && p.clockwise;
                 self.clip_arc(bounds, start, sweep, legacy, || draw(brush));
                 if round {
+                    // 画布自身也可能半透明。圆头在隔离层内覆盖重合像素，避免叠色。
+                    let blend = dc.GetPrimitiveBlend();
+                    if patterned {
+                        dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+                    }
                     for angle in [start, start + sweep] {
                         let (sin, cos) = angle.to_radians().sin_cos();
                         dc.FillEllipse(
@@ -151,7 +199,10 @@ impl Painter {
                             brush,
                         );
                     }
-                    if opacity < 1. {
+                    if patterned {
+                        dc.SetPrimitiveBlend(blend);
+                    }
+                    if opacity < 1. || patterned {
                         dc.PopLayer();
                     }
                 }

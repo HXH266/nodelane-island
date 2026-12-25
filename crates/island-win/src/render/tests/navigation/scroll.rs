@@ -43,6 +43,41 @@ fn body(d: &Desktop) -> (Rect, f32, usize, usize) {
 }
 
 #[test]
+fn transient_theme_reflows_live_text_and_restores_the_original_pixels() -> TestResult {
+    let mut d = Desktop::new(1.5, false)?;
+    let mut t = TransientSnapshot::new(
+        ActivityId::new("test", "reader"),
+        reader(&"一行正文 Long text ".repeat(20), "body"),
+    );
+    t.initial = TransientStart::Expanded(1);
+    let origin = Rect::new(476., 60., 0., 0.);
+    let mut main = publish_transient(&mut d, t, origin);
+    d.settle();
+    let before = d.capture(None)?;
+    let original = body(&d);
+    let theme = island_core::theme::Theme {
+        font: Some("Segoe UI".into()),
+        font_scale: Some(1.5),
+        font_weight: Some(700),
+        expanded_radius: Some(12.),
+        ..Default::default()
+    };
+    main.handle(Input::Theme(Some(theme.into())), d.now);
+    assert!(main.sync_transient(&mut d.stage, origin, d.now));
+    d.settle();
+    assert_eq!(d.stage.frame().blobs[0].contour.blob.radius, 12.);
+    assert!(body(&d).2 > original.2);
+    assert!(d.capture(None)?.bgra != before.bgra);
+    main.handle(Input::Theme(None), d.now);
+    assert!(main.sync_transient(&mut d.stage, origin, d.now));
+    d.settle();
+    assert_eq!(body(&d), original);
+    assert!(d.capture(None)?.bgra == before.bgra);
+    assert_idle(&mut d)?;
+    Ok(())
+}
+
+#[test]
 fn editor_hides_cached_reading_text_only_while_the_native_window_is_active() -> TestResult {
     let mut d = Desktop::new(1., false)?;
     let mut note = reader("", "note");

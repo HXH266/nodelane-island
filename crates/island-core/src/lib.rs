@@ -16,6 +16,7 @@ pub mod prefs;
 pub mod scene;
 mod spring;
 pub mod stage;
+pub mod theme;
 pub mod view;
 
 pub use content::DrawCommand;

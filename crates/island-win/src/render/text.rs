@@ -4,7 +4,7 @@ use crate::native::FONTS;
 use island_core::{
     TextMeasurer,
     layout::{ScrollRun, SpanRun},
-    view::{Color, NEWLINES, ScrollStyle, Size, Text, TextSpan, TextStyle, Truncate},
+    view::{Color, NEWLINES, ScrollStyle, Size, Text, TextMetrics, TextSpan, TextStyle, Truncate},
 };
 use std::{
     cell::{Cell, RefCell, RefMut},
@@ -21,19 +21,23 @@ use windows::{
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Face {
-    Text(TextStyle, f32),
+    // 只有交接帧指定冻结的实际字号；普通测量和绘制共用角色的目标排版。
+    Text(TextStyle, Option<f32>),
     Icon(f32),
 }
 
 impl Face {
     pub(super) fn text(style: TextStyle) -> Self {
-        Self::Text(style, style.metrics().size)
+        Self::Text(style, None)
     }
-    fn size(self) -> f32 {
-        match self {
-            Self::Text(_, size) | Self::Icon(size) => size,
-        }
-    }
+}
+
+// 格式按实际字体和度量共享。滚动正文可能来自旧主题，不能在补排时再读当前主题。
+#[derive(Clone, PartialEq)]
+struct Font {
+    family: Option<Arc<str>>,
+    metrics: TextMetrics,
+    icon: bool,
 }
 
 const WIDTH_TOLERANCE: f32 = 1e-3;
@@ -239,7 +243,7 @@ pub(super) struct Entry {
 }
 
 struct Format {
-    face: Face,
+    font: Font,
     wrap: bool,
     format: IDWriteTextFormat3,
     used: u64,
@@ -248,6 +252,7 @@ struct Format {
 struct Cache {
     factory: IDWriteFactory6,
     ui: HSTRING,
+    theme: RefCell<Option<Arc<island_core::theme::Theme>>>,
     symbol: HSTRING,
     fallback: IDWriteFontFallback,
     tabular: IDWriteTypography,
@@ -281,7 +286,8 @@ impl TextLayouts {
                 &[w!("Microsoft YaHei UI").0],
                 None,
                 PCWSTR::null(),
-                &ui,
+                // 任意字族缺少中文字形时，先查找同字重的微软雅黑，再走系统回退。
+                PCWSTR::null(),
                 1.,
             )?;
             builder.AddMappings(&factory.GetSystemFontFallback()?)?;
@@ -293,6 +299,7 @@ impl TextLayouts {
             Ok(Self(Rc::new(Cache {
                 factory,
                 ui,
+                theme: RefCell::default(),
                 symbol: HSTRING::from(FONTS.symbol),
                 fallback: builder.CreateFontFallback()?,
                 tabular,
@@ -307,6 +314,10 @@ impl TextLayouts {
 
     pub fn check(&self) -> Result<()> {
         self.0.error.take().map_or(Ok(()), Err)
+    }
+
+    pub(super) fn tint(&self, color: Color) -> Color {
+        color.themed(self.0.theme.borrow().as_deref())
     }
 
     pub(super) fn discard_inks(&self) {
@@ -337,68 +348,108 @@ impl TextLayouts {
         }
     }
 
-    fn format(&self, face: Face, wrap: bool) -> Result<IDWriteTextFormat3> {
-        let size = face.size();
+    fn installed(&self, family: &str) -> bool {
+        // SAFETY: 只查本机字族，名称与两个输出槽均在同步查询期间有效。
+        unsafe {
+            let mut exists = Default::default();
+            self.0
+                .factory
+                .GetSystemFontCollection(false, DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE)
+                .and_then(|fonts| fonts.FindFamilyName(&HSTRING::from(family), &mut 0, &mut exists))
+                .is_ok()
+                && exists.as_bool()
+        }
+    }
+
+    fn font(&self, face: Face) -> Font {
+        match face {
+            Face::Text(role, size) => {
+                let theme = self.0.theme.borrow();
+                let mut metrics = role.themed(theme.as_deref());
+                if let Some(size) = size {
+                    metrics.line_height *= size / metrics.size;
+                    metrics.size = size;
+                }
+                Font {
+                    family: theme.as_ref().and_then(|t| role.font(t)).cloned(),
+                    metrics,
+                    icon: false,
+                }
+            }
+            Face::Icon(size) => Font {
+                family: None,
+                metrics: TextMetrics {
+                    size,
+                    optical_size: size,
+                    weight: 400,
+                    line_height: size,
+                    tracking: 0.,
+                    tabular: false,
+                },
+                icon: true,
+            },
+        }
+    }
+
+    fn format(&self, font: &Font, wrap: bool) -> Result<IDWriteTextFormat3> {
         let mut formats = self.0.formats.borrow_mut();
         let used = self.0.generation.get();
         if let Some(hit) = formats
             .iter_mut()
-            .find(|e| e.face == face && e.wrap == wrap)
+            .find(|e| e.font == *font && e.wrap == wrap)
         {
             hit.used = used;
             return Ok(hit.format.clone());
         }
-        let (family, weight, optical, height, baseline_glyph) = match face {
-            Face::Text(style, size) => {
-                let m = style.metrics();
-                (
-                    &self.0.ui,
-                    m.weight,
-                    m.optical_size,
-                    m.line_height * (size / m.size),
-                    0x48,
-                )
-            }
-            Face::Icon(size) => (&self.0.symbol, 400, size, size, 0xe768),
+        let custom = font.family.as_deref().map(HSTRING::from);
+        let (family, baseline_glyph) = if font.icon {
+            (&self.0.symbol, 0xe768)
+        } else {
+            (custom.as_ref().unwrap_or(&self.0.ui), 0x48)
         };
-        // SAFETY: The factory owns the format and trimming sign. The one-code-unit
-        // baseline sample is a glyph from the chosen family.
+        let m = font.metrics;
+        // SAFETY: 字族和轴值在同步调用期间有效；基线样本与省略号均使用同一工厂的格式。
         unsafe {
             let factory = &self.0.factory;
-            let format = factory.CreateTextFormat(
+            // 只传 wght 轴时 GetFontWeight 仍报告 400；只传传统字重时，
+            // 可变字体的 550 可能被映射为 600。两处都使用角色解析后的字重。
+            let base = IDWriteFactory::CreateTextFormat(
+                factory,
                 family,
                 None,
-                &[
-                    DWRITE_FONT_AXIS_VALUE {
-                        axisTag: DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE,
-                        value: optical,
-                    },
-                    DWRITE_FONT_AXIS_VALUE {
-                        axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT,
-                        value: f32::from(weight),
-                    },
-                ],
-                size,
+                DWRITE_FONT_WEIGHT(i32::from(m.weight)),
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                m.size,
                 w!("en-US"),
             )?;
+            let format: IDWriteTextFormat3 = base.cast()?;
+            format.SetFontAxisValues(&[
+                DWRITE_FONT_AXIS_VALUE {
+                    axisTag: DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE,
+                    value: m.optical_size,
+                },
+                DWRITE_FONT_AXIS_VALUE {
+                    axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT,
+                    value: f32::from(m.weight),
+                },
+            ])?;
             format.SetFontFallback(&self.0.fallback)?;
             format.SetWordWrapping(if wrap {
                 DWRITE_WORD_WRAPPING_WRAP
             } else {
                 DWRITE_WORD_WRAPPING_NO_WRAP
             })?;
-            let base: IDWriteTextFormat = format.cast()?;
-            // Derive the baseline from the selected font, centering its natural line
-            // in the specified line height (also applies to icon glyphs).
+            // 在指定行高内居中实际字族的自然行框，文字与符号都按自身基线对齐。
             let sample =
-                factory.CreateTextLayout(&[baseline_glyph], &base, size * 4., size * 4.)?;
+                factory.CreateTextLayout(&[baseline_glyph], &base, m.size * 4., m.size * 4.)?;
             let mut natural = [DWRITE_LINE_METRICS::default()];
             let mut count = 0;
             sample.GetLineMetrics(Some(&mut natural), &mut count)?;
             base.SetLineSpacing(
                 DWRITE_LINE_SPACING_METHOD_UNIFORM,
-                height,
-                natural[0].baseline + (height - natural[0].height) * 0.5,
+                m.line_height,
+                natural[0].baseline + (m.line_height - natural[0].height) * 0.5,
             )?;
             format.SetTrimming(
                 &DWRITE_TRIMMING {
@@ -408,7 +459,7 @@ impl TextLayouts {
                 &factory.CreateEllipsisTrimmingSign(&format)?,
             )?;
             formats.push(Format {
-                face,
+                font: font.clone(),
                 wrap,
                 format: format.clone(),
                 used,
@@ -444,10 +495,7 @@ impl TextLayouts {
         truncate: Truncate,
         SpanStyle { spans, colors }: SpanStyle<'_>,
     ) -> Result<RefMut<'_, Entry>> {
-        // DirectWrite imposes a finite layout extent. An unconstrained natural-width
-        // query need only cover the UTF-16 run at its largest nominal advance.
-        let size = face.size();
-        let width = width.clamp(0., (text.len().max(1) as f32 + 1.) * size * 4.);
+        let width = width.max(0.);
         let lines = lines.max(1);
         let used = self.0.generation.get();
         // 命中时只散列一次，只有新内容才复制缓存键。
@@ -467,7 +515,18 @@ impl TextLayouts {
             entries[i].used = used;
             return Ok(RefMut::map(entries, |es| &mut es[i]));
         }
-        let layout = self.shape(text, face, width, usize::from(lines), Some(truncate))?;
+        // 主题变化清空普通排版。命中时无需再次解析角色、转换字族或计算缩放。
+        let font = self.font(face);
+        let m = font.metrics;
+        // DirectWrite 的自然宽度查询也要传有限值，并为正字距留足空间。
+        let extent = (text.len().max(1) as f32 + 1.) * m.size * (4. + m.tracking.max(0.));
+        let layout = self.shape(
+            text,
+            &font,
+            width.min(extent),
+            usize::from(lines),
+            Some(truncate),
+        )?;
         // SAFETY: 在排版进入缓存前读取尺寸。
         unsafe {
             let mut metrics = DWRITE_TEXT_METRICS::default();
@@ -500,7 +559,7 @@ impl TextLayouts {
     fn shape(
         &self,
         text: &str,
-        face: Face,
+        font: &Font,
         width: f32,
         lines: usize,
         truncate: Option<Truncate>,
@@ -510,14 +569,8 @@ impl TextLayouts {
             startPosition: 0,
             length: utf16.len() as u32,
         };
-        let (height, tracking, tabular) = match face {
-            Face::Text(s, size) => {
-                let m = s.metrics();
-                (m.line_height * (size / m.size), m.tracking, m.tabular)
-            }
-            Face::Icon(size) => (size, 0., false),
-        };
-        let format = self.format(face, lines > 1)?;
+        let m = font.metrics;
+        let format = self.format(font, lines > 1)?;
         // SAFETY: The layout copies the UTF-16 slice and uses this factory's format.
         unsafe {
             let factory = &self.0.factory;
@@ -526,23 +579,19 @@ impl TextLayouts {
                     &utf16,
                     &format,
                     width + WIDTH_TOLERANCE,
-                    height * lines as f32,
+                    m.line_height * lines as f32,
                 )?
                 .cast()?;
             if !utf16.is_empty() {
-                if tabular {
+                if m.tabular {
                     layout.SetTypography(&self.0.tabular, range)?;
                 }
-                let spacing = face.size() * tracking * 0.5;
+                let spacing = m.size * m.tracking * 0.5;
                 layout.SetCharacterSpacing(spacing, spacing, 0., range)?;
             }
             // 普通多行文字沿用系统省略，滚动正文按实际行首分段，不省略。
             if let Some(truncate) = truncate {
-                if !text.is_empty()
-                    && lines == 1
-                    && matches!(face, Face::Text(..))
-                    && !text.contains(NEWLINES)
-                {
+                if !text.is_empty() && lines == 1 && !font.icon && !text.contains(NEWLINES) {
                     elide(&layout, text, range.length, width, truncate)?;
                 }
             } else {
@@ -582,6 +631,34 @@ impl TextLayouts {
 }
 
 impl TextMeasurer for TextLayouts {
+    fn set_theme(&self, theme: Option<&Arc<island_core::theme::Theme>>) {
+        // DirectWrite 会静默替换未安装的字族。只在主题切换时筛掉缺失项，
+        // 让普通文字、正文与原生 EDIT 都能继续继承全局字族或原有默认值。
+        let mut resolved = theme.cloned();
+        if let (Some(source), Some(target)) = (theme, &mut resolved) {
+            if source.font.as_ref().is_some_and(|f| !self.installed(f)) {
+                Arc::make_mut(target).font = None;
+            }
+            for (role, style) in source.typography.iter() {
+                if style.font.as_ref().is_some_and(|f| !self.installed(f)) {
+                    Arc::make_mut(&mut Arc::make_mut(target).typography)
+                        .get_mut(role)
+                        .expect("主题副本保留所有字号角色")
+                        .font = None;
+                }
+            }
+        }
+        self.0.theme.replace(resolved);
+        self.0.formats.borrow_mut().clear();
+        self.0.runs.borrow_mut().clear();
+        // 旧正文可能还在退场。Document 以实际字族和度量区分，随行索引释放。
+        self.0.scroll.borrow_mut().retain(scroll::Document::active);
+    }
+
+    fn theme(&self) -> Option<Arc<island_core::theme::Theme>> {
+        self.0.theme.borrow().clone()
+    }
+
     fn span_bounds(&self, text: &Text, width: f32) -> Option<Arc<[SpanRun]>> {
         self.cached(
             &text.content,
@@ -841,10 +918,10 @@ mod tests {
         for i in 0..32 {
             layouts.layout(&format!("标题 {i}"), face, 48. + i as f32, 1)?;
         }
-        let first = layouts.format(face, false)?;
+        let first = layouts.format(&layouts.font(face), false)?;
         assert_eq!(layouts.0.formats.borrow().len(), 1);
         layouts.layout("换行换行换行", face, 42., 3)?;
-        let wrapped = layouts.format(face, true)?;
+        let wrapped = layouts.format(&layouts.font(face), true)?;
         assert_ne!(first, wrapped);
         assert_eq!(layouts.0.formats.borrow().len(), 2);
         // SAFETY: Both cached formats belong to this apartment's DirectWrite factory.

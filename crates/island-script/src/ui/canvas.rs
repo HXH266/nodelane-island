@@ -3,16 +3,48 @@ use super::{
     tree::leaf,
 };
 use island_core::view::{
-    Canvas, CanvasBrush, CanvasGradient, CanvasOp, CanvasScroll, Color, GradientKind,
-    MAX_GRADIENT_STOPS, Rect, ViewKind,
+    Canvas, CanvasBrush, CanvasGradient, CanvasOp, CanvasScroll, Color, GradientKind, Rect,
+    ViewKind,
 };
-use mlua::{AnyUserData, Error, Function, Lua, Result, Table, UserData, UserDataMethods, Value};
-use std::{mem, num::NonZeroU16, sync::Arc};
+use mlua::{
+    AnyUserData, Error, Function, Lua, Result, Table, Thread, UserDataFields, UserDataMethods,
+    Value,
+};
+use std::{num::NonZeroU16, sync::Arc};
 
 #[derive(Default)]
 struct Graphics {
     ops: Vec<CanvasOp>,
-    depth: u8,
+    clips: Vec<(Rect, usize)>,
+    clip_owner: Option<Thread>,
+    pending: usize,
+}
+
+impl Graphics {
+    // LuaJIT 的 pcall 可挂起。裁剪结束前禁止其他协程插入指令，否则回滚会误删它们。
+    fn check_writer(&self) -> Result<()> {
+        if self.clip_owner.as_ref().is_some_and(|t| !t.is_running()) {
+            return Err(Error::runtime(
+                "another coroutine owns the open canvas clip",
+            ));
+        }
+        Ok(())
+    }
+
+    // 只打包当前交集内连续的指令，快照、偏好传输和 D2D 回放都只需一层裁剪。
+    fn flush(&mut self) {
+        if let Some(&(rect, _)) = self.clips.last()
+            && self.pending < self.ops.len()
+        {
+            if rect.width > 0. && rect.height > 0. {
+                let ops = self.ops.drain(self.pending..).collect();
+                self.ops.push(CanvasOp::Clip { rect, ops });
+            } else {
+                self.ops.truncate(self.pending);
+            }
+        }
+        self.pending = self.ops.len();
+    }
 }
 
 fn point(p: Table) -> Result<(f32, f32)> {
@@ -66,8 +98,8 @@ fn brush(opts: &Options) -> Result<CanvasBrush> {
 }
 
 fn gradient(lua: &Lua, kind: GradientKind, stops: Table) -> Result<AnyUserData> {
-    if !(2..=MAX_GRADIENT_STOPS).contains(&stops.raw_len()) {
-        return Err(Error::runtime("gradient requires 2–16 stops"));
+    if stops.raw_len() < 2 {
+        return Err(Error::runtime("gradient requires at least 2 stops"));
     }
     let mut previous = -1.;
     let stops = read_array(stops, |stop: Table| {
@@ -87,11 +119,64 @@ fn gradient(lua: &Lua, kind: GradientKind, stops: Table) -> Result<AnyUserData> 
     }))
 }
 
-impl UserData for Graphics {
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+pub(super) fn install(lua: &Lua, ui: &Table, generation: u64) -> Result<()> {
+    let begin = lua.create_function(
+        |lua, (g, x, y, w, h, _): (AnyUserData, Finite, Finite, Finite, Finite, Function)| {
+            let mut rect = bounds(x, y, w, h)?;
+            g.borrow_mut_scoped(|g: &mut Graphics| {
+                g.check_writer()?;
+                g.clip_owner.get_or_insert_with(|| lua.current_thread());
+                g.flush();
+                if let Some(&(parent, _)) = g.clips.last() {
+                    rect = rect.intersection(parent);
+                }
+                let depth = g.clips.len();
+                g.clips.push((rect, g.pending));
+                Ok(depth)
+            })?
+        },
+    )?;
+    let finish = lua.create_function(|_, (g, depth, ok): (AnyUserData, usize, bool)| {
+        g.borrow_mut_scoped(|g: &mut Graphics| {
+            g.check_writer()?;
+            let Some(&(_, start)) = g.clips.get(depth) else {
+                return Err(Error::runtime("clip scopes closed out of order"));
+            };
+            if ok && depth + 1 == g.clips.len() {
+                g.flush();
+            } else {
+                // 父回调失败时连同已完成的子裁剪一起撤销，保留进入前的指令。
+                g.pending = start;
+                g.ops.truncate(g.pending);
+            }
+            g.clips.truncate(depth);
+            if depth == 0 {
+                g.clip_owner = None;
+            }
+            Ok(())
+        })?
+    })?;
+    // 回调嵌套留在 Lua 栈上。每层只短暂进入 Rust，避免递归占用插件线程的原生栈。
+    let clip = lua
+        .load(
+            r#"
+        local begin, finish = ...
+        local pcall, error = pcall, error
+        return function(g, x, y, w, h, draw)
+            local depth = begin(g, x, y, w, h, draw)
+            local ok, err = pcall(draw, g)
+            finish(g, depth, ok)
+            if not ok then error(err, 0) end
+        end
+    "#,
+        )
+        .call::<Function>((begin, finish))?;
+    lua.register_userdata_type::<Graphics>(|methods| {
+        methods.add_field("clip", clip);
         methods.add_method_mut(
             "line",
             |_, g, (x1, y1, x2, y2, opts): (Finite, Finite, Finite, Finite, Options)| {
+                g.check_writer()?;
                 g.ops.push(CanvasOp::Line {
                     from: (x1.0, y1.0),
                     to: (x2.0, y2.0),
@@ -104,6 +189,7 @@ impl UserData for Graphics {
         methods.add_method_mut(
             "rect",
             |_, g, (x, y, w, h, opts): (Finite, Finite, Finite, Finite, Options)| {
+                g.check_writer()?;
                 let corner = opts.number("corner")?.unwrap_or_default();
                 if corner < 0. {
                     return Err(Error::runtime("corner must be nonnegative"));
@@ -118,6 +204,7 @@ impl UserData for Graphics {
         );
         for (name, fill) in [("path", false), ("fill", true)] {
             methods.add_method_mut(name, move |_, g, (points, opts): (Table, Options)| {
+                g.check_writer()?;
                 // 沿用旧点列的序列语义，忽略作者附在表上的元数据。
                 let mut vertices = Vec::with_capacity(points.raw_len());
                 for p in points.sequence_values::<Table>() {
@@ -136,6 +223,7 @@ impl UserData for Graphics {
         methods.add_method_mut(
             "arc",
             |_, g, (x, y, r, start, sweep, opts): (Finite, Finite, Finite, Value, Value, Options)| {
+                g.check_writer()?;
                 // 多圈起始角先取余，避免转 f32 时丢失圈内角度。
                 let start = number(start)? % 360.;
                 let sweep = number(sweep)?;
@@ -163,6 +251,7 @@ impl UserData for Graphics {
             },
         );
         methods.add_method_mut("bezier", |_, g, (points, opts): (Table, Options)| {
+            g.check_writer()?;
             if !matches!(points.raw_len(), 3 | 4) {
                 return Err(Error::runtime("bezier requires 3 or 4 points"));
             }
@@ -201,42 +290,11 @@ impl UserData for Graphics {
                 )
             },
         );
-        methods.add_function(
-            "clip",
-            |_,
-             (recorder, x, y, w, h, draw): (
-                AnyUserData,
-                Finite,
-                Finite,
-                Finite,
-                Finite,
-                Function,
-            )| {
-                let rect = bounds(x, y, w, h)?;
-                // 回调可在同一支画笔上继续嵌套；调用 Lua 期间不持有可变借用。
-                let parent = recorder.borrow_mut_scoped(|g: &mut Self| {
-                    if g.depth == 8 {
-                        return Err(Error::runtime("clip nesting exceeds 8"));
-                    }
-                    g.depth += 1;
-                    Ok(mem::take(&mut g.ops))
-                })??;
-                let result = draw.call::<()>(&recorder);
-                recorder.borrow_mut_scoped(|g: &mut Self| {
-                    g.depth -= 1;
-                    let ops = mem::replace(&mut g.ops, parent);
-                    // 即使插件用 pcall 捕获错误，也不保留失败作用域中的半幅画。
-                    if result.is_ok() && !ops.is_empty() && rect.width > 0. && rect.height > 0. {
-                        g.ops.push(CanvasOp::Clip {
-                            rect,
-                            ops: ops.into(),
-                        });
-                    }
-                })?;
-                result
-            },
-        );
-    }
+    })?;
+    ui.set(
+        "canvas",
+        lua.create_function(move |lua, args| canvas(lua, args, generation))?,
+    )
 }
 
 fn scroll(t: Table) -> Result<CanvasScroll> {
@@ -256,7 +314,7 @@ fn scroll(t: Table) -> Result<CanvasScroll> {
     })
 }
 
-pub(super) fn canvas(
+fn canvas(
     lua: &Lua,
     (w, h, draw, opts): (Finite, Finite, Function, Options),
     generation: u64,
@@ -268,7 +326,10 @@ pub(super) fn canvas(
     let instant = opts.instant_chart()?;
     let on_hover: Option<Function> = opts.get("on_hover")?;
     let mut g = Graphics::default();
-    lua.scope(|scope| draw.call::<()>(scope.create_userdata_ref_mut(&mut g)?))?;
+    lua.scope(|scope| draw.call::<()>(scope.create_any_userdata_ref_mut(&mut g)?))?;
+    if !g.clips.is_empty() {
+        return Err(Error::runtime("unfinished canvas clip"));
+    }
     let element = leaf(
         lua,
         &opts,

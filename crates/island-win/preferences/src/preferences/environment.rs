@@ -9,7 +9,7 @@ use island_core::{
     AutoHideDelay, DockPosition, IslandScale, MinimalThreshold, MonitorPolicy, ReducedMotionPolicy,
     prefs::{
         PluginHealth,
-        window::{AppUpdate, Open, UpdateStage},
+        window::{AppUpdate, Open, Snapshot, ThemeChoice, ThemeStatus, UpdateStage},
     },
     stage::WindowMode,
 };
@@ -26,6 +26,9 @@ mod home_icon {
     pub const SCALE: &[u8] = outline!("M4 20 20 4M14 4h6v6M4 14v6h6");
     pub const COMPACT: &[u8] = outline!("M2 12h7m-4-4 4 4-4 4m17-4h-7m4-4-4 4 4 4");
     pub const HOVER: &[u8] = outline!("M8 8l13 6-6 1-2 6ZM3 3l2 2m4-3v2M2 9h2m9-4 2-2");
+    pub const THEME: &[u8] = outline!(
+        "M12 3a9 9 0 1 0 0 18h1a2 2 0 0 0 0-4c-2 0-2-3 0-3h4q4 0 4-4c0-4-4-7-9-7ZM7 12h.1M10 8h.1M15 8h.1"
+    );
     pub const MOTION: &[u8] = outline!("M8 6h13M4 12h14M2 18h12");
     pub const HIDE: &[u8] = outline!("M6 17a5 5 0 0 1 1-10h10a5 5 0 0 1 1 10M9 17h1m4 0h1");
     pub const ACTIVITY: &[u8] = outline!("M2 12h5l3-8 4 16 3-8h5");
@@ -96,7 +99,32 @@ pub(super) fn monitor_options(
     options
 }
 
-fn policy<T: Copy + Eq + 'static, S: Into<SharedString>>(
+fn theme_options(snapshot: &Snapshot) -> Vec<(ThemeChoice, SharedString)> {
+    let mut options = vec![
+        (ThemeChoice::Auto, "自动（最后成功提交）".into()),
+        (ThemeChoice::Builtin, "内置主题".into()),
+    ];
+    for p in snapshot
+        .plugins
+        .iter()
+        .filter(|p| p.theme != ThemeStatus::Unavailable)
+    {
+        options.push((
+            ThemeChoice::Plugin(p.id.clone()),
+            format!("{} · {}", p.name, p.id).into(),
+        ));
+    }
+    // 停用或卸载后仍要显示保存的选择，避免把临时回退误认为用户改选了内置。
+    let choice = &snapshot.environment.theme;
+    if let ThemeChoice::Plugin(id) = choice
+        && options.iter().all(|(option, _)| option != choice)
+    {
+        options.push((choice.clone(), format!("{id}（暂不可用）").into()));
+    }
+    options
+}
+
+fn policy<T: Clone + Eq + 'static, S: Into<SharedString>>(
     label: &'static str,
     value: T,
     options: impl IntoIterator<Item = (T, S)>,
@@ -118,7 +146,7 @@ fn policy<T: Copy + Eq + 'static, S: Into<SharedString>>(
         names,
         selected,
         locked,
-        cx.processor(move |p, i: usize, _, cx| p.send(command(values[i]), cx)),
+        cx.processor(move |p, i: usize, _, cx| p.send(command(values[i].clone()), cx)),
     )
 }
 
@@ -881,6 +909,27 @@ impl Panel {
             cx,
         )
         .w(control::MONITOR_COMBO);
+        let theme = policy(
+            "主题",
+            env.theme.clone(),
+            theme_options(&self.snapshot),
+            Command::Theme,
+            locked,
+            cx,
+        )
+        .w(control::MONITOR_COMBO);
+        let theme_hint = match self
+            .snapshot
+            .plugins
+            .iter()
+            .find(|p| p.theme == ThemeStatus::Active)
+        {
+            Some(p) => format!("当前使用：{}", p.name),
+            None if matches!(env.theme, ThemeChoice::Plugin(_)) => {
+                "暂用内置主题。所选插件再次提交后自动恢复。".into()
+            }
+            None => "当前使用内置主题。插件提交主题后可在此选择。".into(),
+        };
         let motion = policy(
             "减少动画",
             env.reduced_motion,
@@ -930,6 +979,14 @@ impl Panel {
             .child(display);
 
         let behavior = group(c)
+            .child(home_setting(
+                c,
+                home_icon::THEME,
+                "主题",
+                Some(&theme_hint),
+                theme,
+            ))
+            .child(setting_divider(c))
             .child(switch(
                 home_icon::HOVER,
                 "悬停展开",

@@ -13,8 +13,12 @@ use island_core::{
     arbiter::Owner,
     hotkey::CommandTargets,
     layout::{Identity, NodeId},
-    prefs::{PreviewResponse, PreviewUnavailable},
+    prefs::{
+        PreviewResponse, PreviewUnavailable,
+        window::{ThemeChoice, ThemeStatus},
+    },
     stage::{Input, TextEdit},
+    theme::Theme,
     view::{EditorEvent, Key, Size, TextStyle, View, ViewKind, Width},
 };
 use std::{
@@ -775,12 +779,29 @@ struct Expansion {
     command: bool,
 }
 
+struct ThemeCandidate {
+    state: Arc<GenerationState>,
+    epoch: u64,
+    order: u64,
+    theme: Arc<Theme>,
+}
+
+impl ThemeCandidate {
+    fn current(&self) -> bool {
+        // 看门狗的撤销可能还在排队；切换选择也不能复用已超时的快照。
+        self.state.is_active() && self.state.theme_epoch() == Some(self.epoch)
+    }
+}
+
 #[derive(Default)]
 struct Outgoing {
     closed: bool,
     // 每个插件只保留最新的代次声明；全岛只有最后一次操作可请求展开。
     commands: VecDeque<Input>,
     position_owner: Option<u64>,
+    theme_choice: ThemeChoice,
+    theme_owner: Option<u64>,
+    themes: HashMap<u64, ThemeCandidate>,
     command_batch: Option<usize>,
     expansion: Option<Expansion>,
     // Only the lifecycle coordinator writes here. Policies and retirement must
@@ -797,6 +818,66 @@ struct Outgoing {
 }
 
 impl Outgoing {
+    fn accepts_theme(&self, plugin: &str) -> bool {
+        match &self.theme_choice {
+            ThemeChoice::Auto => true,
+            ThemeChoice::Builtin => false,
+            ThemeChoice::Plugin(id) => id.as_ref() == plugin,
+        }
+    }
+
+    fn apply_theme(&mut self, state: &Arc<GenerationState>, epoch: u64, theme: Arc<Theme>) {
+        let generation = state.handle;
+        let previous = self.themes.insert(
+            generation,
+            ThemeCandidate {
+                state: state.clone(),
+                epoch,
+                order: next_revision(),
+                theme,
+            },
+        );
+        let owner = self.theme_owner;
+        if self.accepts_theme(&state.plugin) {
+            self.publish_theme(Some(generation));
+        }
+        // 偏好窗口只需要候选列表和当前提供者，不随同一插件刷新材质。
+        if owner != self.theme_owner || previous.is_none_or(|p| p.epoch != epoch) {
+            state.diagnostics.changed();
+        }
+    }
+
+    fn withdraw_theme(&mut self, generation: u64, epoch: u64) -> bool {
+        // 看门狗异步投递，旧超时不能清掉同代回到消息泵后新提交的主题。
+        let hash_map::Entry::Occupied(entry) = self.themes.entry(generation) else {
+            return false;
+        };
+        if entry.get().epoch > epoch {
+            return false;
+        }
+        let candidate = entry.remove();
+        if self.theme_owner == Some(generation) {
+            // 当前提供者失效时恢复内置，旧候选只供用户主动切换。
+            self.publish_theme(None);
+        }
+        candidate.state.diagnostics.changed();
+        true
+    }
+
+    fn publish_theme(&mut self, owner: Option<u64>) {
+        self.theme_owner = owner;
+        let theme = owner.map(|g| self.themes[&g].theme.clone());
+        if let Some(slot) = self
+            .commands
+            .iter_mut()
+            .find(|i| matches!(i, Input::Theme(_)))
+        {
+            *slot = Input::Theme(theme);
+        } else {
+            self.commands.push_back(Input::Theme(theme));
+        }
+    }
+
     fn release_positions(&mut self, generation: u64) {
         if self.position_owner == Some(generation) {
             self.position_owner = None;
@@ -821,6 +902,7 @@ impl Outgoing {
     }
 
     fn discard_generation(&mut self, generation: u64, keep_host_alert: bool) {
+        self.withdraw_theme(generation, u64::MAX);
         self.release_positions(generation);
         self.expansion.take_if(|e| e.generation == generation);
         self.watchdog.retain(|b| b.generation != generation);
@@ -998,6 +1080,25 @@ impl Outbox {
         self.space.notify_all();
     }
 
+    pub(crate) fn select_theme(&self, choice: &ThemeChoice) {
+        let mut q = self.queue.lock().expect("outbox lock");
+        // 普通重扫不重新选主，保留自动模式撤销后恢复内置的语义。
+        if q.closed || q.theme_choice == *choice {
+            return;
+        }
+        q.theme_choice = choice.clone();
+        let owner = q
+            .themes
+            .values()
+            .filter(|c| q.accepts_theme(&c.state.plugin) && c.current())
+            .max_by_key(|c| c.order)
+            .map(|c| c.state.handle);
+        if owner != q.theme_owner {
+            q.publish_theme(owner);
+            signal(&self.ready);
+        }
+    }
+
     pub fn control(&self, input: Input) {
         let q = self.queue.lock().expect("outbox lock");
         let mut q = self
@@ -1106,6 +1207,81 @@ pub(crate) enum Retirement {
 }
 
 impl Sender {
+    pub(crate) fn theme_status(&self) -> ThemeStatus {
+        let Some(out) = self.out.upgrade() else {
+            return ThemeStatus::Unavailable;
+        };
+        let q = out.queue.lock().expect("outbox lock");
+        let generation = self.state.handle;
+        let candidate = q.themes.get(&generation);
+        if q.closed || !candidate.is_some_and(ThemeCandidate::current) {
+            ThemeStatus::Unavailable
+        } else if q.theme_owner == Some(generation) {
+            ThemeStatus::Active
+        } else {
+            ThemeStatus::Candidate
+        }
+    }
+
+    fn edit_theme(&self, edit: impl FnOnce(&mut Outgoing, u64) -> bool) -> bool {
+        let Some(out) = self.out.upgrade() else {
+            return false;
+        };
+        let mut q = out.queue.lock().expect("outbox lock");
+        let Some(epoch) = self.state.theme_epoch() else {
+            return false;
+        };
+        if !self.commands
+            || q.closed
+            || self.retired.load(Ordering::Acquire)
+            || self.state.abandoned.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let empty = q.is_empty();
+        let accepted = edit(&mut q, epoch);
+        if empty && !q.is_empty() {
+            signal(&out.ready);
+        }
+        accepted
+    }
+
+    pub(crate) fn theme(&self, theme: Option<Arc<Theme>>) -> bool {
+        self.edit_theme(|q, epoch| {
+            if let Some(theme) = theme {
+                q.apply_theme(&self.state, epoch, theme);
+                return true;
+            }
+            // 自动模式沿用原契约：被其他插件替换后，reset 不再拥有撤销权。
+            let generation = self.state.handle;
+            if q.theme_choice == ThemeChoice::Auto && q.theme_owner != Some(generation) {
+                return false;
+            }
+            q.withdraw_theme(generation, epoch)
+        })
+    }
+
+    pub(crate) fn theme_uniforms(&self, uniforms: Arc<[[f32; 4]]>) -> bool {
+        self.edit_theme(|q, epoch| {
+            let generation = self.state.handle;
+            let Some(candidate) = q.themes.get_mut(&generation) else {
+                return false;
+            };
+            if candidate.epoch != epoch || candidate.theme.uniforms.len() != uniforms.len() {
+                return false;
+            }
+            if candidate.theme.uniforms == uniforms {
+                return true;
+            }
+            // 保留同一次 apply 的着色器和提交顺序；已送达的快照保持不可变。
+            Arc::make_mut(&mut candidate.theme).uniforms = uniforms;
+            if q.theme_owner == Some(generation) {
+                q.publish_theme(Some(generation));
+            }
+            true
+        })
+    }
+
     pub(crate) fn claim_positions(&self) -> bool {
         let Some(out) = self.out.upgrade() else {
             return false;
@@ -1270,6 +1446,7 @@ impl Sender {
         let empty = q.is_empty();
         // 卡死代次不能让临时位置永久占用，也不能在恢复后重新提交旧目标。
         q.release_positions(handle);
+        q.withdraw_theme(handle, episodes.end - 1);
         if let Some(banners) = q.watchdog.iter_mut().find(|b| b.generation == handle) {
             debug_assert_eq!(banners.episodes.end, episodes.start);
             banners.episodes.end = episodes.end;
@@ -1400,6 +1577,9 @@ impl Sender {
         );
         self.state.diagnostics.changed();
         q.discard_generation(self.state.handle, false);
+        if !q.is_empty() {
+            signal(&out.ready);
+        }
         out.consumed(&q);
     }
 
@@ -1466,6 +1646,104 @@ impl Sender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn theme_sender(
+        out: &Arc<Outbox>,
+        watchdog: &Arc<crate::watchdog::Watchdog>,
+        id: &str,
+    ) -> Sender {
+        let state = GenerationState::register(
+            id,
+            Default::default(),
+            watchdog,
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+        )
+        .unwrap();
+        let mut sender = out.sender(state);
+        sender.commands = true;
+        watchdog.register(sender.clone());
+        sender
+    }
+
+    #[test]
+    fn watchdog_cannot_revoke_a_theme_published_after_recovery() {
+        let watchdog = crate::watchdog::Watchdog::start().unwrap();
+        let out = Arc::new(Outbox::new().unwrap());
+        let sender = theme_sender(&out, &watchdog, "recovered");
+        let mut q = out.queue.lock().unwrap();
+        q.apply_theme(&sender.state, 0, Default::default());
+        q.apply_theme(&sender.state, 1, Default::default());
+        assert!(!q.withdraw_theme(sender.state.handle, 0));
+        assert!(matches!(q.next_input(), Some(Input::Theme(Some(_)))));
+        assert!(q.is_empty());
+        drop(q);
+        // 模拟消息泵和快照的超时序号不一致，不能把参数接到别的提交上。
+        assert!(!sender.theme_uniforms(Arc::default()));
+        sender.retire();
+        let mut q = out.queue.lock().unwrap();
+        assert!(matches!(q.next_input(), Some(Input::Theme(None))));
+        assert!(q.themes.is_empty());
+        watchdog.close();
+    }
+
+    #[test]
+    fn uniforms_follow_the_candidate_without_changing_provider_or_apply_order() {
+        let watchdog = crate::watchdog::Watchdog::start().unwrap();
+        let out = Arc::new(Outbox::new().unwrap());
+        let a = theme_sender(&out, &watchdog, "a");
+        let b = theme_sender(&out, &watchdog, "b");
+        let next = || out.queue.lock().unwrap().next_input();
+        let rows = |value: f32| Arc::<[[f32; 4]]>::from([[value; 4]]);
+        let original = Arc::new(Theme {
+            shader: Some([1, 2, 3].into()),
+            radius: Some(7.),
+            uniforms: rows(1.),
+            ..Default::default()
+        });
+        assert!(!a.theme_uniforms(rows(2.)));
+        assert!(a.theme(Some(original.clone())));
+        let other = Arc::new(Theme::default());
+        assert!(b.theme(Some(other.clone())));
+        assert!(matches!(next(), Some(Input::Theme(Some(t))) if Arc::ptr_eq(&t, &other)));
+        assert!(!a.theme(None));
+        assert!(a.theme_uniforms(rows(2.)));
+        assert!(!a.theme_uniforms(Arc::default()));
+        assert!(next().is_none());
+        assert_eq!(a.theme_status(), ThemeStatus::Candidate);
+        out.select_theme(&ThemeChoice::Plugin("a".into()));
+        let Some(Input::Theme(Some(selected))) = next() else {
+            panic!()
+        };
+        assert_eq!(selected.uniforms, rows(2.));
+        assert_eq!(original.uniforms, rows(1.));
+        assert!(a.theme_uniforms(rows(3.)));
+        assert!(a.theme_uniforms(rows(4.)));
+        let Some(Input::Theme(Some(updated))) = next() else {
+            panic!()
+        };
+        assert!(updated.same_program(&original));
+        assert_eq!(updated.radius, original.radius);
+        assert_eq!(updated.uniforms, rows(4.));
+        assert_eq!(selected.uniforms, rows(2.));
+        assert!(a.theme_uniforms(rows(4.)));
+        assert!(next().is_none());
+        out.select_theme(&ThemeChoice::Auto);
+        assert!(matches!(next(), Some(Input::Theme(Some(t))) if Arc::ptr_eq(&t, &other)));
+        assert!(b.theme(None));
+        out.select_theme(&ThemeChoice::Auto);
+        assert!(matches!(next(), Some(Input::Theme(None))));
+        assert!(!b.theme_uniforms(Arc::default()));
+        out.select_theme(&ThemeChoice::Builtin);
+        assert!(a.theme(None));
+        assert!(!a.theme_uniforms(rows(5.)));
+        assert!(next().is_none());
+        a.retire();
+        b.retire();
+        assert!(!a.theme(Some(original)));
+        watchdog.close();
+    }
 
     #[test]
     fn reusing_a_dismissed_alert_preserves_the_boundary_and_latest_snapshot() {

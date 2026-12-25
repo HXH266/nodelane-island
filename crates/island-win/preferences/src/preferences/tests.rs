@@ -1757,7 +1757,7 @@ fn shortcut_commands() {
 fn environment() {
     use super::panel::Page;
     use island_core::DockPosition::*;
-    use island_core::prefs::window::{AppUpdate, UpdateStage};
+    use island_core::prefs::window::{AppUpdate, ThemeChoice, UpdateStage};
     use island_core::stage::WindowMode;
 
     let (prefs, rx) = window(Target::Home);
@@ -1848,11 +1848,17 @@ fn environment() {
     }
     keypress(&prefs, "enter");
     assert!(matches!(next(), Ok(Command::MinimalThreshold(t)) if t.percent() == Some(30)));
-    click(&prefs, 1030., 577.);
+    click(&prefs, 950., 577.);
+    shot(&prefs, "environment-themes");
+    keypress(&prefs, "down");
+    keypress(&prefs, "down");
+    keypress(&prefs, "enter");
+    assert!(matches!(next(), Ok(Command::Theme(ThemeChoice::Plugin(id))) if &*id == "clock"));
+    click(&prefs, 1030., 642.);
     assert!(matches!(next(), Ok(Command::ExpandOnHover(true))));
     shot(&prefs, "environment-hover");
     drive(&prefs, |p, _, cx| {
-        p.scroll.set_offset(point(px(0.), px(-368.)));
+        p.scroll.set_offset(point(px(0.), px(-433.)));
         cx.notify();
     });
     settle(&prefs);
@@ -1871,7 +1877,8 @@ fn environment() {
         );
     }
     drive(&prefs, |p, _, cx| {
-        p.scroll.set_offset(point(px(0.), px(-433.)));
+        // 自动隐藏展开后再滚过一行，让全屏与最大化开关回到原点击位置。
+        p.scroll.set_offset(point(px(0.), px(-498.)));
         cx.notify();
     });
     settle(&prefs);

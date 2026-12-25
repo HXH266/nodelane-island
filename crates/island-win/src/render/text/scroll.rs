@@ -25,19 +25,12 @@ impl Document {
 
     // 换行、光标命中和实际绘制必须使用同一字族；不污染共用的系统字体缓存。
     fn shape(&self, layouts: &TextLayouts, text: &str, lines: usize) -> Result<IDWriteTextLayout1> {
-        let face = Face::Text(self.style.role, self.style.size);
-        let layout = layouts.shape(text, face, self.width, lines, None)?;
-        if let Some(font) = &self.style.font
-            && !text.is_empty()
-        {
-            let range = DWRITE_TEXT_RANGE {
-                startPosition: 0,
-                length: text.encode_utf16().count() as u32,
-            };
-            // SAFETY: 布局复制字族名称，范围为本行完整的 UTF-16 文本。
-            unsafe { layout.SetFontFamilyName(&HSTRING::from(font.as_ref()), range)? };
-        }
-        Ok(layout)
+        let font = Font {
+            family: self.style.font.clone(),
+            metrics: self.style.metrics(),
+            icon: false,
+        };
+        layouts.shape(text, &font, self.width, lines, None)
     }
 }
 
@@ -223,8 +216,9 @@ impl TextLayouts {
         let doc = docs.iter_mut().find(|d| d.owns(run)).ok_or(E_UNEXPECTED)?;
         doc.content = Arc::downgrade(&run.content);
         doc.rows.retain(|(i, _)| range.contains(i));
-        for i in range {
-            if doc.measured.get(i) == Some(&true)
+        // 字号很小时视口可容纳远多于文档的行数，只遍历已有索引。
+        for i in range.start..range.end.min(doc.measured.len()) {
+            if doc.measured[i]
                 && let Err(at) = doc.rows.binary_search_by_key(&i, |row| row.0)
             {
                 let text = row_text(run, i)?;
@@ -290,6 +284,94 @@ mod tests {
     }
 
     #[test]
+    fn themed_digits_and_retiring_scroll_rows_share_metrics() -> Result<()> {
+        use island_core::theme::{Theme, Typography};
+
+        let _apartment = Apartment::init()?;
+        let layouts = TextLayouts::new()?;
+        let role = TextStyle::Metric;
+        let theme = Theme {
+            font: Some("Segoe UI".into()),
+            font_scale: Some(1.25),
+            typography: HashMap::from([
+                (
+                    role,
+                    Typography {
+                        font: Some("Consolas".into()),
+                        font_size: Some(16.),
+                        font_weight: Some(700),
+                        line_height: Some(24.),
+                        tracking: Some(0.05),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    STYLE,
+                    Typography {
+                        font: Some("Island missing family 9271".into()),
+                        ..Default::default()
+                    },
+                ),
+            ])
+            .into(),
+            ..Default::default()
+        };
+        layouts.set_theme(Some(&Arc::new(theme)));
+        assert_eq!(
+            layouts.font(Face::text(STYLE)).family.as_deref(),
+            Some("Segoe UI")
+        );
+        let handoff = layouts.font(Face::Text(role, Some(10.))).metrics;
+        assert_eq!((handoff.size, handoff.line_height), (10., 15.));
+        let content: Arc<str> = "08:19".into();
+        let (layout, size) = layouts.layout(&content, Face::text(role), 200., 1)?;
+        assert_eq!(layouts.measure(&content, role, 200., 1), size);
+        assert_eq!(size.height, 30.);
+        let cells = layouts.measure_cells(&content, role, 200.).unwrap();
+        assert!((cells.iter().map(|c| c.1).sum::<f32>() - size.width).abs() < 0.01);
+        let mut regular = layouts.font(Face::text(role));
+        regular.metrics.weight = 400;
+        let regular = layouts.shape(&content, &regular, 200., 1, None)?;
+        let mut style = ScrollStyle::from(role);
+        style.apply_theme(&layouts.theme().unwrap());
+        let run = ScrollRun {
+            lines: layouts.scroll_lines(&content, &style, 200.),
+            content,
+            style,
+            editor: None,
+            color: None,
+        };
+        // 清空当前主题后才补排旧文档，验证它不依赖当前主题的格式缓存。
+        layouts.set_theme(None);
+        layouts.wrap_scroll(&run, 0..1)?;
+        layouts.cache_scroll(&run, 0..1)?;
+        let rows = layouts.scroll_rows(&run)?;
+        for line in [&layout, &rows[0].1] {
+            let mut family = [0; 32];
+            let mut weight = DWRITE_FONT_WEIGHT::default();
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            let (mut leading, mut trailing, mut em) = (0., 0., 0.);
+            // SAFETY: 排版包含首字符；字族缓冲含结尾 NUL，其他输出均为独立局部变量。
+            unsafe {
+                line.GetFontFamilyName(0, &mut family, None)?;
+                line.GetFontWeight(0, &mut weight, None)?;
+                line.GetFontSize(0, &mut em, None)?;
+                line.GetCharacterSpacing(0, &mut leading, &mut trailing, &mut 0., None)?;
+                line.GetMetrics(&mut metrics)?;
+                // Consolas 粗体与常规体等宽，比较实际字形边界才能发现只改了字重属性的情况。
+                assert_ne!(line.GetOverhangMetrics()?, regular.GetOverhangMetrics()?);
+            }
+            assert_eq!(String::from_utf16_lossy(&family[..8]), "Consolas");
+            assert_eq!((weight.0, em, leading + trailing), (700, 20., 1.));
+            assert_eq!(
+                (metrics.width, metrics.height),
+                (size.width, run.style.line_height())
+            );
+        }
+        layouts.check()
+    }
+
+    #[test]
     fn editor_caret_counts_crlf_and_surrogates_but_not_soft_breaks() -> Result<()> {
         let _apartment = Apartment::init()?;
         let layouts = TextLayouts::new()?;
@@ -332,7 +414,8 @@ mod tests {
                 }
                 first += 22;
             }
-            let reference = layouts.shape(&text, Face::text(STYLE), width, text.len() + 1, None)?;
+            let font = layouts.font(Face::text(STYLE));
+            let reference = layouts.shape(&text, &font, width, text.len() + 1, None)?;
             let mut rows = vec![DWRITE_LINE_METRICS::default(); run.lines.len()];
             let mut count = 0;
             // SAFETY: 同文整段排版与分块结果逐行对照，缓冲长度与预期行数相等。

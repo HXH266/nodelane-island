@@ -28,6 +28,71 @@ fn jump(h: &mut Host, at: Duration) -> bool {
     h.stage.advance(0., at)
 }
 
+fn static_shader() -> Input {
+    Input::Theme(Some(
+        island_core::theme::Theme {
+            shader: Some(vec![1].into()),
+            ..Default::default()
+        }
+        .into(),
+    ))
+}
+
+#[test]
+fn shader_fallback_and_recovery_recheck_cycles_behind_an_expansion() {
+    for background in [false, true] {
+        let mut h = Host::new(false);
+        h.input(static_shader());
+        h.upsert(snapshot("front", 1));
+        h.input(restore(id("busy"), Placement::clamped(0.5, 0.12)));
+        let mut busy = snapshot("busy", 1);
+        if background {
+            busy.views.background = Some(progress::scrolling(false, 1200));
+        } else {
+            busy.views.compact_leading = Some(View::spinner(None, None));
+        }
+        h.upsert(busy);
+        h.ticks(180);
+        h.input(Input::OpenActivity(id("front"), false));
+        h.ticks(180);
+        assert!(h.tick());
+
+        h.stage.set_theme_shader_active(false);
+        assert!(h.stage.is_settled());
+        assert_eq!(h.stage.next_deadline(), None);
+        assert_eq!(h.ticks(144), 0);
+        h.stage.set_theme_shader_active(true);
+        assert!(!h.stage.is_settled());
+        assert_eq!(h.ticks(144), 144);
+    }
+}
+
+#[test]
+fn only_an_active_shader_wakes_once_for_hover_on_blank_expanded_space() {
+    for shader in [None, Some(false), Some(true)] {
+        let mut h = Host::new(false);
+        if shader.is_some() {
+            h.input(static_shader());
+        }
+        h.upsert(snapshot("card", 1));
+        h.input(Input::OpenActivity(id("card"), false));
+        h.ticks(180);
+        if let Some(active) = shader {
+            h.stage.set_theme_shader_active(active);
+        }
+        h.input(Input::Move(h.blob(&CARD).contour.center));
+        let due = h.now + Duration::from_millis(80);
+        let active = shader == Some(true);
+        assert_eq!(h.stage.next_deadline(), active.then_some(due));
+        assert!(!jump(&mut h, due - Duration::from_millis(1)));
+        assert!(!h.stage.theme_motion(CARD).hovered);
+        assert_eq!(jump(&mut h, due), active);
+        assert!(h.stage.theme_motion(CARD).hovered);
+        assert_eq!(h.stage.next_deadline(), None);
+        assert_eq!(h.ticks(144), 0);
+    }
+}
+
 #[test]
 fn autonomous_text_waits_without_frames_resumes_and_only_restarts_on_change() {
     let mut h = Host::new(false);
@@ -399,6 +464,19 @@ fn transparent_or_identical_ink_never_requests_a_frame() {
     h.ticks(180);
     assert_eq!(h.ticks(144), 0);
     assert_eq!(h.stage.next_deadline(), None);
+    // 透明前景被主题点亮后要重新采样绑定；撤销后不留下一次性唤醒。
+    h.input(Input::Theme(Some(
+        island_core::theme::Theme {
+            colors: std::sync::Arc::new([(Color::rgba(0), Color::rgb(0xff0000))].into()),
+            ..Default::default()
+        }
+        .into(),
+    )));
+    h.ticks(144);
+    assert!(h.stage.next_deadline().is_some());
+    h.input(Input::Theme(None));
+    h.ticks(144);
+    assert!(h.stage.is_settled() && h.stage.next_deadline().is_none());
 }
 
 #[test]
@@ -432,6 +510,18 @@ fn fully_transparent_spans_do_not_run_the_loop() {
     h.ticks(180);
     assert_eq!(h.ticks(144), 0);
     assert_eq!(h.stage.next_deadline(), None);
+    h.input(Input::Theme(Some(
+        island_core::theme::Theme {
+            colors: std::sync::Arc::new([(Color::rgba(0), Color::TEXT_PRIMARY)].into()),
+            ..Default::default()
+        }
+        .into(),
+    )));
+    h.ticks(180);
+    assert_eq!(h.ticks(30), 30);
+    h.input(Input::Theme(None));
+    h.ticks(180);
+    assert_eq!(h.ticks(30), 0);
 }
 
 #[test]

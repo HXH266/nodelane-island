@@ -226,6 +226,58 @@ fn custom_threshold_shrinks_only_as_many_low_priority_segments_as_needed() {
 }
 
 #[test]
+fn horizontal_reserves_are_independent_and_zero_keeps_only_work_area_margins() {
+    use island_core::theme::Theme;
+    let mut h = Host::new(380.);
+    h.input(Input::Restore(DetachedGroup {
+        members: vec![id(1), id(2), id(3)],
+        placement: Placement::clamped(0.5, 0.6),
+    }));
+    for rank in 1..=6 {
+        h.publish(rank, 100.);
+    }
+    h.settle();
+    let parked = BlobId::Anchor(h.stage.anchor_for(&id(1)).unwrap());
+    assert_ne!(parked, DOCK);
+    let widths = |h: &Host| {
+        [DOCK, parked].map(|id| {
+            h.stage
+                .frame()
+                .blobs
+                .iter()
+                .find(|b| b.id == id)
+                .unwrap()
+                .contour
+                .rect()
+                .width
+        })
+    };
+    let defaults = widths(&h);
+    assert_eq!(defaults, [274., 274.]);
+    for (dock, detached, expected) in [
+        (0., 106., [364., 274.]),
+        (106., 0., [274., 364.]),
+        (0., 0., [364., 364.]),
+    ] {
+        let mut theme = Theme::default();
+        theme.layout.capsule.dock_reserve = Some(dock);
+        theme.layout.capsule.detached_reserve = Some(detached);
+        h.input(Input::Theme(Some(theme.into())));
+        h.settle();
+        assert_eq!(widths(&h), expected);
+    }
+    h.input(Input::MinimalThreshold(
+        MinimalThreshold::fixed(75).unwrap(),
+    ));
+    h.settle();
+    assert_eq!(widths(&h), [274., 274.]);
+    h.input(Input::MinimalThreshold(MinimalThreshold::default()));
+    h.input(Input::Theme(None));
+    h.settle();
+    assert_eq!(widths(&h), defaults);
+}
+
+#[test]
 fn detached_threshold_uses_local_work_area_and_skips_missing_minimal() {
     use SegmentKind::{Compact, Minimal};
     let mut h = Host::new(1920.);

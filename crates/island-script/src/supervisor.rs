@@ -581,6 +581,8 @@ impl Coordinator {
             self.unload(&id, &mut batch);
             self.host.forget(&id);
         }
+        // 首次启动先安装选择，避免未选中的插件抢在指定提供者之前上屏。
+        self.host.out.select_theme(&found.theme);
         self.host.router.diagnostics.scanned(&mut found);
         self.host
             .notifications

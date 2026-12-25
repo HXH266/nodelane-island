@@ -1,10 +1,5 @@
 use super::*;
-use crate::{
-    geometry::Contour,
-    scene::FocusRing,
-    spring::{Limits, Spring},
-    view::Button,
-};
+use crate::{geometry::Contour, scene::FocusRing, spring::Spring, view::Button};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavigationKey {
@@ -30,15 +25,15 @@ pub(super) struct Navigation {
 }
 
 impl Navigation {
-    pub(super) fn advance(&mut self, dt: f32, reduced: bool) {
-        self.opacity.advance(
+    pub(super) fn advance(&mut self, dt: f32, style: &Motion<'_>) {
+        self.opacity.advance_scaled(
             dt,
-            if reduced {
-                Preset::REDUCED_MICRO
+            if style.reduced {
+                style.springs.reduced_micro
             } else {
-                Preset::FOCUS
+                style.springs.focus
             },
-            Limits::NORMALIZED,
+            style.normalized,
         );
     }
 
@@ -81,17 +76,34 @@ impl<M: TextMeasurer> Stage<M> {
             return None;
         }
         let (target, outline_of) = self.focus_contour(&nav.focus, true)?;
-        let width = 2.;
-        let centerline = 2. + width * 0.5;
+        let theme = self.theme.as_deref();
+        let style = crate::theme::controls::Controls::get(theme).focus;
+        let monitor = self.monitor_at(target.center).1.monitor;
+        // 超出整屏的部分不可见。先按屏幕尺寸求等价描边，避免极大参数使轮廓坐标溢出。
+        let span = monitor.width + monitor.height;
+        let width = style.width.unwrap_or(2.).min(span);
+        let offset = style.offset.unwrap_or(2.);
+        if offset > span {
+            return None;
+        }
+        let centerline = offset + width * 0.5;
         Some(FocusRing {
+            monitor,
+            taskbar_slot: self
+                .body(&outline_of.unwrap_or(nav.focus.blob))?
+                .taskbar_slot,
             contour: Contour::new(
                 target.rect().outset(centerline),
                 target.blob.radius + centerline,
                 target.blob.exponent,
             ),
             outline_of,
+            color: style
+                .color
+                .unwrap_or(crate::view::Color::TEXT_PRIMARY)
+                .themed(theme),
             width,
-            opacity: nav.opacity.value,
+            opacity: nav.opacity.value.clamp(0., 1.),
         })
     }
 

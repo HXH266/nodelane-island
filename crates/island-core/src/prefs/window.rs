@@ -70,6 +70,7 @@ pub struct Plugin {
     /// 选中插件到收到首个会话快照之间，也能区分已注册动态页和纯静态插件。
     pub dynamic_preferences: bool,
     pub preview: bool,
+    pub theme: ThemeStatus,
     pub settings_revision: u64,
     pub log: String,
 }
@@ -236,6 +237,23 @@ impl Shortcut {
     }
 }
 
+/// 选择随配置保留；主题快照只在提供者的当前代次有效。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ThemeChoice {
+    #[default]
+    Auto,
+    Builtin,
+    Plugin(Arc<str>),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemeStatus {
+    #[default]
+    Unavailable,
+    Candidate,
+    Active,
+}
+
 #[derive(Clone)]
 pub struct Environment {
     pub alert_sound: AlertSound,
@@ -243,6 +261,7 @@ pub struct Environment {
     pub local_sounds: Arc<[(String, String)]>,
     pub monitor_policy: MonitorPolicy,
     pub monitors: Arc<[MonitorInfo]>,
+    pub theme: ThemeChoice,
     pub dock_position: DockPosition,
     pub scale: IslandScale,
     pub minimal_threshold: MinimalThreshold,
@@ -271,6 +290,7 @@ impl Default for Environment {
             local_sounds: Arc::default(),
             monitor_policy: MonitorPolicy::default(),
             monitors: Arc::default(),
+            theme: ThemeChoice::default(),
             dock_position: DockPosition::default(),
             scale: IslandScale::default(),
             minimal_threshold: MinimalThreshold::default(),
@@ -410,6 +430,7 @@ pub enum Command {
     },
     Undo(u64),
     Monitor(MonitorPolicy),
+    Theme(ThemeChoice),
     DockPosition(DockPosition),
     Scale(IslandScale),
     MinimalThreshold(MinimalThreshold),

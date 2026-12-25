@@ -1,14 +1,14 @@
 use super::*;
 
 impl<M: TextMeasurer> Stage<M> {
-    /// 占位只跟随已提交的位置，不能在拖动预览时重排系统按钮。
+    /// 临时定位快照只使用已提交的停靠位置，忽略拖动预览。
     pub fn committed_dock_position(&self) -> DockPosition {
         self.dock_drag
             .as_ref()
             .map_or(self.dock_position, |d| d.original)
     }
 
-    fn taskbar(&self, v: Viewport) -> Option<&Taskbar> {
+    pub(super) fn taskbar(&self, v: Viewport) -> Option<&Taskbar> {
         self.taskbars.iter().find(|bar| {
             let r = bar.bounds;
             let center = r.midpoint();
@@ -26,9 +26,11 @@ impl<M: TextMeasurer> Stage<M> {
     ) -> Option<DockPosition> {
         // 已测到的矮任务栏也记侧别。UIA 尚未返回时只认足高的保留带，避免误吸到自动隐藏边缘。
         let top = v.work.bottom();
+        let bottom = v.monitor.bottom();
         if p.y < top
             || !v.monitor.contains(p.x, p.y)
-            || v.monitor.bottom() - top < Taskbar::MIN_HEIGHT && self.taskbar(v).is_none()
+            || bottom - top + rounding_error(top, bottom) < self.taskbar_minimum().height
+                && self.taskbar(v).is_none()
         {
             return None;
         }
@@ -40,16 +42,25 @@ impl<M: TextMeasurer> Stage<M> {
         })
     }
 
+    /// 实测空隙须容纳主题的常规 Compact 最小尺寸和左右留白。
+    pub(super) fn taskbar_minimum(&self) -> Size {
+        let size = self.metrics().minimum();
+        Size::new(size.width + 2. * crate::TOP_MARGIN, size.height)
+    }
+
     pub fn taskbar_slot(&self) -> Option<Rect> {
         if !self.dock_position.taskbar() {
             return None;
         }
         self.taskbar(self.anchor_viewport(Anchor::Dock))?
-            .slot(self.dock_position)
+            .slot(self.dock_position, self.taskbar_minimum())
     }
 
     pub fn watches_taskbar(&self) -> bool {
-        self.dragging_blob() || self.dock_position.taskbar() || self.has_taskbar_groups()
+        self.dragging_blob()
+            || self.dock_position.taskbar()
+            || self.has_taskbar_groups()
+            || self.frame.blobs.iter().any(|b| b.taskbar_slot.is_some())
     }
 
     pub(super) fn taskbar_preview(&self) -> Option<(GroupId, Placement)> {
@@ -85,6 +96,10 @@ impl<M: TextMeasurer> Stage<M> {
         if dock_changed {
             // 托盘变宽、按钮增多时必须在本帧避开新控件，不能带着旧宽度弹过去。
             self.snap_to_viewport(Some(Anchor::Dock));
+        } else if self.bodies.iter().any(|b| {
+            b.taskbar_slot.is_some() && (b.presence == Presence::Retiring || self.concealed())
+        }) {
+            self.rebuild_frame(0.);
         }
     }
 
@@ -160,14 +175,30 @@ impl<M: TextMeasurer> Stage<M> {
         self.dock_position.in_slot(slot, size)
     }
 
-    // Idle 和隐藏时仍按同一侧对齐保底吸附区。
-    fn idle_zone(&self) -> Rect {
+    // Idle 和隐藏时仍按同一侧对齐保底吸附区。放大的 Idle 也要避让邻组。
+    pub(super) fn idle_zone_size(&self) -> Size {
+        let c = self.metrics();
+        let size = c.minimum();
+        let width = size.width.max(c.idle_width);
+        let height = size.height.max(c.idle_height);
         let size = if self.dock_position.edge().vertical() {
-            Size::new(MIN_COMPACT.height, MIN_COMPACT.width)
+            Size::new(height, width)
         } else {
-            MIN_COMPACT
+            Size::new(width, height)
         };
-        self.dock_rect(size).outset(DROP_MARGIN)
+        let bounds = self.taskbar_slot().unwrap_or_else(|| {
+            self.anchor_viewport(Anchor::Dock)
+                .work
+                .outset(-crate::TOP_MARGIN)
+        });
+        Size::new(
+            size.width.min(bounds.width.max(1.)),
+            size.height.min(bounds.height.max(1.)),
+        )
+    }
+
+    fn idle_zone(&self) -> Rect {
+        self.dock_rect(self.idle_zone_size()).outset(DROP_MARGIN)
     }
 
     // 方向属于每条胶囊；同一屏可以同时存在横排 Dock 和竖排脱离 Blob。
@@ -182,15 +213,15 @@ impl<M: TextMeasurer> Stage<M> {
         }
     }
 
-    pub(super) fn vertical(&self, anchor: Anchor) -> bool {
+    pub fn vertical(&self, anchor: Anchor) -> bool {
         self.edge(anchor).is_some_and(DockEdge::vertical)
     }
 
-    pub(super) fn monitor_at(&self, p: Point) -> (Option<u32>, Viewport) {
-        self.monitors
-            .iter()
-            .find(|(_, v)| v.monitor.contains(p.x, p.y))
-            .map_or((None, self.viewport), |&(id, v)| (Some(id), v))
+    pub fn monitor_at(&self, p: Point) -> (Option<u32>, Viewport) {
+        Viewport::nearest_x(&self.monitors, p.x, |s| s.1)
+            .map_or((None, self.viewport), |&(id, v)| {
+                (v.monitor.contains(p.x, p.y).then_some(id), v)
+            })
     }
 
     pub(super) fn anchor_viewport(&self, anchor: Anchor) -> Viewport {
@@ -484,6 +515,28 @@ impl<M: TextMeasurer> Stage<M> {
             .collect()
     }
 
+    // 拖动预览可以随屏幕裁小，工作区停放必须容得下主题要求的厚度和主轴下限。
+    pub(super) fn parking_size(
+        &mut self,
+        segments: &[SegmentPlan],
+        size: Size,
+        edge: Option<DockEdge>,
+    ) -> Size {
+        let c = self.metrics();
+        if edge.is_some_and(DockEdge::vertical) {
+            return Size::new(c.compact_height, size.height.max(c.vertical_min_height));
+        }
+        // 仅窄屏单项需要重测；fit 或空槽可能比常规 Compact 的下限更窄。
+        if let [segment] = segments
+            && let Form::Compact(CompactKind::Single, limit) = segment.form
+            && f32::from_bits(limit) < c.minimum().width
+        {
+            let form = Form::compact(CompactKind::Single, c.minimum().width);
+            return self.layout(&segment.owner, form, None).size;
+        }
+        Size::new(size.width, c.compact_height)
+    }
+
     fn layout_parks(&mut self, zone: Rect, peeks: &BTreeMap<GroupId, Owner>) {
         // 原屏原侧预览保留顺位，换侧或新拖入的胶囊排到已停放的分组之后。
         let mut preview = self.taskbar_preview();
@@ -511,7 +564,7 @@ impl<M: TextMeasurer> Stage<M> {
             let anchor = Anchor::Detached(key);
             let viewport = self.anchor_viewport(anchor);
             let slot = placement.taskbar_side().and_then(|side| {
-                let r = self.taskbar(viewport)?.slot(side)?;
+                let r = self.taskbar(viewport)?.slot(side, self.taskbar_minimum())?;
                 (Some(r) != dock_slot && !self.parks.values().any(|p| p.slot == Some((side, r))))
                     .then_some((side, r))
             });
@@ -524,7 +577,10 @@ impl<M: TextMeasurer> Stage<M> {
                 .into_iter()
                 .chain(park.members.iter().cloned().map(Owner::Activity))
                 .collect();
-            let (_, size) = self.capsule(anchor, owners, None);
+            let (segments, mut size) = self.capsule(anchor, owners, None);
+            if slot.is_none() {
+                size = self.parking_size(&segments, size, placement.edge);
+            }
             let park = self.parks.get_mut(&key).expect("已登记停放分组");
             if let Some((side, r)) = slot {
                 park.center = side.in_slot(r, size).midpoint();

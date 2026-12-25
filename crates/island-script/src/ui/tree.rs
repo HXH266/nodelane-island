@@ -64,6 +64,21 @@ fn view_arg(value: &AnyUserData) -> Result<mlua::UserDataRef<Element>> {
     }
 }
 
+pub(crate) fn theme_canvas(value: &AnyUserData) -> Result<island_core::view::Canvas> {
+    // 只借用录制结果，主题表面不参与 View 回调路由，也不启动独立滚动时钟。
+    if let Kind::Built(ViewKind::Canvas(c)) = &view_arg(value)?.kind
+        && c.width > 0.
+        && c.height > 0.
+        && c.scroll.is_none()
+        && !c.hover
+    {
+        return Ok(c.clone());
+    }
+    Err(Error::runtime(
+        "主题表面需要宽高为正、不带 scroll 或 on_hover 的 ui.canvas",
+    ))
+}
+
 fn children(lua: &Lua, args: &Table) -> Result<(Table, usize, bool)> {
     let mut items = Vec::with_capacity(args.raw_len());
     let mut count = 0usize;

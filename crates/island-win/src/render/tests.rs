@@ -22,6 +22,7 @@ use windows::{
 mod navigation;
 mod preview;
 mod regressions;
+mod theme_passes;
 
 const SCALES: [f32; 5] = [1., 1.25, 1.5, 2., 2.5];
 const VIEWPORT: Viewport = {
@@ -304,7 +305,7 @@ fn expanded_shadow_matches_both_gaussian_layers_after_rebuilding_the_pipeline() 
 fn read_first_layer(d: &Desktop) -> Result<Pixels> {
     let surface = &d.gpu.pool[d.gpu.order[0]];
     let origin = surface.offset.unwrap();
-    let view = &surface.buffers.as_ref().unwrap().content_layers().view;
+    let view = surface.buffers.as_ref().unwrap().content_layers().view(1);
     // SAFETY: 着色器视图持有此设备上的内容纹理。
     let source = unsafe { view.GetResource()?.cast()? };
     Ok(Pixels {
@@ -455,6 +456,30 @@ fn dock_translation_across_the_top_bleed_only_moves_the_visual() -> Result<()> {
         assert_eq!(d.gpu.presents, presents);
     }
     assert_eq!(d.capture(None)?.bgra, original.bgra);
+    Ok(())
+}
+
+#[test]
+fn changing_monitor_does_not_keep_the_previous_width_while_animating() -> Result<()> {
+    let mut d = Desktop::new(1., false)?;
+    d.settle();
+    d.capture(None)?;
+    let i = d.gpu.order[0];
+    // 模拟同 DPI 横屏迁入竖屏。旧桶比新桶更宽，换屏首帧即使在动画中也须舍弃旧宽度。
+    let s = &mut d.gpu.pool[i];
+    s.projection.clip = Some(RECT {
+        right: 3840,
+        bottom: 2160,
+        ..Default::default()
+    });
+    s.resize(&d.gpu.pipeline.context, (3968, 128))?;
+    d.activity("dock", 1, ActivityViews::default());
+    d.advance(Duration::from_millis(7));
+    let c = &d.stage.frame().clusters[0];
+    assert!(!c.settled);
+    d.gpu.draw(&d.stage, None)?;
+    assert_eq!(d.gpu.order[0], i);
+    assert_eq!(d.gpu.pool[i].size, c.bucket(1.));
     Ok(())
 }
 

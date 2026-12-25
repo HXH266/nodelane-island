@@ -1,6 +1,7 @@
 use super::*;
 use island_core::{
     stage::NavigationKey,
+    theme::Theme,
     view::{
         ContentTransition::{Instant, Numeric},
         ViewKind,
@@ -583,6 +584,72 @@ fn interruption_releases_the_page_and_a_late_up_cannot_flip_or_click() {
             event,
             StageEvent::Click { .. } | StageEvent::SliderCommit { .. }
         )));
+    }
+}
+
+#[test]
+fn page_marks_stay_clear_of_the_slider_when_the_theme_removes_padding() {
+    for (padding_x, right, inset) in [
+        (Some(0.), 0., 18.),
+        (Some(6.), 5., 18.),
+        (Some(6.), 16., 22.),
+        (None, 0., 20.),
+    ] {
+        let mut h = Host::new(true);
+        let mut theme = Theme::default();
+        theme.layout.m.padding_x = padding_x;
+        theme.layout.m.header_height = Some(0.);
+        h.input(Input::Theme(Some(theme.into())));
+        let mut a = pages(&["seek", "info"]);
+        let pager = a.views.expanded.bottom.as_mut().unwrap();
+        pager.common.padding.right = right;
+        h.upsert(a);
+        h.input(Input::OpenActivity(id("music"), false));
+        h.ticks(180);
+
+        let card = h.blob(&CARD).contour.rect();
+        let (mut mark, mut slider) = (None, None);
+        h.stage.draw_commands(|c| match c.paint {
+            Paint::PageIndicator { .. } => mark = Some(c.rect),
+            Paint::Slider(_) if c.interactive => slider = Some(c.rect),
+            _ => {}
+        });
+        let (mark, slider) = (mark.unwrap(), slider.unwrap());
+        near(slider.x - card.x, padding_x.unwrap_or(20.));
+        near(card.right() - slider.right(), inset);
+        near(card.right() - mark.midpoint().x, 9.);
+        assert!(slider.right() < mark.x);
+        let hit = h.stage.hit_test(slider.midpoint()).unwrap();
+        assert!(hit.slider.is_some());
+        h.click(mark.midpoint());
+        assert!(h.stage.drain_events().next().is_none());
+    }
+}
+
+#[test]
+fn header_page_marks_reserve_the_right_edge_of_both_rows_only_for_multiple_pages() {
+    let mut h = Host::new(true);
+    let mut theme = Theme::default();
+    theme.layout.m.padding_x = Some(0.);
+    h.input(Input::Theme(Some(theme.into())));
+    for (order, inset) in [(&["info", "second"][..], 18.), (&["info"][..], 0.)] {
+        let mut a = pages(order);
+        let v = &mut a.views.expanded;
+        v.center = v.bottom.take();
+        v.trailing = Some(View::slider(0.5, None));
+        v.bottom = Some(View::slider(0.5, None));
+        h.upsert(a);
+        h.input(Input::OpenActivity(id("music"), false));
+        h.ticks(180);
+        let right = h.blob(&CARD).contour.rect().right();
+        let mut tracks = 0;
+        h.stage.draw_commands(|c| {
+            if matches!(c.paint, Paint::Slider(_)) && c.interactive {
+                near(right - c.rect.right(), inset);
+                tracks += 1;
+            }
+        });
+        assert_eq!(tracks, 2);
     }
 }
 

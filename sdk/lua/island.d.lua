@@ -302,7 +302,7 @@
 ---@field [integer] IslandListItem # One row in M, one or two in L/XL, starting at index 1.
 
 ---@alias IslandPoint { x: number, y: number }|{ [1]: number, [2]: number }
----@alias IslandGradientStop { [1]: number, [2]: IslandColor } # 偏移量在 [0,1] 内递增，按顺序提供 2–16 个色标。
+---@alias IslandGradientStop { [1]: number, [2]: IslandColor } # 至少两个色标，偏移量转为 f32 后仍须在 [0,1] 内严格递增。
 ---@class IslandGradient
 ---@alias IslandCanvasColor IslandColor|IslandGradient
 ---@alias IslandStroke { color?: IslandCanvasColor, width?: number } # 默认白色、1 DIP。线段允许零线宽，圆弧和贝塞尔曲线要求正线宽。
@@ -317,7 +317,7 @@
 ---@field bezier fun(self: IslandGraphics, points: IslandPoint[], opts?: IslandStroke) # 起点、一个或两个控制点、终点。
 ---@field linear_gradient fun(self: IslandGraphics, x1: number, y1: number, x2: number, y2: number, stops: IslandGradientStop[]): IslandGradient
 ---@field radial_gradient fun(self: IslandGraphics, cx: number, cy: number, radius: number, stops: IslandGradientStop[]): IslandGradient
----@field clip fun(self: IslandGraphics, x: number, y: number, w: number, h: number, draw: fun(g: IslandGraphics)) # 仅裁剪回调内的指令，原点不变，最多嵌套 8 层。
+---@field clip fun(self: IslandGraphics, x: number, y: number, w: number, h: number, draw: fun(g: IslandGraphics)) # 原点不变，嵌套取交集。回调期间仅当前协程可用此画笔绘制；失败时丢弃本层指令。
 
 ---@class IslandUI
 ---@field hstack fun(children: IslandStack): IslandView
@@ -764,6 +764,229 @@
 ---@field place fun(revision: integer, positions: IslandTemporaryPosition[]): boolean # Queue a full snapshot. Omitted movable targets return home.
 ---@field restore fun(revision: integer): boolean # Same as place(revision, {}).
 
+---@class IslandThemeSpring
+---@field response number # 固有周期（秒），正数。
+---@field damping number # 阻尼比，正数；1 为临界阻尼。
+
+---@class IslandThemeSprings
+---@field morph_elastic? IslandThemeSpring
+---@field morph_expand? IslandThemeSpring # Expansion, migration and their shared reverse path.
+---@field morph_anchor? IslandThemeSpring
+---@field morph_retarget? IslandThemeSpring
+---@field morph_merge? IslandThemeSpring
+---@field morph_collapse? IslandThemeSpring # Independent exits without a reverse path.
+---@field digit? IslandThemeSpring
+---@field content? IslandThemeSpring
+---@field micro? IslandThemeSpring
+---@field menu? IslandThemeSpring
+---@field focus? IslandThemeSpring
+---@field drag? IslandThemeSpring
+---@field hidden_reveal? IslandThemeSpring
+---@field blur_exit? IslandThemeSpring
+---@field content_exit? IslandThemeSpring
+---@field expand_fadeout? IslandThemeSpring
+---@field press? IslandThemeSpring
+---@field button_press? IslandThemeSpring
+---@field idle_pulse? IslandThemeSpring
+---@field wheel? IslandThemeSpring
+---@field reduced_morph? IslandThemeSpring
+---@field reduced_content? IslandThemeSpring
+---@field reduced_micro? IslandThemeSpring
+
+---@class IslandThemeTransitions
+---@field max_speed_dip? number # 几何弹簧速度上限，默认 4000 DIP/s；0 取消限速。
+---@field max_speed_normalized? number # 归一化弹簧速度上限，默认 15/s；0 取消限速。
+---@field expand_tail_start? number # 开始加速时已走过的展开周期比例，0..1。
+---@field expand_tail? number # 非负二次加速系数；0 关闭加速。
+---@field collapse_speed? number # 倒放速度倍率，正数。
+---@field expanded_delay_ms? number # 非负，可等于或超过展开周期。
+---@field activity_delay_ms? number # 非负。
+---@field blur_delay_ms? number # 非负。
+---@field idle_delay_ms? number # 非负。
+---@field spinner_period_ms? number # 转一圈的周期，正数。
+---@field sweep_period_ms? number # 不确定进度条往返一次的周期，正数。
+---@field expanded_scale? number # 正数。
+---@field activity_scale? number # 正数。
+---@field activity_exit_scale? number # 正数。
+---@field fade_scale? number # 正数。
+---@field blur_scale? number # 正数。
+---@field activity_blur? number # 非负，单位 DIP。
+---@field activity_exit_blur? number # 非负，单位 DIP。
+---@field blur? number # 非负，单位 DIP。
+
+---@class IslandThemeExpandedLayout
+---@field width? number # Default width; an explicit Expanded width takes precedence.
+---@field height? number
+---@field padding_x? number
+---@field padding_y? number
+---@field header_height? number
+---@field column_gap? number
+---@field row_gap? number
+---@field leading_width? number
+---@field trailing_min_width? number
+---@field trailing_max_width? number
+
+---@class IslandThemeLayout
+---@field idle_width? number
+---@field idle_height? number
+---@field dock_reserve? number # Total horizontal Dock reserve in DIP. Omit for the adaptive 288 DIP default; 0 keeps only work-area margins.
+---@field detached_reserve? number # Total horizontal Detached Blob reserve in DIP. Omit for the adaptive 96 DIP default; 0 keeps only work-area margins.
+---@field compact_min_width? number
+---@field compact_max_width? number
+---@field compact_empty_width? number
+---@field compact_height? number # Also the width on a vertical edge.
+---@field compact_padding_x? number # Overrides optical padding at both ends.
+---@field compact_padding_y? number
+---@field compact_gap? number
+---@field slot_max_width? number # Per horizontal Compact Slot.
+---@field segment_inset? number
+---@field segment_gap? number # Between Segment hit areas.
+---@field segment_min_width? number
+---@field segment_padding_x? number
+---@field segment_padding_y? number
+---@field segment_slot_gap? number # Between leading and trailing inside a Segment.
+---@field minimal_width? number
+---@field minimal_height? number
+---@field minimal_padding_x? number
+---@field minimal_padding_y? number
+---@field vertical_min_height? number
+---@field vertical_segment_min_height? number
+---@field vertical_segment_max_height? number
+---@field vertical_padding_x? number
+---@field vertical_padding_y? number
+---@field attachment_gap? number # Also applies to Transient anchored to Dock or Activity.
+---@field transient_gap? number # Pointer or external screen rectangle.
+---@field s? IslandThemeExpandedLayout
+---@field m? IslandThemeExpandedLayout
+---@field l? IslandThemeExpandedLayout
+---@field xl? IslandThemeExpandedLayout
+
+---@class IslandThemeTypography
+---@field font? string # DirectWrite 使用完整字族名；超过 31 个 UTF-16 单元时仅原生 EDIT 回退至 Segoe UI。
+---@field font_size? number # 正数，DIP；与角色 font_scale 互斥。
+---@field font_scale? number # 正数，按原字号缩放；全局 font_scale 另乘一次。
+---@field font_weight? integer # 1..1000
+---@field line_height? number # 正数，DIP；省略时按原行高与字号之比计算。
+---@field tracking? number # 字距，em，可为负数；原生编辑时由系统排版。
+
+---@alias IslandThemeSurface IslandColor|IslandView # 仅接受纯色或无滚动、无悬停回调的 ui.canvas。
+
+---@class IslandThemeStates
+---@field height? number
+---@field radius? number
+---@field background? IslandThemeSurface
+---@field hover? IslandThemeSurface
+---@field pressed? IslandThemeSurface
+
+---@class IslandThemeButton: IslandThemeStates
+---@field selected? IslandThemeSurface
+---@field disabled? IslandThemeSurface
+---@field loading? IslandThemeSurface
+---@field foreground? IslandColor
+---@field disabled_foreground? IslandColor
+---@field border? IslandColor # 选中描边
+---@field border_width? number
+
+---@class IslandThemeSegmented: IslandThemeStates
+---@field fill? IslandThemeSurface # 跟随选中项移动
+---@field disabled? IslandThemeSurface
+---@field foreground? IslandColor
+---@field disabled_foreground? IslandColor
+---@field label_padding? number
+
+---@class IslandThemeTrack: IslandThemeStates
+---@field width? number
+---@field fill? IslandThemeSurface
+---@field thumb? IslandThemeSurface
+---@field thumb_size? number # 拨钮或滑块定位点的直径
+---@field thumb_radius? number
+
+---@class IslandThemeProgress
+---@field height? number
+---@field radius? number
+---@field gap? number
+---@field background? IslandThemeSurface
+---@field buffer? IslandThemeSurface
+---@field fill? IslandThemeSurface
+
+---@class IslandThemeRing
+---@field size? number
+---@field stroke_width? number
+---@field round? boolean
+---@field background? IslandThemeSurface
+---@field fill? IslandThemeSurface
+
+---@class IslandThemeMenu
+---@field width? number
+---@field row_height? number
+---@field radius? number
+---@field padding? number
+---@field background? IslandColor
+---@field foreground? IslandColor
+---@field hover? IslandColor
+---@field pressed? IslandColor
+---@field border? IslandColor
+---@field border_width? number
+
+---@class IslandThemeControls
+---@field button? IslandThemeButton
+---@field segmented? IslandThemeSegmented
+---@field toggle? IslandThemeTrack
+---@field progress? IslandThemeProgress
+---@field slider? IslandThemeTrack
+---@field ring? IslandThemeRing
+---@field gauge? IslandThemeRing
+---@field spinner? IslandThemeRing
+---@field menu? IslandThemeMenu
+---@field focus? {color?:IslandColor,width?:number,offset?:number}
+---@field editor? {background?:IslandColor,foreground?:IslandColor,placeholder?:IslandColor} # 阅读态和 editor_composite 合成时保留背景 alpha；独立显示或回退时 Win32 EDIT 使用不透明 RGB 底色。
+
+---@alias IslandThemeTexture string|{ bytes: string }|IslandImageResource # 文件路径、编码图片字节或 ui.image_source 资源。前两种独立于 View 图片预算。
+
+---@class IslandThemeSpec
+---@field uniforms? number[][] # float4 rows, read as theme_uniforms[0..n-1] at b1.
+---@field textures? IslandThemeTexture[] # 最多 124 项，依次绑定到 theme_texture0、theme_texture1 等（t4 起）。
+---@field passes? string[] # Post-processing HLSL, each defines float4 post(float4 pos : SV_Position) : SV_Target.
+---@field history? boolean # Previous result of this surface at t2.
+---@field backdrop? boolean # Request desktop pixels at t3.
+---@field overlays? boolean # Also run the shader on the focus ring and menu.
+---@field editor_composite? boolean # 将激活中的原生正文编辑框（含选区和光标）合入 content 正文切片。默认关闭。
+---@field material? string # HLSL: float4 material(IslandSurface s). Premultiplied RGBA.
+---@field composite? string # HLSL: float4 composite(float4 pos : SV_Position) : SV_Target.
+---@field animated? boolean # Advance theme_time while visible.
+---@field pointer? boolean # Supply theme_pointer in cluster-local DIP.
+---@field ignore_reduced_motion? boolean
+---@field colors? table<string, string> # Exact #RRGGBB or #RRGGBBAA replacements.
+---@field font? string # DirectWrite 使用完整字族名；超过 31 个 UTF-16 单元时仅原生 EDIT 回退至 Segoe UI。
+---@field font_scale? number # 字号与行高的全局正倍率。
+---@field font_weight? integer # 1..1000
+---@field typography? table<IslandTextStyle, IslandThemeTypography> # 按字号角色覆盖排版。
+---@field control_scale? number
+---@field button_height? number # DIP
+---@field button_radius? number # DIP
+---@field controls? IslandThemeControls # 分别设置各类控件的度量、颜色和画布表面。尺寸使用 DIP。
+---@field divider? string # Segment separator color.
+---@field divider_width? number # DIP
+---@field layout? IslandThemeLayout # Layout dimensions and spacing in DIP.
+---@field radius? number # Capsule corner radius, DIP.
+---@field expanded_radius? number # DIP
+---@field exponent? number # Capsule L-n exponent, n >= 1.
+---@field expanded_exponent? number
+---@field shape? IslandPoint[] # 胶囊 Blob 的闭合多边形，顶点坐标在 0..1 内，支持凹多边形。
+---@field expanded_shape? IslandPoint[] # 展开体独立的归一化多边形；省略时保留圆角轮廓。
+---@field hover_scale? number # 任务栏默认不放大；显式设置后，Idle 和单单元胶囊在实测可点击空隙内缩放。
+---@field press_scale? number
+---@field motion_scale? number # Animation speed multiplier.
+---@field springs? IslandThemeSprings # 每项同时提供正数 response 和 damping。
+---@field transitions? IslandThemeTransitions
+---@field micro? IslandThemeSpring
+---@field press? IslandThemeSpring
+
+---@class IslandTheme
+---@field apply fun(spec: IslandThemeSpec): boolean # Replace the complete theme. Compilation errors raise before publication.
+---@field update fun(uniforms: number[][]): boolean # Replace all float4 rows without recompiling or restarting motion.
+---@field reset fun(): boolean # Withdraw this generation's candidate. Auto mode requires current ownership.
+
 ---A failed top-level load, require or execution stops this generation. Reload to retry.
 ---Ordinary callback errors are recoverable. A C++ exception reaching the host as
 ---LuaJIT's bare runtime error stops the generation, even during a preview.
@@ -773,6 +996,7 @@
 ---@field secrets IslandSecrets
 ---@field notifications IslandNotifications
 ---@field positioning IslandPositioning # Host 0.4.13+.
+---@field theme IslandTheme
 ---@field log IslandLog
 ---@field settings table<string, any> # Only declared keys, with validated overrides applied to Header defaults.
 island = {}

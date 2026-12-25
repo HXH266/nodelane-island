@@ -148,6 +148,7 @@ fn plugin(
         listens_to_settings: diagnostic.listens_to_settings,
         dynamic_preferences: running && diagnostic.capabilities.preferences,
         preview: running && diagnostic.capabilities.preview,
+        theme: diagnostic.theme,
         settings_revision: diagnostic.settings_revision,
         log,
     }
@@ -274,6 +275,7 @@ impl Window {
             environment.monitors = island_win::attached_monitors().into();
         }
         environment.monitor_policy = globals.monitor_policy;
+        environment.theme = globals.theme;
         environment.dock_position = globals.dock_position;
         environment.scale = globals.scale;
         environment.minimal_threshold = globals.minimal_threshold;

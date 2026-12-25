@@ -22,6 +22,131 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 
+// 样点避开抗锯齿边缘，区分实体与仅有阴影的可穿透像素。
+fn check_surface_hit(app: &App, point: Point, hit: bool) -> Result<(), Error> {
+    let screen = app.display.screen(point);
+    assert_eq!(app.stage.hit_test(app.display.point(screen)).is_some(), hit);
+    let region = OwnedRegion::from_window(app.input_window.0);
+    assert_eq!(region.contains(screen, app.display), hit);
+    let pixels = app
+        .renderer
+        .as_ref()
+        .unwrap()
+        .capture(app.display.extent())?;
+    let x = screen.x - app.display.rect.left - pixels.left;
+    let y = screen.y - app.display.rect.top - pixels.top;
+    let alpha = pixels.bgra[(y as usize * pixels.width as usize + x as usize) * 4 + 3];
+    assert_eq!(alpha >= 128, hit, "{point:?}: alpha={alpha}");
+    Ok(())
+}
+
+#[test]
+fn rejected_theme_shader_does_not_keep_the_compositor_awake() -> Result<(), Error> {
+    use island_core::{geometry::Polygon, theme::Theme};
+
+    let _desktop = init_desktop()?;
+    let mut app = App::new(true)?;
+    let mut now = Duration::ZERO;
+    app.stage.handle(
+        Input::Theme(Some(
+            Theme {
+                animated: true,
+                shader: Some(b"invalid shader".as_slice().into()),
+                shape: Polygon::new(vec![
+                    Point::new(0., 0.),
+                    Point::new(1., 0.),
+                    Point::new(0.5, 0.25),
+                ]),
+                ..Default::default()
+            }
+            .into(),
+        )),
+        now,
+    );
+    settle(&mut app.stage, &mut now);
+    let center = app.stage.frame().blobs[0].contour.center;
+    assert!(app.stage.frame().hit(center).is_none());
+    app.draw(false, now)?;
+    assert!(!app.renderer.as_ref().unwrap().has_theme_shader());
+    assert!(!app.stage.theme_animated());
+    assert!(!app.needs_clock());
+    check_surface_hit(&app, center, true)?;
+
+    // 用零圆角的内置字节码表示同一个矩形，验证换主题和设备重建都能恢复顶点快照。
+    let shape = Polygon::new(vec![
+        Point::new(0., 0.),
+        Point::new(1., 0.),
+        Point::new(1., 1.),
+        Point::new(0., 1.),
+    ]);
+    let theme = Theme {
+        shader: Some(
+            include_bytes!(concat!(env!("OUT_DIR"), "/blob.ps.cso"))
+                .as_slice()
+                .into(),
+        ),
+        radius: Some(0.),
+        shape: shape.clone(),
+        ..Default::default()
+    };
+    app.stage.handle(Input::Theme(Some(theme.into())), now);
+    settle(&mut app.stage, &mut now);
+    app.draw(false, now)?;
+    assert!(app.renderer.as_ref().unwrap().has_theme_shader());
+    assert_eq!(app.stage.frame().blobs[0].shape, shape);
+    let r = app.stage.frame().blobs[0].contour.rect();
+    let corner = Point::new(r.x + 2., r.y + 2.);
+    check_surface_hit(&app, corner, true)?;
+    app.stage.set_theme_shader_active(false);
+    assert!(app.stage.frame().blobs[0].shape.is_none());
+    app.discard_renderer();
+    app.draw(false, now)?;
+    assert!(app.renderer.as_ref().unwrap().has_theme_shader());
+    assert_eq!(app.stage.frame().blobs[0].shape, shape);
+    assert!(!app.needs_clock());
+    check_surface_hit(&app, corner, true)
+}
+
+#[test]
+fn taskbar_hover_uses_the_same_measured_gap_for_pixels_and_input() -> Result<(), Error> {
+    use island_core::{DockPosition, geometry::Taskbar, theme::Theme, view::Rect};
+
+    let _desktop = init_desktop()?;
+    let mut app = App::new(true)?;
+    let mut now = Duration::ZERO;
+    app.display.work.bottom = app.display.rect.bottom - (48. * app.display.scale).round() as i32;
+    let v = app.display.viewport();
+    let y = v.work.bottom();
+    app.stage.handle(Input::Viewport(v), now);
+    app.stage.set_taskbars(vec![Taskbar {
+        bounds: Rect::new(0., y, v.monitor.width, v.monitor.bottom() - y),
+        left: 32.0..216.,
+        right: 0.0..0.,
+    }]);
+    app.stage
+        .handle(Input::DockPosition(DockPosition::TaskbarLeft), now);
+    app.stage.handle(activity("timer", 1), now);
+    settle(&mut app.stage, &mut now);
+    let center = app.stage.frame().blobs[0].contour.center;
+    app.stage.handle(Input::Move(center), now);
+    settle(&mut app.stage, &mut now);
+    app.draw(false, now)?;
+    let added = Point::new(center.x, y + 3.);
+    check_surface_hit(&app, added, false)?;
+
+    let theme = Theme {
+        hover_scale: Some(2.),
+        ..Default::default()
+    };
+    app.stage.handle(Input::Theme(Some(theme.into())), now);
+    settle(&mut app.stage, &mut now);
+    app.draw(false, now)?;
+    check_surface_hit(&app, added, true)?;
+    check_surface_hit(&app, Point::new(center.x, y - 3.), false)?;
+    assert!(!app.needs_clock());
+    Ok(())
+}
+
 #[test]
 #[ignore = "briefly activates Island on the input desktop; run alone with a visible external foreground"]
 fn escape_returns_the_real_foreground_before_the_next_frame() -> Result<(), Error> {

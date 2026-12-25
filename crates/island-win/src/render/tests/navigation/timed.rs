@@ -6,6 +6,64 @@ use island_core::{
 };
 
 #[test]
+fn spinner_uses_the_visible_theme_fill_for_drawing_and_frame_requests() -> TestResult {
+    let mut d = Desktop::new(1.5, false)?;
+    let transparent = Color::rgba(0);
+    let views = ActivityViews {
+        compact_leading: Some(View::spinner(None, Some(transparent))),
+        ..Default::default()
+    };
+    d.activity("spinner", 1, views);
+    d.settle();
+    let blank = d.capture(None)?;
+    assert_idle(&mut d)?;
+    let theme = |color: Color| {
+        let mut controls = Controls::default();
+        controls.spinner.fill = Some(canvas_surface(color));
+        control_theme(controls)
+    };
+    d.input(theme(Color::rgb(0x49D8FE)));
+    d.advance(Duration::from_millis(500));
+    let first = d.capture(None)?;
+    assert!(first.bgra != blank.bgra);
+    assert!(d.advance(Duration::from_millis(50)));
+    assert!(d.capture(None)?.bgra != first.bgra);
+    d.input(theme(transparent));
+    d.settle();
+    assert!(d.capture(None)?.bgra == blank.bgra);
+    assert_idle(&mut d)?;
+    Ok(())
+}
+
+#[test]
+fn theme_maps_round_spinner_rgba_once_before_layer_opacity() -> TestResult {
+    let red = Color::rgba(0xff000080);
+    let green = Color::rgb(0x00ff00);
+    let spinner = |color| ActivityViews {
+        compact_leading: Some(View::spinner(None, Some(color))),
+        ..Default::default()
+    };
+    // 降低动态效果将弧线固定在初始相位，换色后应与直接指定目标色逐像素相同。
+    let mut d = Desktop::new(1.5, true)?;
+    d.activity("spinner", 1, spinner(green));
+    d.settle();
+    let expected = d.capture(None)?;
+    d.activity("spinner", 1, spinner(red));
+    d.settle();
+    assert!(d.capture(None)?.bgra != expected.bgra);
+    d.input(Input::Theme(Some(
+        island_core::theme::Theme {
+            colors: Arc::new([(red, green), (green, Color::rgb(0x0000ff))].into()),
+            ..Default::default()
+        }
+        .into(),
+    )));
+    d.settle();
+    assert!(d.capture(None)?.bgra == expected.bgra);
+    Ok(())
+}
+
+#[test]
 fn timed_transparent_tail_wakes_at_the_bound_position() -> TestResult {
     for reveal in [TextReveal::Sweep, TextReveal::Step] {
         let mut d = Desktop::new(1.25, false)?;

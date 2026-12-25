@@ -1,7 +1,9 @@
 use std::f64::consts::{PI, TAU};
 
+const MAX_FRAME_DT: f32 = 0.05;
+
 pub(crate) fn frame_dt(dt: f32) -> f32 {
-    if dt > 0. { dt.min(0.05) } else { 0. }
+    if dt > 0. { dt.min(MAX_FRAME_DT) } else { 0. }
 }
 
 /// Unit-mass spring parameters from the visual and motion specification.
@@ -13,31 +15,92 @@ pub struct SpringPreset {
     pub damping_fraction: f64,
 }
 
-impl SpringPreset {
-    pub const MORPH_ELASTIC: Self = Self::new(0.46, 0.74);
-    pub const MORPH_EXPAND: Self = Self::new(0.42, 0.78);
-    pub const MORPH_ANCHOR: Self = Self::new(0.26, 1.00);
-    pub const MORPH_RETARGET: Self = Self::new(0.38, 0.82);
-    pub const MORPH_MERGE: Self = Self::new(0.36, 0.86);
-    pub const MORPH_COLLAPSE: Self = Self::new(0.34, 0.88);
-    pub const DIGIT: Self = Self::new(0.30, 0.90);
-    pub const CONTENT: Self = Self::new(0.28, 1.00);
-    pub const MICRO: Self = Self::new(0.22, 0.85);
-    pub const MENU: Self = Self::new(0.20, 1.00);
-    pub const FOCUS: Self = Self::new(0.16, 1.00);
-    pub const DRAG: Self = Self::new(0.10, 1.00);
-    pub const HIDDEN_REVEAL: Self = Self::new(0.40, 0.86);
-    pub const BLUR_EXIT: Self = Self::new(0.20, 1.00);
-    pub const CONTENT_EXIT: Self = Self::new(0.18, 1.00);
-    pub const EXPAND_FADEOUT: Self = Self::new(0.16, 1.00);
-    pub const PRESS: Self = Self::new(0.16, 0.90);
-    pub const BUTTON_PRESS: Self = Self::new(0.14, 0.92);
-    pub const IDLE_PULSE: Self = Self::new(0.26, 0.65);
-    pub const WHEEL: Self = Self::new(0.28, 0.85);
-    pub const REDUCED_MORPH: Self = Self::new(0.12, 1.0);
-    pub const REDUCED_CONTENT: Self = Self::new(0.10, 1.0);
-    pub const REDUCED_MICRO: Self = Self::new(0.08, 1.0);
+// 预设常量、主题默认值和 Lua 名称共用一份表。只在提交主题时查名字，帧内直接读字段。
+macro_rules! presets {
+    ($($field:ident: $name:ident($response:literal, $damping:literal)),+ $(,)?) => {
+        impl SpringPreset {
+            $(pub const $name: Self = Self::new($response, $damping);)+
+        }
 
+        #[derive(Clone, Debug)]
+        pub struct Springs {
+            $(pub $field: SpringPreset,)+
+        }
+
+        impl Springs {
+            pub(crate) const BUILTIN: Self = Self { $($field: SpringPreset::$name,)+ };
+
+            pub fn named_mut(&mut self, name: &str) -> Option<&mut SpringPreset> {
+                match name {
+                    $(stringify!($field) => Some(&mut self.$field),)+
+                    _ => None,
+                }
+            }
+        }
+
+        impl Default for Springs {
+            fn default() -> Self {
+                Self::BUILTIN
+            }
+        }
+    };
+}
+
+presets! {
+    morph_elastic: MORPH_ELASTIC(0.46, 0.74),
+    morph_expand: MORPH_EXPAND(0.42, 0.78),
+    morph_anchor: MORPH_ANCHOR(0.26, 1.00),
+    morph_retarget: MORPH_RETARGET(0.38, 0.82),
+    morph_merge: MORPH_MERGE(0.36, 0.86),
+    morph_collapse: MORPH_COLLAPSE(0.34, 0.88),
+    digit: DIGIT(0.30, 0.90),
+    content: CONTENT(0.28, 1.00),
+    micro: MICRO(0.22, 0.85),
+    menu: MENU(0.20, 1.00),
+    focus: FOCUS(0.16, 1.00),
+    drag: DRAG(0.10, 1.00),
+    hidden_reveal: HIDDEN_REVEAL(0.40, 0.86),
+    blur_exit: BLUR_EXIT(0.20, 1.00),
+    content_exit: CONTENT_EXIT(0.18, 1.00),
+    expand_fadeout: EXPAND_FADEOUT(0.16, 1.00),
+    press: PRESS(0.16, 0.90),
+    button_press: BUTTON_PRESS(0.14, 0.92),
+    idle_pulse: IDLE_PULSE(0.26, 0.65),
+    wheel: WHEEL(0.28, 0.85),
+    reduced_morph: REDUCED_MORPH(0.12, 1.00),
+    reduced_content: REDUCED_CONTENT(0.10, 1.00),
+    reduced_micro: REDUCED_MICRO(0.08, 1.00),
+}
+
+// 轨道保存形变用途，换主题时可原位续接；两个同参数预设也不能混淆拖动和收窄。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Morph {
+    Elastic,
+    Expand,
+    Anchor,
+    Retarget,
+    Merge,
+    Collapse,
+    Drag,
+    Content,
+}
+
+impl Morph {
+    pub fn preset(self, s: &Springs) -> SpringPreset {
+        match self {
+            Self::Elastic => s.morph_elastic,
+            Self::Expand => s.morph_expand,
+            Self::Anchor => s.morph_anchor,
+            Self::Retarget => s.morph_retarget,
+            Self::Merge => s.morph_merge,
+            Self::Collapse => s.morph_collapse,
+            Self::Drag => s.drag,
+            Self::Content => s.content,
+        }
+    }
+}
+
+impl SpringPreset {
     const fn new(response: f64, damping_fraction: f64) -> Self {
         Self {
             response,
@@ -46,9 +109,8 @@ impl SpringPreset {
     }
 
     /// 不确定态用无阻尼弹簧在两端平滑折返。按周期直接采样，长期运行也不累积振幅误差。
-    pub(crate) fn sweep(seconds: f64) -> f32 {
-        let preset = Self::new(1.6, 0.);
-        (0.5 + preset.sample(-0.5, 0., seconds % preset.response).0) as f32
+    pub(crate) fn sweep(phase: f64) -> f32 {
+        (0.5 + Self::new(1., 0.).sample(-0.5, 0., phase).0) as f32
     }
 
     fn frequency(self) -> f64 {
@@ -145,6 +207,7 @@ pub struct Limits {
     pub(crate) displacement: f32,
     pub(crate) speed: f32,
     pub(crate) max_speed: f32,
+    max_frame_dt: f32,
 }
 
 impl Limits {
@@ -152,12 +215,27 @@ impl Limits {
         displacement: 0.05,
         speed: 0.5,
         max_speed: 4000.0,
+        max_frame_dt: MAX_FRAME_DT,
     };
     pub const NORMALIZED: Self = Self {
         displacement: 0.001,
         speed: 0.01,
         max_speed: 15.0,
+        max_frame_dt: MAX_FRAME_DT,
     };
+
+    pub(crate) fn with_motion(self, max_speed: f32, motion_scale: f32) -> Self {
+        // 主题用 0 取消限速。精度检查和采样必须用同一时间轴，极慢倍率会同时缩短可走行程。
+        Self {
+            max_speed: if max_speed == 0. {
+                f32::INFINITY
+            } else {
+                max_speed
+            },
+            max_frame_dt: MAX_FRAME_DT * motion_scale,
+            ..self
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -165,6 +243,8 @@ pub struct Spring {
     pub value: f32,
     pub target: f32,
     velocity: f32,
+    // 慢弹簧在远端显示器上可能每帧都舍入到原坐标；累计首次停滞后的尾差，确保最终停帧。
+    remainder: f32,
 }
 
 impl Spring {
@@ -173,6 +253,7 @@ impl Spring {
             value,
             target: value,
             velocity: 0.0,
+            remainder: 0.,
         }
     }
 
@@ -181,6 +262,7 @@ impl Spring {
             value,
             target,
             velocity,
+            remainder: 0.,
         }
     }
 
@@ -189,9 +271,7 @@ impl Spring {
     }
 
     pub fn snap(&mut self, value: f32) {
-        self.value = value;
-        self.target = value;
-        self.velocity = 0.0;
+        *self = Self::new(value);
     }
 
     pub fn is_settled(&self) -> bool {
@@ -206,6 +286,11 @@ impl Spring {
         self.advance_phase(target, frame_dt(dt), preset, limits);
     }
 
+    // Stage 已对真实帧间隔限幅；再限幅会把主题的最高速度绑定到屏幕刷新率。
+    pub(crate) fn advance_scaled(&mut self, dt: f32, preset: SpringPreset, limits: Limits) {
+        self.advance_phase(self.target, dt, preset, limits);
+    }
+
     // 展开时间轴先钳制真实帧间隔，再换算弹簧相位。重复钳制相位会让低刷新率下的回程错拍。
     pub(crate) fn advance_phase(
         &mut self,
@@ -217,8 +302,17 @@ impl Spring {
         if (self.value == target && self.velocity == 0.) || dt <= 0.0 {
             return;
         }
+        // 入场首帧可能只剩极短的一段。连完整帧都无法扣减周期或剩余行程时才收尾，
+        // 不按屏幕绝对坐标判定，普通慢速仍能靠尾差累积。
+        let frame = dt.max(limits.max_frame_dt);
+        let period = preset.response as f32;
+        let remaining = (self.value - target).abs();
+        if period - frame == period || remaining - limits.max_speed * frame == remaining {
+            *self = Self::with_velocity(target, self.target, 0.);
+            return;
+        }
         let (offset, velocity) = preset.step(
-            f64::from(self.value) - f64::from(target),
+            f64::from(self.value) - f64::from(target) + f64::from(self.remainder),
             f64::from(self.velocity.clamp(-limits.max_speed, limits.max_speed)),
             f64::from(dt),
             f64::from(limits.max_speed),
@@ -227,8 +321,13 @@ impl Spring {
         {
             self.value = target;
             self.velocity = 0.0;
+            self.remainder = 0.;
         } else {
-            self.value = (f64::from(target) + offset) as f32;
+            let next = f64::from(target) + offset;
+            if self.remainder != 0. || next as f32 == self.value {
+                self.remainder = (next - f64::from(next as f32)) as f32;
+            }
+            self.value = next as f32;
             self.velocity = velocity as f32;
         }
     }
@@ -378,6 +477,30 @@ mod tests {
     }
 
     #[test]
+    fn slow_theme_settles_even_when_a_single_step_rounds_to_the_same_dip() {
+        let mut spring = Spring::new(8192.);
+        spring.target += 0.25;
+        for _ in 0..1800 {
+            spring.advance(1. / 240., SpringPreset::new(2., 4.), Limits::DIP);
+        }
+        assert!(spring.is_settled());
+    }
+
+    #[test]
+    fn slow_limit_accumulates_subpixel_steps_even_after_a_short_entry_frame() {
+        let mut spring = Spring::new(8192.);
+        spring.target += 0.25;
+        let limits = Limits::DIP.with_motion(0.01, 1.);
+        spring.advance(1e-9, SpringPreset::MICRO, limits);
+        assert_eq!(spring.value, 8192.);
+        for _ in 0..100 {
+            spring.advance(0.01, SpringPreset::MICRO, limits);
+        }
+        assert_eq!(spring.value, 8192.01);
+        assert_eq!(spring.velocity(), 0.01);
+    }
+
+    #[test]
     fn sleep_requires_both_strict_thresholds_and_snaps_exactly_once() {
         for limits in [Limits::DIP, Limits::NORMALIZED] {
             for (position, velocity, sleeps) in [
@@ -387,11 +510,11 @@ mod tests {
                 (1.1, 0.9, false),
                 (0.9, 1.1, false),
             ] {
-                let mut spring = Spring {
-                    value: -position * limits.displacement,
-                    velocity: velocity * limits.speed,
-                    target: 0.0,
-                };
+                let mut spring = Spring::with_velocity(
+                    -position * limits.displacement,
+                    0.,
+                    velocity * limits.speed,
+                );
                 spring.advance(f32::MIN_POSITIVE, SpringPreset::MORPH_EXPAND, limits);
                 assert_eq!(spring.is_settled(), sleeps);
                 if sleeps {

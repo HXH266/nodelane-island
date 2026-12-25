@@ -16,9 +16,36 @@ cbuffer Scene : register(b0) {
     float flat_edge;
     Blob blobs[8];
     Coupling edges[7];
+    float theme_time, theme_scale;
+    float2 theme_pointer;
+    uint expanded_mask, pointer_present, reduced_motion, transient;
+    uint hovered_mask, pressed_mask, dragging_mask, retiring_mask;
+    uint menu_open, navigating, editing, uniform_revision;
+    float2 theme_size_px, theme_origin_px;
+    float4 theme_motion[8], theme_velocity[8];
+    float4 theme_taskbar_px[8];
 };
 Texture2DArray<float4> content : register(t0);
 static const uint FOCUS_RING = 1, MENU = 2;
+
+#ifdef ISLAND_THEME
+Texture2D<float4> theme_previous : register(t1);
+Texture2D<float4> theme_history : register(t2);
+Texture2D<float4> theme_desktop : register(t3);
+SamplerState theme_sampler : register(s0);
+
+// 可选的九点二项式模糊；未绑定桌面时 D3D11 采样返回透明黑。
+float4 desktop_blur(float2 position_dip, float radius_dip) {
+    float2 uv = position_dip * theme_scale / theme_size_px;
+    float2 step_uv = radius_dip * theme_scale / theme_size_px;
+    float4 sum = 0;
+    [unroll] for (int y = -1; y <= 1; ++y)
+        [unroll] for (int x = -1; x <= 1; ++x)
+            sum += theme_desktop.SampleLevel(theme_sampler, uv + float2(x,y)*step_uv, 0)
+                * ((x == 0 ? 2 : 1) * (y == 0 ? 2 : 1));
+    return sum / 16;
+}
+#endif
 
 float4 vertex(uint id : SV_VertexID) : SV_Position {
     float2 uv = float2((id << 1) & 2, id & 2);
@@ -39,9 +66,47 @@ float3 contour(float2 p, Blob b, float edge) {
             : float3(q.y - b.radius, 0, direction.y);
     }
     float n=b.exponent;
-    float arc = n==2 ? length(c) : pow(dot(pow(c,n),float2(1,1)),1/n);
-    float2 normal = n==2 ? c/arc : pow(abs(c/arc),n-1);
+    // 按较长分量归一化，和 CPU 命中共用同一高次幂计算。
+    float m = max(c.x,c.y);
+    float arc = n==2 ? length(c) : m * pow(1 + pow(abs(min(c.x,c.y)/m),n),1/n);
+    float2 normal = n==2 ? c/arc : n==1 ? sign(c) : pow(abs(c/arc),n-1);
     return float3(arc-b.radius, normal*direction);
+}
+float3 contour(float2 p, Blob b, float edge, uint slot) {
+#ifdef ISLAND_SHAPE
+    bool expanded = (expanded_mask & (1u << slot)) != 0;
+    uint first = expanded ? ISLAND_SHAPE : 0u;
+    uint n = expanded ? ISLAND_EXPANDED_SHAPE : ISLAND_SHAPE;
+    [branch] if (n != 0u) {
+        // 与 Polygon::sdf 共用顶点和半开射线规则，按实际宽高计算最近边与外法线。
+        float2 size = 2 * b.half_size;
+        float2 a = (asfloat(island_vertices[first+n-1]) - 0.5) * size;
+        bool inside = false;
+        float nearest = 1e30;
+        float2 normal = float2(0, 1);
+        [loop] for (uint i = 0; i < n; ++i) {
+            float2 v = (asfloat(island_vertices[first+i]) - 0.5) * size;
+            float2 e = v-a, q = p-a;
+            float det = e.x*q.y - e.y*q.x;
+            if ((a.y > p.y) != (v.y > p.y) && det*e.y > 0) inside = !inside;
+            float along = dot(q,e), len2 = dot(e,e);
+            float2 delta = along <= 0 ? q : along >= len2 ? p-v : float2(-e.y,e.x)*(det/max(len2,1e-30));
+            float d2 = dot(delta,delta);
+            if (d2 < nearest) {
+                nearest = d2;
+                // 恰落在边上时，奇偶判定取射线右侧（水平边取下侧），用该侧法线避免零梯度。
+                normal = d2 > 0 ? delta : e.y != 0
+                    ? float2(abs(e.y), -e.x*sign(e.y)) : float2(0,1);
+            }
+            a = v;
+        }
+        float3 field = float3(sqrt(nearest), normalize(normal));
+        return inside ? -field : field;
+    } else
+#endif
+    {
+        return contour(p,b,edge);
+    }
 }
 float distance_px(float3 field) { return field.x / max(length(field.yz),1e-4); }
 float coverage(float d) { return 1.0 - smoothstep(-0.5, 0.5, d); }
@@ -55,6 +120,17 @@ float3 bridge(float3 a, float3 b, float k, float h) {
     field.x -= k*h*(1-h);
     return field;
 }
+
+#ifdef ISLAND_MATERIAL
+// 材质作用于液桥合并后的连通面，包含外侧出血区；输出为预乘 RGBA。
+struct IslandSurface {
+    float2 position, uv, size, normal;
+    float distance_dip, mask, shadow;
+    uint slot;
+    float4 background;
+};
+float4 material(IslandSurface s);
+#endif
 
 float4 pixel(float4 position : SV_Position) : SV_Target {
     // These top-level visuals are outside the cluster silhouette mask.
@@ -74,14 +150,15 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
     [loop] for (uint group=0; group<groups; ++group) {
         float nearest=1e20, opacity=0, base=0, shade=0;
         float3 stroke=0, field=0;
-        float3 decor=0;
+        float4 decor=0;
+        uint slot=0;
         float occupied=0;
         [loop] for (uint i=0; i<count; ++i) {
             Blob b = blobs[i];
             if (b.layer != group) continue;
             float2 p = position.xy - b.center;
             float edge = i == flat_slot ? flat_edge : 0;
-            float3 d = contour(p,b,edge);
+            float3 d = contour(p,b,edge,i);
             distances[i] = d;
             float local_d = distance_px(d);
             float individual = coverage(local_d)*b.opacity;
@@ -93,13 +170,19 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
                     float4 bg = content.Load(int4(position.xy, b.background, 0));
                     // 各画布已有动效透明度，多层叠加后仍不能超出底面的预乘上限。
                     float mask = coverage(local_d + 1) * min(1, b.opacity / max(bg.a, 1e-4));
-                    decor = bg.rgb*mask + decor*(1-individual);
+                    decor = bg*mask + decor*(1-individual);
                 }
             }
             base = individual + base*(1-individual);
-            float key = shadow(contour(p-float2(0,b.key_y),b,edge),b.key_sigma)*b.key_alpha;
-            float contact = shadow(contour(p-float2(0,b.contact_y),b,edge),b.contact_sigma)*b.contact_alpha;
+            float key = shadow(contour(p-float2(0,b.key_y),b,edge,i),b.key_sigma)*b.key_alpha;
+            float contact = shadow(contour(p-float2(0,b.contact_y),b,edge,i),b.contact_sigma)*b.contact_alpha;
             float s = (key + (1-key)*contact)*b.opacity;
+            // 只衰减投影。紧贴槽边的实体和 1px 内描边仍保留原覆盖率。
+            float4 bounds = theme_taskbar_px[i];
+            [branch] if (bounds.z > bounds.x) {
+                float2 margin = min(position.xy - bounds.xy, bounds.zw - position.xy);
+                s *= smoothstep(0.5, max(1, b.key_sigma), min(margin.x, margin.y));
+            }
             shade = s + shade*(1-s);
             float t = saturate(0.5 + p.y / max(2*b.half_size.y,1e-4));
             strokes[i] = b.stroke.rgb * lerp(b.stroke.a,b.bottom,t) * b.opacity;
@@ -107,6 +190,7 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
             strokes[i] *= 1 - saturate(edge * (b.half_size.x < b.half_size.y ? d.y : d.z));
             opacities[i] = b.opacity;
             if (d.x <= nearest) {
+                slot = i;
                 nearest = d.x;
                 field = d;
                 stroke = strokes[i];
@@ -133,9 +217,26 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
         float rim = cover-coverage(d+1);
         // 内容已带自身动效的透明度，包括锚点被吸收时的淡出。
         float ink_a = ink.a*cover;
-        float3 surface = stroke*rim + decor*(1-occupied);
+#ifdef ISLAND_MATERIAL
+        Blob local = blobs[slot];
+        IslandSurface s;
+        s.position = position.xy / theme_scale;
+        s.uv = 0.5 + (position.xy - local.center) / max(2 * local.half_size, 1e-4);
+        s.size = 2 * local.half_size / theme_scale;
+        s.normal = field.yz / max(length(field.yz), 1e-4);
+        s.distance_dip = d / theme_scale;
+        s.mask = fill;
+        s.shadow = shade;
+        s.slot = slot;
+        s.background = decor*(1-occupied);
+        float4 surface = material(s);
+        surface = s.background + surface*(1-s.background.a);
+        float4 layer = ink*cover + surface*(1-ink_a);
+#else
+        float3 surface = stroke*rim + decor.rgb*(1-occupied);
         float4 layer = float4(ink.rgb*cover + surface*(1-ink_a), ink_a + fill*(1-ink_a));
         layer.a += shade*(1-layer.a);
+#endif
         result = layer + result*(1-layer.a);
     }
     return result;

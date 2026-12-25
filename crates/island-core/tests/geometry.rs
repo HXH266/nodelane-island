@@ -5,7 +5,8 @@ use island_core::{
         Placement,
     },
     geometry::{
-        Contour, Point, Viewport, bucket_pixels, contour_gap, k_attach, k_meta, smooth_min, stretch,
+        Contour, Point, Polygon, Viewport, bucket_pixels, contour_gap, k_attach, k_meta,
+        smooth_min, stretch,
     },
     layout::Monospace,
     placement::clamp_outside,
@@ -25,6 +26,21 @@ fn shape(x: f32, y: f32, width: f32, height: f32, radius: f32, exponent: f32) ->
         radius,
         exponent,
     )
+}
+
+#[test]
+fn polygon_distance_scales_edges_before_projection_and_accepts_either_winding() {
+    let c = shape(-50., 10., 80., 60., 30., 2.);
+    let mut points = vec![Point::new(0., 0.), Point::new(1., 0.), Point::new(0., 1.)];
+    for _ in 0..2 {
+        let polygon = Polygon::new(points.clone()).unwrap();
+        near(polygon.sdf(c, c.center), 0.);
+        near(polygon.sdf(c, Point::new(-45., 10.)), 3.);
+        near(polygon.sdf(c, Point::new(-55., 10.)), -3.);
+        near(polygon.sdf(c, Point::new(-93., -24.)), 5.);
+        assert_eq!(polygon.sdf(c, Point::new(f32::NAN, 0.)), f32::INFINITY);
+        points.reverse();
+    }
 }
 
 #[test]
@@ -564,6 +580,72 @@ impl GeometryHost {
         assert!((self.bridge(&detached).unwrap() - 24.).abs() < 0.002);
         (id, detached, near)
     }
+}
+
+#[test]
+fn theme_cutout_splits_the_hit_area_and_its_liquid_bridge_without_requesting_frames() {
+    let mut h = GeometryHost::new();
+    h.publish(&ActivityId::new("qa", "a"), 0.5);
+    h.publish(&ActivityId::new("qa", "b"), 0.5);
+    let dock = BlobId::Anchor(Anchor::Dock);
+    let mut theme = island_core::theme::Theme {
+        shader: Some(b"polygon".as_slice().into()),
+        uniforms: vec![[0.; 4]].into(),
+        shape: Polygon::new(vec![
+            Point::new(0., 0.),
+            Point::new(1., 0.),
+            Point::new(1., 1.),
+            Point::new(0.65, 1.),
+            Point::new(0.65, 0.25),
+            Point::new(0.35, 0.25),
+            Point::new(0.35, 1.),
+            Point::new(0., 1.),
+        ]),
+        expanded_shape: Polygon::new(vec![
+            Point::new(0., 0.),
+            Point::new(1., 0.),
+            Point::new(1., 1.),
+            Point::new(0., 1.),
+        ]),
+        ..Default::default()
+    };
+    h.handle(Input::Theme(Some(theme.clone().into())));
+    h.settle();
+    let c = h.blob(&dock).contour;
+    assert!(h.stage.hit_test(c.center).is_none());
+    let corner = Point::new(c.rect().x + 1., c.rect().y + 1.);
+    assert!(h.stage.hit_test(corner).is_some());
+    assert!(!h.stage.advance(0., h.now));
+    let click = h.stage.segments(&dock).next().unwrap().rect.midpoint();
+    h.handle(left_down(click));
+    h.handle(Input::Up(click));
+    h.settle();
+    let body = h.blob(&BlobId::Expanded(Anchor::Dock));
+    let r = body.contour.rect();
+    near(body.sdf(Point::new(r.x + 1., r.y + 1.)), -1.);
+    let anchor = h.blob(&dock);
+    let c = anchor.contour;
+    let y = c.rect().bottom().midpoint(r.y);
+    let bridge = Point::new(c.rect().x + 0.2 * c.blob.width, y);
+    assert!(anchor.sdf(bridge) > 0. && body.sdf(bridge) > 0.);
+    assert!(h.stage.frame().hit(bridge).is_some());
+    let cutout = Point::new(c.center.x, y);
+    assert!(h.stage.frame().hit(cutout).is_none());
+    // 设备回退和恢复都要立即覆盖静止帧，同一程序的参数更新不能重新启用失效的外形。
+    h.stage.set_theme_shader_active(false);
+    assert!(h.stage.frame().hit(cutout).is_some());
+    assert!(h.stage.frame().blobs.iter().all(|b| b.shape.is_none()));
+    theme.uniforms = vec![[1.; 4]].into();
+    h.handle(Input::Theme(Some(theme.into())));
+    assert!(h.stage.advance(0., h.now));
+    assert!(!h.stage.advance(0., h.now));
+    assert!(h.stage.frame().blobs.iter().all(|b| b.shape.is_none()));
+    h.stage.set_theme_shader_active(true);
+    assert!(h.stage.frame().hit(cutout).is_none());
+    assert!(h.stage.frame().blobs.iter().all(|b| b.shape.is_some()));
+    h.handle(Input::Theme(None));
+    h.settle();
+    assert!(h.stage.frame().hit(h.blob(&dock).contour.center).is_some());
 }
 
 #[test]

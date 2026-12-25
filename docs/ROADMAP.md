@@ -43,6 +43,11 @@
 
 - [插件包独立交付](adr/0015-self-contained-plugins.md)：插件携带所需原生模块和依赖，`package.cpath` 只查该插件本代影子目录。
 - 宿主提供通用 SDK 和可选的 [island.presentation](design/plugin-presentation.md)。
+- [主题插件](plugin-api/theme.md)由插件线程提交完整外观与 HLSL，宿主消费快照。开放顺序与验收：
+  1. [选择与持久化](plugin-api/theme-management.md)：多插件竞争、切换、重启、超时和恢复均保持候选归属。
+  2. [外形](plugin-api/theme-shape.md)、[布局](plugin-api/theme-layout.md)、[文字](plugin-api/theme-typography.md)、[控件](plugin-api/theme-controls.md)与[动效](plugin-api/theme-motion.md)：绘制、测量、命中同步；展开可随时反向收起。
+  3. [着色器与后处理](plugin-api/theme-passes.md)、[桌面取样](plugin-api/theme-backdrop.md)与[编辑框](plugin-api/theme-editor.md)：按需分配，故障回退，静态停帧。
+  4. 用[独立半透明主题](plugin-api/theme-example.md)验证公开接口，调整透明度不重新编译或重绘正文。
 
 退出条件：宿主独立构建与测试；两个插件各自加载、热重载同名 DLL 互不影响；内核 crate 的依赖树中不出现 `Windows.Media.*`、`Windows.Devices.*`、`Windows.System.Power`。
 
@@ -63,4 +68,4 @@
 
 ## 暂不做
 
-安装器、sparse package、内置编辑器/编译器、跨平台、Island 内文本输入、插件自定义着色器。
+安装器、sparse package、内置编辑器/编译器、跨平台、Island 内文本输入。

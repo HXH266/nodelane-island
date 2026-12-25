@@ -26,6 +26,52 @@ fn reminder(action: View) -> ActivityViews {
 }
 
 #[test]
+fn theme_canvas_tracks_toggle_feedback_and_focus_then_resets() -> TestResult {
+    let mut d = Desktop::new(1.5, false)?;
+    d.activity("focus", 1, reminder(View::toggle(false, None)));
+    d.settle();
+    d.open();
+    d.settle();
+    let base = Color::rgb(0x14579B);
+    let hover = Color::rgb(0x25B690);
+    let focus = Color::rgb(0xFFAD41);
+    let mut controls = Controls::default();
+    controls.toggle.states.background = Some(canvas_surface(base));
+    controls.toggle.states.hover = Some(ControlSurface::Color(hover));
+    controls.toggle.radius = Some(3.);
+    controls.focus.color = Some(focus);
+    controls.focus.width = Some(4.);
+    controls.focus.offset = Some(1.);
+    d.input(control_theme(controls));
+    d.settle();
+    let mut r = Rect::default();
+    d.stage.draw_commands(|cmd| {
+        if matches!(cmd.paint, Paint::Toggle(_)) {
+            r = cmd.rect;
+        }
+    });
+    let at = Point::new(r.center().0 + 9., r.center().1);
+    let after = d.capture(None)?;
+    near(d.pixel(&after, at), bgra(base));
+    d.input(Input::Move(at));
+    d.settle();
+    let hovered = d.capture(None)?;
+    near(d.pixel(&hovered, at), bgra(hover));
+    d.input(Input::BeginNavigation);
+    d.settle();
+    let focused = d.capture(None)?;
+    near(d.pixel(&focused, Point::new(r.x - 3., at.y)), bgra(focus));
+    assert_idle(&mut d)?;
+    d.input(Input::Theme(None));
+    d.settle();
+    assert_eq!(d.stage.focus_ring().unwrap().width, 2.);
+    let reset = d.capture(None)?;
+    assert_ne!(d.pixel(&reset, at), bgra(base));
+    assert_ne!(d.pixel(&reset, at), bgra(hover));
+    Ok(())
+}
+
+#[test]
 fn toggle_readback_tracks_the_thumb_and_respects_reduced_motion() -> TestResult {
     for scale in SCALES {
         let mut d = Desktop::new(scale, false)?;

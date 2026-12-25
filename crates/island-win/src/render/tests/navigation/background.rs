@@ -104,6 +104,9 @@ fn background_readback() -> Result<()> {
     }
     assert_idle(&mut d)?;
     assert!(replace(&mut d, None)?.bgra == before.bgra);
+    // 去掉背景后复用双层纹理，绑定给主题的 t0 只能看到当前正文层。
+    assert_eq!(layers(&d).count, 2);
+    assert_eq!(d.gpu.pool[d.gpu.order[0]].last.unwrap().layers, 1);
     d.input(Input::ReducedMotion(true));
     let reduced = replace(&mut d, Some(animated()))?;
     near(d.pixel(&reduced, at(0.15, 0.75)), bgra(LIGHT));
@@ -121,14 +124,14 @@ fn background_readback() -> Result<()> {
     near(d.pixel(&moving, at(0.3, 0.75)), bgra(BASE));
     near(d.pixel(&moving, at(0.4, 0.75)), bgra(LIGHT));
     let (presents, commits) = (d.gpu.presents, d.gpu.draw_commits);
-    let texture = layers(&d).view.clone();
+    let texture = layers(&d).view(2).clone();
     for _ in 0..8 {
         assert!(d.advance(Duration::from_millis(16)));
         d.gpu.draw(&d.stage, None)?;
     }
     assert_eq!(d.gpu.presents - presents, 8);
     assert_eq!(d.gpu.draw_commits, commits);
-    assert_eq!(layers(&d).view, texture);
+    assert_eq!(layers(&d).view(2), &texture);
     assert!(layers(&d).scratch.get().is_none());
 
     let stop = |d: &mut Desktop, input| {

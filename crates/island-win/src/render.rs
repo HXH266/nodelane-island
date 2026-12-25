@@ -1,5 +1,8 @@
+mod backdrop;
 mod content;
+mod editor;
 mod navigation;
+mod passes;
 mod preview;
 mod surface;
 #[cfg(test)]
@@ -13,12 +16,13 @@ use island_core::{
     Stage, TextMeasurer,
     layout::Paint,
     scene::{Anchor, BlobId, Cluster, Frame, MAX_CLUSTER_BLOBS},
+    view::{Color, Rect},
 };
 use navigation::{MenuCache, Overlay};
 pub use preview::PreviewRenderer;
-use std::slice;
 #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
 use std::time::{Duration, Instant};
+use std::{slice, sync::Arc};
 use surface::{Constants, Surface, offset};
 pub(crate) use text::TextLayouts;
 use windows::{
@@ -85,9 +89,13 @@ pub(crate) struct Measurements {
 // 桌面与预览分别持有设备，只有桌面需要 DComp 和交换链。
 struct Pipeline {
     device: ID3D11Device,
-    context: ID3D11DeviceContext,
+    context: ID3D11DeviceContext1,
     vertex: ID3D11VertexShader,
     pixel: ID3D11PixelShader,
+    theme: Option<Arc<island_core::theme::Theme>>,
+    uniforms: Option<ID3D11Buffer>,
+    uniform_revision: u32,
+    custom: Option<passes::Program>,
     constants: ID3D11Buffer,
     painter: Painter,
 }
@@ -106,10 +114,13 @@ pub(crate) struct Renderer {
     order: Vec<usize>,
     next: Vec<usize>,
     menu_cache: MenuCache,
+    backdrop: backdrop::Backdrop,
     #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     pub measurements: Option<Measurements>,
     #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     pub presents: u64,
+    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
+    pub rasterizations: u64,
     #[cfg(test)]
     draw_commits: u64,
     stats_chain: Option<usize>,
@@ -141,7 +152,7 @@ impl Pipeline {
                     None,
                 )
             })?;
-            let context = device.GetImmediateContext()?;
+            let context = device.GetImmediateContext()?.cast()?;
             let dxgi: IDXGIDevice = device.cast()?;
             let vertex = created(|out| {
                 device.CreateVertexShader(
@@ -175,6 +186,10 @@ impl Pipeline {
                 context,
                 vertex,
                 pixel,
+                theme: None,
+                uniforms: None,
+                uniform_revision: 0,
+                custom: None,
                 constants,
                 painter,
             })
@@ -204,14 +219,19 @@ impl Renderer {
         // SAFETY: Both pipelines submit serially on this UI thread. Each has its own D2D
         // context and brushes, and composite binds every D3D input before each draw.
         let d2d = unsafe { self.pipeline.painter.dc.GetDevice()? };
-        let pipeline = Pipeline {
+        let mut pipeline = Pipeline {
             device: self.pipeline.device.clone(),
             context: self.pipeline.context.clone(),
             vertex: self.pipeline.vertex.clone(),
             pixel: self.pipeline.pixel.clone(),
+            theme: self.pipeline.theme.clone(),
+            uniforms: None,
+            uniform_revision: 0,
+            custom: self.pipeline.custom.clone(),
             constants: self.pipeline.constants.clone(),
             painter: Painter::new(&d2d, layouts.clone(), scale)?,
         };
+        pipeline.upload_uniforms()?;
         Self::attach(
             hwnd,
             scale,
@@ -252,10 +272,13 @@ impl Renderer {
                 order: Vec::new(),
                 next: Vec::new(),
                 menu_cache: MenuCache::default(),
+                backdrop: backdrop::Backdrop::default(),
                 #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                 measurements: None,
                 #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                 presents: 0,
+                #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
+                rasterizations: 0,
                 #[cfg(test)]
                 draw_commits: 0,
                 stats_chain: None,
@@ -279,8 +302,7 @@ impl Renderer {
             self.composition.WaitForCommitCompletion()?;
         }
         for i in self.order.drain(..) {
-            self.pool[i].last = None;
-            self.pool[i].members.clear();
+            self.pool[i].reset_members();
         }
         self.stats_chain = None;
         Ok(())
@@ -415,7 +437,11 @@ impl Renderer {
 
     #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     pub fn draw<M: TextMeasurer>(&mut self, stage: &Stage<M>, stats: Option<&Stats>) -> Result<()> {
-        self.draw_desktop(stage, stats, None)
+        self.draw_desktop(stage, stats, None, None)
+    }
+
+    pub fn has_theme_shader(&self) -> bool {
+        self.pipeline.custom.is_some()
     }
 
     pub fn draw_desktop<M: TextMeasurer>(
@@ -423,7 +449,26 @@ impl Renderer {
         stage: &Stage<M>,
         stats: Option<&Stats>,
         desktop: Option<&Desktop>,
+        editor: Option<(HWND, bool)>,
     ) -> Result<()> {
+        if self.pipeline.theme.as_ref().map(Arc::as_ptr) != stage.theme().map(Arc::as_ptr) {
+            if let (Some(old), Some(new)) = (&self.pipeline.theme, stage.theme())
+                && old.same_program(new)
+            {
+                self.pipeline.theme = Some(new.clone());
+            } else {
+                // 整份替换才清空正文缓存。参数更新仅使最终合成失效。
+                self.pipeline.set_theme(stage.theme())?;
+                self.pipeline.uniforms = None;
+                for s in &mut self.pool {
+                    s.reset_theme();
+                }
+            }
+            self.pipeline.upload_uniforms()?;
+        }
+        if editor.is_some() || self.has_editor_pixels() {
+            self.sync_editor(stage, editor)?;
+        }
         let local = Projection::local(self.scale);
         let project = |x| desktop.map_or(local, |d| d.project(x, false));
         let frame = stage.frame();
@@ -439,6 +484,8 @@ impl Renderer {
             stage.menu().map(Overlay::Menu),
         ];
         self.assign(frame, &overlays, project)?;
+        let backdrop = self.has_backdrop();
+        let had_program = self.pipeline.custom.is_some();
         let reordered = self.next != self.order;
         let overlay_blob = stats.and_then(|_| {
             frame
@@ -468,8 +515,7 @@ impl Renderer {
                 for &i in &self.order {
                     if !self.next.contains(&i) {
                         self.pool[i].restore_chain()?;
-                        self.pool[i].last = None;
-                        self.pool[i].members.clear();
+                        self.pool[i].reset_members();
                     }
                 }
             }
@@ -497,6 +543,8 @@ impl Renderer {
                     && s.last.is_some()
                     && !c.dirty
                     && c.settled
+                    // 静态着色器也能读取当前降动效偏好。只要有自定义输入，就比较整份常量。
+                    && self.pipeline.custom.is_none()
                 {
                     continue;
                 }
@@ -509,6 +557,7 @@ impl Renderer {
                 } else {
                     (None, c.bucket(scale))
                 };
+                let size = s.target_size(projection, size, c.settled);
                 let (origin, visual) = offset(c.bounds, &frame.blobs[c.blobs()[0]], scale, fixed);
                 let rebind = !s.members.is_empty()
                     && (s.pinned || was_pinned)
@@ -516,11 +565,6 @@ impl Renderer {
                 if rebind {
                     #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                     let start = self.measurements.as_ref().map(|_| Instant::now());
-                    let size = if c.settled {
-                        size
-                    } else {
-                        (size.0.max(s.size.0), size.1.max(s.size.1))
-                    };
                     s.rebind(
                         &self.factory,
                         &self.pipeline.device,
@@ -541,7 +585,7 @@ impl Renderer {
                     }
                     changed = true;
                 }
-                let _elapsed = s.resize(&self.pipeline.context, size, c.settled)?;
+                let _elapsed = s.resize(&self.pipeline.context, size)?;
                 #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                 if let Some(elapsed) = _elapsed
                     && let Some(m) = &mut self.measurements
@@ -549,23 +593,39 @@ impl Renderer {
                     m.resizes.push(elapsed);
                 }
                 let raster = if c.raster_stable { visual } else { origin };
-                let constants = Constants::from_cluster(frame, c, scale, raster, stage);
+                let mut constants = Constants::from_cluster(frame, c, scale, raster, stage);
+                if self.pipeline.custom.is_some() {
+                    constants.theme.finish(s, self.pipeline.uniform_revision);
+                }
                 let mut revisions = [0; MAX_CLUSTER_BLOBS];
                 for (slot, &j) in c.blobs().iter().enumerate() {
                     revisions[slot] = frame.blobs[j].content_revision;
                 }
-                if same
+                let reuse = same
                     && s.revisions == revisions
                     && overlay.is_none()
                     && !overlay_changed
                     && s.last
                         .as_ref()
-                        .is_some_and(|last| constants.same_raster(last))
+                        .is_some_and(|last| constants.same_raster(last));
+                let taskbar = surface::TaskbarClip::new(
+                    c.taskbar_top,
+                    c.blobs().iter().map(|&j| frame.blobs[j].taskbar_slot),
+                    scale,
+                    visual,
+                    size,
+                    &mut constants.theme,
+                );
+                if reuse
+                    && !backdrop
+                    && s.taskbar == taskbar
+                    && s.last.is_some_and(|last| last.theme == constants.theme)
                 {
                     continue;
                 }
+                s.taskbar = taskbar;
                 if !same {
-                    s.members.clear();
+                    s.reset_members();
                     s.members
                         .extend(c.blobs().iter().map(|&j| frame.blobs[j].id));
                 }
@@ -574,7 +634,11 @@ impl Renderer {
                 } else {
                     changed |= s.restore_chain()?;
                 }
-                self.paint(stage, ci, i, &constants, origin, overlay)?;
+                if reuse {
+                    self.present_surface(i, &constants)?;
+                } else {
+                    self.paint(stage, ci, i, &constants, origin, overlay)?;
+                }
                 self.pool[i].revisions = revisions;
                 self.pool[i].last = Some(constants);
                 self.pool[i].has_overlay = overlay.is_some();
@@ -584,12 +648,8 @@ impl Renderer {
             }
             for (slot, overlay) in overlays.iter().flatten().enumerate() {
                 let i = self.next[frame.clusters.len() + slot];
-                let (moved, presented) = self.draw_overlay(
-                    i,
-                    overlay,
-                    project(overlay.bounds().midpoint().x),
-                    stage.is_settled(),
-                )?;
+                let (moved, presented) =
+                    self.draw_overlay(i, overlay, project(overlay.bounds().midpoint().x), stage)?;
                 changed |= moved;
                 if presented && (submitted.is_none() || self.stats_chain == Some(i)) {
                     submitted = Some(i);
@@ -614,6 +674,10 @@ impl Renderer {
         }
         self.stats_chain = submitted;
         std::mem::swap(&mut self.next, &mut self.order);
+        if had_program && self.pipeline.custom.is_none() {
+            // 后面的表面申请中间纹理失败时，前面的簇也要恢复内置合成。当前主题已停用，不会再次进入。
+            return self.draw_desktop(stage, stats, desktop, None);
+        }
         // 运动中保留分裂/融合所需的热池。静止只留一条小链，三张 BGRA 后备缓冲合计至多 3 MiB。
         let settled = stage.is_settled() && !stage.capturing();
         let spare = if settled {
@@ -684,6 +748,10 @@ impl Renderer {
             buffers.content_layers(),
             overlay,
         )?;
+        #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
+        {
+            self.rasterizations += 1;
+        }
         self.present_surface(i, constants)
     }
 }
@@ -711,8 +779,41 @@ impl Painter {
                 self.dc.Clear(None);
                 for (slot, &j) in c.blobs().iter().enumerate() {
                     if constants.blobs[slot].group as usize == layer {
-                        let id = &stage.frame().blobs[j].id;
-                        stage.segment_surfaces(id, |rect, alpha| self.segment(rect, alpha, origin));
+                        let blob = &stage.frame().blobs[j];
+                        let id = &blob.id;
+                        stage.segment_surfaces(id, |rect, alpha| {
+                            self.segment(rect, Color::TEXT_PRIMARY, alpha, origin)
+                        });
+                        if let Some(theme) = stage.theme()
+                            && let Some(color) = theme.divider
+                        {
+                            // 分割线跟随相邻单元的实时空隙，不拆分胶囊，也不增加热区。
+                            let width = theme.divider_width.unwrap_or(1.);
+                            let vertical = stage.vertical(*id.anchor());
+                            let mut prev = None;
+                            for s in stage.segments(id) {
+                                let r = s.rect;
+                                if let Some(end) = prev {
+                                    let line = if vertical {
+                                        Rect::new(
+                                            r.x + r.width * 0.2,
+                                            (end + r.y - width) * 0.5,
+                                            r.width * 0.6,
+                                            width,
+                                        )
+                                    } else {
+                                        Rect::new(
+                                            (end + r.x - width) * 0.5,
+                                            r.y + r.height * 0.2,
+                                            width,
+                                            r.height * 0.6,
+                                        )
+                                    };
+                                    self.segment(line, color, blob.opacity, origin);
+                                }
+                                prev = Some(if vertical { r.bottom() } else { r.right() });
+                            }
+                        }
                     }
                 }
             }
@@ -743,6 +844,18 @@ impl Painter {
                 }
                 result = self.command(cmd, origin, layers, target);
             });
+            if result.is_ok()
+                && let Some(editor) = &self.editor
+                && let Some(slot) = c
+                    .blobs()
+                    .iter()
+                    .position(|&i| stage.frame().blobs[i].id == editor.blob)
+                && let Some((cmd, _)) = stage.editor_view()
+            {
+                self.dc
+                    .SetTarget(layers.target(constants.blobs[slot].group as usize));
+                editor.draw(&self.dc, cmd, origin);
+            }
             if let Some((stats, slot)) = overlay
                 && result.is_ok()
             {
@@ -761,12 +874,72 @@ impl Painter {
 }
 
 impl Pipeline {
+    fn upload_uniforms(&mut self) -> Result<()> {
+        let Some(theme) = self
+            .theme
+            .as_ref()
+            .filter(|t| !t.uniforms.is_empty() && self.custom.is_some())
+        else {
+            return Ok(());
+        };
+        let ptr = theme.uniforms.as_ptr().cast();
+        self.uniform_revision = self.uniform_revision.wrapping_add(1);
+        if let Some(buffer) = &self.uniforms {
+            // SAFETY: 同一程序只允许等长更新；临时岛有自己的缓冲，避免混用两次提交。
+            unsafe { self.context.UpdateSubresource(buffer, 0, None, ptr, 0, 0) };
+            return Ok(());
+        }
+        let data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: ptr,
+            ..Default::default()
+        };
+        let desc = D3D11_BUFFER_DESC {
+            ByteWidth: size_of_val(&*theme.uniforms) as u32,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            ..Default::default()
+        };
+        // SAFETY: 字节数取自同一块连续 float4 数据，设备在调用期间完整复制。
+        match created(|out| unsafe { self.device.CreateBuffer(&desc, Some(&data), Some(out)) }) {
+            Ok(buffer) => self.uniforms = Some(buffer),
+            Err(e) if device_loss(&e) => return Err(e),
+            Err(error) => {
+                tracing::warn!(%error, "无法上传主题参数，恢复内置合成");
+                self.custom = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn set_theme(&mut self, theme: Option<&Arc<island_core::theme::Theme>>) -> Result<()> {
+        // 设备为单线程模式，只在所属线程创建 D3D 对象；FXC 编译已在插件线程完成。
+        self.custom = match theme.filter(|t| t.shader.is_some()) {
+            None => None,
+            Some(t) => match passes::Program::new(&self.device, t) {
+                Ok(program) => Some(program),
+                Err(e) if device_loss(&e) => return Err(e),
+                Err(error) => {
+                    tracing::warn!(%error, "无法创建主题着色器或纹理，恢复内置合成");
+                    None
+                }
+            },
+        };
+        self.theme = theme.cloned();
+        Ok(())
+    }
+
+    fn program(&self, pass: surface::Pass) -> Option<&passes::Program> {
+        self.custom
+            .as_ref()
+            .filter(|p| pass == surface::Pass::Cluster || p.overlays)
+    }
+
     fn composite(
         &self,
         size: (u32, u32),
         output: &ID3D11RenderTargetView,
         layers: Option<&Layers>,
         constants: &Constants,
+        custom: Option<(&passes::Program, &passes::Targets)>,
     ) {
         // SAFETY: 内容层已 EndDraw；全屏三角形覆写整个预乘 BGRA 目标，随后解绑输入。
         unsafe {
@@ -781,20 +954,29 @@ impl Pipeline {
             self.context
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             self.context.VSSetShader(&self.vertex, None);
-            self.context.PSSetShader(&self.pixel, None);
-            self.context
-                .PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
+            self.context.PSSetConstantBuffers(
+                0,
+                Some(&[Some(self.constants.clone()), self.uniforms.clone()]),
+            );
             self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 Width: size.0 as f32,
                 Height: size.1 as f32,
                 MaxDepth: 1.,
                 ..Default::default()
             }]));
-            self.context
-                .OMSetRenderTargets(Some(&[Some(output.clone())]), None);
-            self.context
-                .PSSetShaderResources(0, Some(&[layers.map(|layers| layers.view.clone())]));
-            self.context.Draw(3, 0);
+            // 复用旧交换链的焦点环没有正文，不能让它采样之前的菜单或簇。
+            let content = layers
+                .filter(|_| constants.layers != 0)
+                .map(|l| l.view(constants.layers).clone());
+            self.context.PSSetShaderResources(0, Some(&[content]));
+            if let Some((program, targets)) = custom {
+                program.draw(&self.context, output, targets);
+            } else {
+                self.context.PSSetShader(&self.pixel, None);
+                self.context
+                    .OMSetRenderTargets(Some(&[Some(output.clone())]), None);
+                self.context.Draw(3, 0);
+            }
             self.context.PSSetShaderResources(0, Some(&[None]));
         }
     }
@@ -830,14 +1012,65 @@ impl Pipeline {
 impl Renderer {
     fn present_surface(&mut self, i: usize, constants: &Constants) -> Result<()> {
         let s = &mut self.pool[i];
+        let buffers = s.buffers.as_mut().expect("prepared swap-chain buffers");
+        if let Some(program) = self.pipeline.program(constants.pass) {
+            if let Err(error) =
+                program.prepare(&self.pipeline, &mut buffers.targets, s.size, constants.pass)
+            {
+                if device_loss(&error) {
+                    return Err(error);
+                }
+                // 切回内置合成后不再逐帧重试或请求动效时钟，换主题或重建设备时再加载。
+                tracing::warn!(%error, "无法创建主题绘制目标，恢复内置合成");
+                self.pipeline.custom = None;
+                for surface in &mut self.pool {
+                    surface.reset_theme();
+                }
+            }
+        } else if constants.pass != surface::Pass::Cluster {
+            // 菜单或焦点环可能接手刚才绘制簇的交换链。
+            buffers.targets = passes::Targets::default();
+        }
+        let desktop = self.desktop_view(i);
+        let s = &mut self.pool[i];
         let buffers = s.buffers.as_ref().expect("prepared swap-chain buffers");
-        self.pipeline
-            .composite(s.size, &buffers.output, buffers.layers.as_ref(), constants);
+        if let Some(view) = &desktop {
+            // SAFETY: 只绑定本设备上当前簇的裁切纹理，所有后处理共享该视图。
+            unsafe {
+                self.pipeline
+                    .context
+                    .PSSetShaderResources(3, Some(&[Some(view.clone())]))
+            };
+        }
+        self.pipeline.composite(
+            s.size,
+            &buffers.output,
+            buffers.layers.as_ref(),
+            constants,
+            self.pipeline
+                .program(constants.pass)
+                .map(|p| (p, &buffers.targets)),
+        );
+        if let Some(clip) = &s.taskbar {
+            // SAFETY: 最后一遍 HLSL 也可以写满整张纹理。输出、历史和截图共用裁切后的设备内像素。
+            unsafe {
+                self.pipeline
+                    .context
+                    .ClearView(&buffers.output, &[0.; 4], Some(clip.excluded()));
+            }
+        }
+        if desktop.is_some() {
+            // SAFETY: 下一簇可能复用同一设备，并且没有请求桌面取样。
+            unsafe { self.pipeline.context.PSSetShaderResources(3, Some(&[None])) };
+        }
         if s.snapshot {
             s.show_snapshot(&self.composition, &self.pipeline.context)?;
         }
         // SAFETY: 全屏三角形已覆盖整个后备缓冲，诊断读取在翻转前复制到同设备暂存纹理。
         unsafe {
+            if let Some(history) = buffers.targets.history_texture() {
+                self.pipeline.context.CopyResource(history, &buffers.back);
+            }
             #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
             if let Some(staging) = &buffers.readback {
                 self.pipeline.context.CopyResource(staging, &buffers.back);

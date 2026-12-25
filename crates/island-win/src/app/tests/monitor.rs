@@ -207,6 +207,49 @@ fn mixed_dpi_screens() -> [Display; 2] {
 }
 
 #[test]
+fn off_center_drag_clips_the_secondary_taskbar_at_the_physical_pixel() -> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let mut app = App::new(true)?;
+    let mut now = Duration::ZERO;
+    let [primary, mut secondary] = mixed_dpi_screens();
+    secondary.work.bottom -= 72;
+    let desktop = Desktop::new(vec![(1, primary), (2, secondary)]);
+    let bounds = Display {
+        rect: desktop.rect,
+        ..primary
+    };
+    app.apply_layout(app.target, primary, Some(desktop), now)?;
+    app.stage.handle(Input::ReducedMotion(true), now);
+    app.stage.handle(timer_activity(), now);
+    settle(&mut app.stage, &mut now);
+    // 指针还在 150% 副屏，抓取偏移已将胶囊中心推过右边缘，底部越过工作区。
+    let c = app.stage.frame().blobs[0].contour.center;
+    let grab = Point::new(c.x - 50., c.y - 13.);
+    let edge = secondary.work.bottom;
+    app.stage.handle(Input::Down(grab, Gesture::Right), now);
+    app.stage.handle(
+        Input::Move(app.point(POINT {
+            x: -49,
+            y: edge - 40,
+        })),
+        now,
+    );
+    app.draw(false, now)?;
+    let image = app.renderer.as_ref().unwrap().capture(bounds.extent())?;
+    for (y, alpha) in [(edge - 1, 255), (edge, 0)] {
+        let p = POINT { x: -24, y };
+        assert_eq!(app.stage.frame().hit(app.point(p)).is_some(), alpha > 0);
+        let x = p.x - bounds.rect.left - image.left;
+        let row = p.y - bounds.rect.top - image.top;
+        assert_eq!(
+            image.bgra[(row as usize * image.width as usize + x as usize) * 4 + 3],
+            alpha
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn mixed_dpi_taskbars_release_both_hits_as_soon_as_the_gaps_close() -> Result<(), Error> {
     let _desktop = init_desktop()?;
     let mut app = App::new(true)?;
@@ -281,6 +324,28 @@ fn mixed_dpi_taskbars_release_both_hits_as_soon_as_the_gaps_close() -> Result<()
             assert!(!region.contains(dock, primary) && !region.contains(timer, secondary));
         }
     }
+    // 保持同一对 HWND 和停放记录。两屏分别用 112 和 168 个物理像素验证小主题。
+    let mut theme = island_core::theme::Theme::default();
+    theme.layout.capsule.compact_min_width = 96.;
+    theme.layout.capsule.compact_max_width = 96.;
+    theme.layout.capsule.compact_height = 24.;
+    app.stage.handle(Input::Theme(Some(theme.into())), now);
+    for (gap, d) in app.gaps.iter_mut().zip([primary, secondary]) {
+        gap.right.start = gap.right.end - (112. * d.scale) as i32;
+    }
+    app.sync_taskbars(now);
+    settle(&mut app.stage, &mut now);
+    app.draw(false, now)?;
+    let dock = POINT { x: 844, ..dock };
+    let timer = POINT { x: -384, ..timer };
+    let pixels = check_widths(&app, &[(dock, 96), (timer, 144)])?;
+    if let Some(dir) = std::env::var_os("ISLAND_EXPORT_TASKBAR_FRAMES") {
+        crate::export_frames(dir.into(), vec![("detached-small", pixels)])?;
+    }
+    app.stage.handle(Input::Theme(None), now);
+    app.draw(false, now)?;
+    let region = OwnedRegion::from_window(app.input_window.0);
+    assert!(!region.contains(dock, primary) && !region.contains(timer, secondary));
     Ok(())
 }
 

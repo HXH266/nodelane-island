@@ -50,6 +50,36 @@ pub(super) fn scrolling(vertical: bool, ms: u16) -> View {
 }
 
 #[test]
+fn clipped_canvas_ink_only_drives_frames_inside_the_tile_and_clip() {
+    let mut h = Host::new(false);
+    let mut a = snapshot("chart", 1);
+    for (x, visible) in [(9., false), (7., true), (16., false)] {
+        let mut view = scrolling(false, 1000);
+        let ViewKind::Canvas(c) = &mut view.kind else {
+            unreachable!()
+        };
+        c.ops = [CanvasOp::Clip {
+            rect: Rect::new(x, 0., 6., 10.),
+            ops: vec![
+                c.ops[0].clone(),
+                CanvasOp::Line {
+                    from: (17., 1.),
+                    to: (20., 8.),
+                    width: 1.,
+                    color: Color::TEXT_PRIMARY.into(),
+                },
+            ]
+            .into(),
+        }]
+        .into();
+        a.views.compact_leading = Some(view);
+        h.upsert(a.clone());
+        h.ticks(240);
+        assert_eq!(h.ticks(144), if visible { 144 } else { 0 });
+    }
+}
+
+#[test]
 fn scrolling_canvases_keep_independent_phases_only_while_visible() {
     use island_core::{activity::Presentation, prefs::PreviewResponse, stage::preview};
     let phases = |stage: &Stage<Monospace>| {
@@ -126,6 +156,17 @@ fn scrolling_canvases_keep_independent_phases_only_while_visible() {
     }
     timings.sort_unstable();
     let p99 = timings[(timings.len() * 99).div_ceil(100) - 1];
+    h.input(Input::Theme(Some(
+        island_core::theme::Theme {
+            colors: std::sync::Arc::new([(Color::TEXT_PRIMARY, Color::rgba(0))].into()),
+            ..Default::default()
+        }
+        .into(),
+    )));
+    h.ticks(180);
+    assert_eq!(h.ticks(144), 0);
+    assert_eq!(phases(&h.stage), last);
+    h.input(Input::Theme(None));
     h.input(Input::ReducedMotion(true));
     h.ticks(180);
     assert_eq!(phases(&h.stage), last);
@@ -287,6 +328,76 @@ fn buffered_progress_preserves_both_velocities_across_updates() {
     h.ticks(180);
     assert_eq!(sample(&h), (0.1, Some(0.1)));
     assert_eq!(h.ticks(144), 0);
+}
+
+#[test]
+fn clock_progress_wakes_only_when_the_visible_buffer_can_move() {
+    use island_core::{
+        clock::Clock,
+        theme::{Theme, controls::Surface},
+    };
+    let theme = |fill, buffer| {
+        let mut theme = Theme::default();
+        let style = &mut std::sync::Arc::make_mut(&mut theme.controls).progress;
+        style.fill = Some(fill);
+        style.buffer = buffer;
+        Input::Theme(Some(theme.into()))
+    };
+    let clear = Surface::Color(Color::rgba(0));
+    let green = Surface::Color(Color::rgb(0x00ff00));
+    let mut h = Host::new(false);
+    let binding = Clock::new(h.now, 0., 1.)
+        .unwrap()
+        .progress(0., 30000.)
+        .unwrap();
+    let mut a = snapshot("sync", 1);
+    let mut view = bar(0., 0.2, false);
+    let ViewKind::ProgressBar(b) = &mut view.kind else {
+        unreachable!()
+    };
+    b.progress.binding = Some(binding);
+    a.views.compact_leading = Some(view);
+    h.input(theme(clear.clone(), Some(green)));
+    h.upsert(a);
+    h.ticks(180);
+    assert_eq!(h.ticks(144), 0);
+    assert_eq!(sample(&h).1, Some(0.2));
+    let start = binding.deadline(f64::from(0.2_f32)).unwrap();
+    assert_eq!(h.stage.next_deadline(), Some(start));
+    let revision = h.blob(&DOCK).content_revision;
+    h.now = start;
+    h.stage.advance(0., h.now);
+    assert_eq!(h.blob(&DOCK).content_revision, revision);
+    h.now = h.stage.next_deadline().unwrap();
+    assert!(h.stage.advance(0., h.now));
+    assert_ne!(h.blob(&DOCK).content_revision, revision);
+    let (value, buffer) = sample(&h);
+    assert!(value > 0.2 && buffer == Some(value));
+
+    let ViewKind::Canvas(mut visible) = scrolling(false, 1000).kind else {
+        unreachable!()
+    };
+    visible.scroll = None;
+    let mut hidden = visible.clone();
+    hidden.ops = [].into();
+    let hidden = Surface::Canvas(hidden);
+    // 未指定缓冲样式时沿用透明前景；显式透明也不能留下定时唤醒。
+    for buffer in [None, Some(clear.clone()), Some(hidden.clone())] {
+        h.input(theme(clear.clone(), buffer));
+        h.ticks(180);
+        assert_eq!(h.ticks(144), 0);
+        assert_eq!(h.stage.next_deadline(), None);
+    }
+
+    // 两层画布的可见性互不影响，换主题后按新画布重新判断。
+    h.input(theme(hidden, Some(Surface::Canvas(visible))));
+    h.ticks(180);
+    assert!(h.stage.next_deadline().is_some());
+    h.now = Duration::from_secs(30);
+    assert!(h.stage.advance(0., h.now));
+    assert_eq!(sample(&h), (1., Some(1.)));
+    assert_eq!(h.ticks(144), 0);
+    assert_eq!(h.stage.next_deadline(), None);
 }
 
 #[test]

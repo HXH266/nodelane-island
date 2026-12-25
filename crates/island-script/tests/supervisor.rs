@@ -19,6 +19,8 @@ mod native_fixture;
 mod positioning;
 #[path = "supervisor/prefs.rs"]
 mod prefs;
+#[path = "supervisor/themes.rs"]
+mod themes;
 
 use island_core::{
     DockPosition, HotkeyConfig, IslandScale, MonitorPolicy, Stage,
@@ -207,6 +209,56 @@ impl Drop for Runtime {
 
 fn upsert(i: &Input, plugin: &str, priority: u8) -> bool {
     matches!(i, Input::Command(HostCommand::Upsert(a)) if a.id.plugin.as_ref() == plugin && a.priority == priority)
+}
+
+#[test]
+fn theme_replacement_compile_error_reload_and_unload() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let plugins = root.0.join("config/plugins");
+    write_entry(
+        &plugins,
+        "a.lua",
+        "a",
+        r#"
+        assert(island.theme.apply {radius=5})
+        island.on('reset', function()
+            assert(not island.theme.reset())
+            island.activity {priority=17}
+        end)
+    "#,
+    );
+    let rt = Runtime::open(&root.0);
+    rt.until(|i| matches!(i, Input::Theme(Some(t)) if t.radius == Some(5.)));
+    write_entry(
+        &plugins,
+        "b.lua",
+        "b",
+        r#"
+        assert(island.theme.apply {radius=11})
+        island.on('broken', function()
+            for _, name in ipairs({'material', 'composite'}) do
+                local ok, err = pcall(island.theme.apply, {[name]='syntax error'})
+                assert(not ok and tostring(err):find(name .. '.hlsl', 1, true))
+            end
+            assert(not pcall(island.theme.apply, {font_scale=0/0}))
+            island.activity {priority=18}
+        end)
+    "#,
+    );
+    let applied = |i: &Input| matches!(i, Input::Theme(Some(t)) if t.radius == Some(11.));
+    rt.until(applied);
+    rt.post("a", "reset");
+    rt.post("b", "broken");
+    assert!(
+        !rt.until_upserts(&[("a", 17), ("b", 18)])
+            .iter()
+            .any(|i| matches!(i, Input::Theme(_)))
+    );
+    rt.host.as_ref().unwrap().reload_plugin("b");
+    rt.until(applied);
+    fs::remove_file(plugins.join("b.lua")).unwrap();
+    rt.until(|i| matches!(i, Input::Theme(None)));
 }
 
 #[test]

@@ -483,6 +483,40 @@ mod tests {
     };
 
     #[test]
+    fn theme_choice_round_trips_in_commands_and_snapshots() -> io::Result<()> {
+        use island_core::prefs::window::ThemeChoice;
+
+        let mut out = Output::default();
+        let mut inbox = Inbox::default();
+        for choice in [
+            ThemeChoice::Auto,
+            ThemeChoice::Builtin,
+            ThemeChoice::Plugin("auto".into()),
+        ] {
+            let mut bytes = Vec::new();
+            Output::default().send(
+                &mut bytes,
+                &Up::Batch(1, vec![Command::Theme(choice.clone())]),
+                MAX_COMMAND,
+                false,
+            )?;
+            let Up::Batch(_, commands) = Up::read(&mut bytes.as_slice())? else {
+                panic!()
+            };
+            assert!(matches!(&commands[..], [Command::Theme(got)] if *got == choice));
+            let mut snapshot = Snapshot::default();
+            snapshot.environment.theme = choice.clone();
+            bytes.clear();
+            out.down(&mut bytes, &Down::Data(Box::new((1, snapshot))))?;
+            let Down::Data(data) = inbox.down(&mut bytes.as_slice())? else {
+                panic!()
+            };
+            assert_eq!(data.1.environment.theme, choice);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn welcome_and_selected_tickets_round_trip_before_settings_activation() -> io::Result<()> {
         use island_core::prefs::{store::Action, window::Target};
         let mut out = Output::default();
@@ -722,7 +756,10 @@ mod tests {
         use island_core::{
             activity::ChannelId,
             prefs::{PrefsNode, PreviewResponse, Subpage},
-            view::{CanvasOp, Color, Rect, TextStyle, View, ViewKind},
+            view::{
+                CanvasBrush, CanvasGradient, CanvasOp, Color, GradientKind, Rect, TextStyle, View,
+                ViewKind,
+            },
         };
         let mut preview = PreviewResponse {
             views: Default::default(),
@@ -730,8 +767,20 @@ mod tests {
         };
         let tile = CanvasOp::Rect {
             rect: Rect::new(0., 0., 48., 26.),
-            color: Color::TEXT_PRIMARY.into(),
+            color: CanvasBrush::Gradient(Arc::new(CanvasGradient {
+                kind: GradientKind::Linear {
+                    from: (0., 0.),
+                    to: (48., 0.),
+                },
+                stops: (0..=256)
+                    .map(|i| (i as f32 / 256., Color::TEXT_PRIMARY))
+                    .collect(),
+            })),
             corner: 0.,
+        };
+        let tile = CanvasOp::Clip {
+            rect: Rect::new(0., 0., 48., 26.),
+            ops: [tile].into(),
         };
         let body = View::new(ViewKind::ScrollText {
             content: "预览🙂\r\n\n".repeat(300).into(),

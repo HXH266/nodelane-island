@@ -135,7 +135,8 @@ variants!(
     ListenLocal(key),
     RemoveSound(key),
     Listen(id),
-    KeepVisibleDuringActivity(value)
+    KeepVisibleDuringActivity(value),
+    Theme(choice)
 );
 variants!(Open, Config, Logs, State, Source(path));
 variants!(
@@ -169,12 +170,15 @@ record!(
 );
 record!(Session, plugin, id, page, error);
 record!(MonitorInfo, id, name, primary);
+variants!(ThemeChoice, Auto, Builtin, Plugin(id));
+variants!(ThemeStatus, Unavailable, Candidate, Active);
 record!(
     Environment,
     alert_sound,
     local_sounds,
     monitor_policy,
     monitors,
+    theme,
     dock_position,
     scale,
     minimal_threshold,
@@ -294,6 +298,7 @@ record!(
     listens_to_settings,
     dynamic_preferences,
     preview,
+    theme,
     settings_revision,
     log
 );
@@ -759,7 +764,16 @@ variants!(
         generation
     }
 );
-record!(ScrollStyle, role, font, size, multiline);
+record!(
+    TextMetrics,
+    size,
+    optical_size,
+    weight,
+    line_height,
+    tracking,
+    tabular
+);
+record!(ScrollStyle, role, font, metrics, size, multiline);
 record!(TextSelection, start, length);
 record!(
     EditorOptions,

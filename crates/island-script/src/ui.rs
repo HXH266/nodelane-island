@@ -8,7 +8,7 @@ mod tree;
 pub use image::decode_image;
 
 pub(crate) use options::{color, flag, read_array};
-pub(crate) use tree::{Action, Actions, transient_views, validate_alert, views};
+pub(crate) use tree::{Action, Actions, theme_canvas, transient_views, validate_alert, views};
 
 use island_core::clock::ProgressBinding;
 use island_core::view::{
@@ -139,10 +139,7 @@ pub(crate) fn install(lua: &Lua, source_dir: &Path, generation: u64) -> Result<T
         })?,
     )?;
     image::install(lua, &ui, source_dir)?;
-    ui.set(
-        "canvas",
-        lua.create_function(move |lua, args| canvas::canvas(lua, args, generation))?,
-    )?;
+    canvas::install(lua, &ui, generation)?;
     ui.set(
         "list",
         lua.create_function(move |lua, args| tree::list(lua, args, generation))?,
@@ -344,16 +341,25 @@ fn optional_text(args: &Table, field: &str) -> Result<Option<Arc<str>>> {
     }
 }
 
-pub(crate) fn font_name(args: &Table) -> Result<Option<Arc<str>>> {
+pub(crate) fn directwrite_font_name(args: &Table) -> Result<Option<Arc<str>>> {
     let font = optional_text(args, "font")?;
-    // 与正文编辑框共用 LOGFONTW 的字族限制，预留结尾 NUL，避免截断后选错字族。
     if font
-        .as_ref()
-        .is_some_and(|s| s.encode_utf16().count() > 31 || s.contains(char::is_control))
+        .as_deref()
+        .is_some_and(|s| s.contains(char::is_control))
     {
-        return Err(Error::runtime(
-            "font must be at most 31 UTF-16 units without control characters",
-        ));
+        return Err(Error::runtime("font must not contain control characters"));
+    }
+    Ok(font)
+}
+
+pub(crate) fn font_name(args: &Table) -> Result<Option<Arc<str>>> {
+    // 编辑框和偏好构件自身的 font 沿用原有限制；主题字族由绘制端按平台回退。
+    let font = directwrite_font_name(args)?;
+    if font
+        .as_deref()
+        .is_some_and(|s| s.encode_utf16().count() > 31)
+    {
+        return Err(Error::runtime("font must be at most 31 UTF-16 units"));
     }
     Ok(font)
 }
@@ -489,10 +495,10 @@ fn text_editor(lua: &Lua, (content, args): (Value, Table), generation: u64) -> R
             placeholder,
             options: EditorOptions {
                 style: ScrollStyle {
-                    role,
                     font,
                     size,
                     multiline,
+                    ..role.into()
                 },
                 color: opts.color("color")?.unwrap_or(Color::TEXT_PRIMARY),
                 max_length,

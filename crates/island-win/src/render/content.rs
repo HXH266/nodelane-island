@@ -1,18 +1,20 @@
 mod ring;
 
 mod canvas;
+mod controls;
 
 use super::{
     Stats, created,
     text::{Face, SpanStyle, TextLayouts, span_hits, visible_hit},
 };
 use island_core::{
-    DrawCommand,
+    DrawCommand, TextMeasurer,
     activity::HOST_ALERT_CHANNEL,
     arbiter::Owner,
     geometry::Point,
     layout::{Paint, SCROLL_GUTTER, segmented_cell},
     scene::{MAX_CLUSTER_BLOBS, MenuSnapshot},
+    theme::controls::{Controls, Surface},
     view::{
         Color, DecodedImage, ImageFit, Rect, Ring, ScrollMode, Series, SeriesKind, Size, Text,
         TextReveal, TextScroll, TextSpan, TextStyle,
@@ -108,7 +110,7 @@ fn props(scale: f32, options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
 }
 
 pub(super) struct Layers {
-    pub view: ID3D11ShaderResourceView,
+    views: [Option<ID3D11ShaderResourceView>; 2 * MAX_CLUSTER_BLOBS],
     pub count: u32,
     // 每个分量共用一张前景，每个 Blob 至多一张背景。换桶只重建 GPU 资源。
     pub(super) targets: [Option<ID2D1Bitmap1>; 2 * MAX_CLUSTER_BLOBS],
@@ -116,6 +118,12 @@ pub(super) struct Layers {
 }
 
 impl Layers {
+    pub fn view(&self, count: u32) -> &ID3D11ShaderResourceView {
+        self.views[count as usize - 1]
+            .as_ref()
+            .expect("本帧有效层数不超过已分配容量")
+    }
+
     pub(super) fn scratch(&self, dc: &ID2D1DeviceContext) -> Result<&ID2D1Bitmap1> {
         // 普通文字与图形直接画到内容层。只有模糊过渡和离屏预览合成需要第二张整桶位图。
         if let Some(bitmap) = self.scratch.get() {
@@ -171,27 +179,26 @@ impl Layers {
                     Some(out),
                 )
             })?;
-            let view = created(|out| {
-                device.CreateShaderResourceView(
-                    &texture,
-                    Some(&D3D11_SHADER_RESOURCE_VIEW_DESC {
-                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        ViewDimension:
-                            windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_TEXTURE2DARRAY,
-                        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                            Texture2DArray: D3D11_TEX2D_ARRAY_SRV {
-                                MipLevels: 1,
-                                ArraySize: count,
-                                ..Default::default()
-                            },
-                        },
-                    }),
-                    Some(out),
-                )
-            })?;
             let resource: IDXGIResource1 = texture.cast()?;
+            let mut views = [const { None }; 2 * MAX_CLUSTER_BLOBS];
             let mut targets = [const { None }; 2 * MAX_CLUSTER_BLOBS];
             for (i, target) in targets[..count as usize].iter_mut().enumerate() {
+                // 表面可能从多层簇变成单层菜单。预建各有效层数的视图，复用时不暴露旧切片。
+                let desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    ViewDimension:
+                        windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_TEXTURE2DARRAY,
+                    Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2DArray: D3D11_TEX2D_ARRAY_SRV {
+                            MipLevels: 1,
+                            ArraySize: i as u32 + 1,
+                            ..Default::default()
+                        },
+                    },
+                };
+                views[i] = Some(created(|out| {
+                    device.CreateShaderResourceView(&texture, Some(&desc), Some(out))
+                })?);
                 *target = Some(dc.CreateBitmapFromDxgiSurface(
                     &resource.CreateSubresourceSurface(i as u32)?,
                     Some(&props(
@@ -201,7 +208,7 @@ impl Layers {
                 )?);
             }
             Ok(Self {
-                view,
+                views,
                 count,
                 targets,
                 scratch: OnceCell::new(),
@@ -233,6 +240,7 @@ struct SweepRun {
     start: f32,
     direction: f32,
     width: f32,
+    height: f32,
 }
 
 impl TextInk {
@@ -268,6 +276,7 @@ impl TextInk {
         size: Size,
         spans: &[TextSpan],
         colors: [Color; 2],
+        layouts: &TextLayouts,
     ) -> Result<Self> {
         let mut brushes = Vec::new();
         let mut highlights = Vec::new();
@@ -292,7 +301,7 @@ impl TextInk {
                         length: h.length,
                     };
                     if span.progress.is_some() {
-                        let base = span.color.unwrap_or(foreground);
+                        let base = span.color.map_or(foreground, |c| layouts.tint(c));
                         let palette = match &stops {
                             Some((prev, palette)) if *prev == base => palette,
                             _ => &stops.insert((base, Self::stops(dc, fill, base)?)).1,
@@ -317,11 +326,14 @@ impl TextInk {
                             start,
                             direction,
                             width: w,
+                            height,
                         });
                     } else if let Some(c) = span.color {
                         let ink = match &brush {
                             Some(ink) => ink,
-                            None => brush.insert(dc.CreateSolidColorBrush(&color(c, 1.), None)?),
+                            None => brush.insert(
+                                dc.CreateSolidColorBrush(&color(layouts.tint(c), 1.), None)?,
+                            ),
                         };
                         layout.SetDrawingEffect(ink, range)?;
                     }
@@ -362,11 +374,10 @@ impl TextInk {
                 let mut remaining = progress * sweep.width;
                 for run in &sweep.runs {
                     // 两端把硬边移到字形外，连同越过字宽边界的笔画一起着色或还原。
-                    let pad = text.style.metrics().line_height;
                     let distance = if full || remaining >= run.width {
-                        run.width + pad
+                        run.width + run.height
                     } else if remaining <= 0. {
-                        -pad
+                        -run.height
                     } else {
                         remaining
                     };
@@ -382,10 +393,12 @@ impl TextInk {
 
 pub(super) struct Painter {
     pub dc: ID2D1DeviceContext,
+    pub(super) editor: Option<super::editor::EditorPixels>,
     solid: ID2D1SolidColorBrush,
     image: ID2D1BitmapBrush1,
     images: HashMap<(u64, u32, u32), CachedImage>,
     canvas_cache: canvas::Cache,
+    control_cache: controls::Cache,
     semicircle: ID2D1Geometry,
     ring_layers: [ID2D1Layer; 2],
     ring_paths: [[Option<ID2D1PathGeometry>; Ring::MAX_SEGMENTS as usize]; 2],
@@ -445,9 +458,11 @@ impl Painter {
             };
             Ok(Self {
                 solid,
+                editor: None,
                 image,
                 images: HashMap::new(),
                 canvas_cache: canvas::Cache::default(),
+                control_cache: controls::Cache::default(),
                 semicircle,
                 ring_layers,
                 ring_paths: [const { [const { None }; Ring::MAX_SEGMENTS as usize] }; 2],
@@ -460,12 +475,13 @@ impl Painter {
     }
 
     fn ink(&self, c: Color, alpha: f32) -> &ID2D1SolidColorBrush {
+        let c = self.layouts.tint(c);
         // SAFETY: Draw calls snapshot the brush properties on this context.
         unsafe { self.solid.SetColor(&color(c, alpha)) }
         &self.solid
     }
 
-    // 按钮底、开关和滑块背轨共用三态透明度，切换中途从当前采样续接。
+    // 按钮底、开关和滑块背轨共用三态反馈，切换中途从当前采样续接。
     fn surface(&self, accent: Option<Color>, c: &DrawCommand<'_>) -> &ID2D1SolidColorBrush {
         let (idle, hover, pressed) = match (accent, c.owner) {
             // 宿主 Alert 主操作用实色胶囊，复用普通按钮的反馈弹簧和禁用过渡。
@@ -485,11 +501,19 @@ impl Painter {
         } else {
             (hover, pressed, t - 1.)
         };
-        let alpha = (f32::from(from.a) + (f32::from(to.a) - f32::from(from.a)) * f) / 255.;
-        self.ink(
-            from.with_alpha(1.),
-            alpha * c.opacity * (1. + c.button_state.min(0.)),
-        )
+        // 各状态按原始 RGBA 独立换色，再插值；插值后的颜色不能二次查表。
+        let opacity = c.opacity * (1. + c.button_state.min(0.));
+        let [a, b] = [from, to].map(|v| color(self.layouts.tint(v), opacity));
+        let mix = |x: f32, y: f32| x + (y - x) * f;
+        let tint = D2D1_COLOR_F {
+            r: mix(a.r, b.r),
+            g: mix(a.g, b.g),
+            b: mix(a.b, b.b),
+            a: mix(a.a, b.a),
+        };
+        // SAFETY: 当前上下文独占画刷，绘制时复制颜色。
+        unsafe { self.solid.SetColor(&tint) }
+        &self.solid
     }
 
     fn prepare_image(&mut self, src: &Arc<DecodedImage>) -> Result<()> {
@@ -536,9 +560,10 @@ impl Painter {
     pub fn prune_caches(&mut self) {
         self.images.retain(|_, i| i.source.strong_count() > 0);
         self.canvas_cache.prune();
+        self.control_cache.prune();
     }
 
-    pub fn segment(&self, mut r: Rect, alpha: f32, origin: (f32, f32)) {
+    pub fn segment(&self, mut r: Rect, color: Color, alpha: f32, origin: (f32, f32)) {
         r.x -= origin.0;
         r.y -= origin.1;
         // SAFETY: 簇的内容层已绑定，当前位于 BeginDraw 和 EndDraw 之间。
@@ -546,12 +571,13 @@ impl Painter {
             self.dc.SetTransform(&Matrix3x2::identity());
             self.dc.FillRoundedRectangle(
                 &rounded(r, r.width.min(r.height) * 0.5),
-                self.ink(Color::TEXT_PRIMARY, alpha),
+                self.ink(color, alpha),
             );
         }
     }
 
     pub fn menu(&self, menu: &MenuSnapshot<'_>, origin: (f32, f32), dpi: f32) -> Result<()> {
+        let style = Controls::get(self.layouts.theme().as_deref()).menu;
         let bounds = menu.bounds;
         let scale = menu.scale;
         let panel = snapped_menu_panel(menu, dpi);
@@ -565,15 +591,19 @@ impl Painter {
                 .SetTransform(&(transform * Matrix3x2::translation(x, y)));
             self.dc.FillRoundedRectangle(
                 &rounded(panel, menu.radius),
-                self.ink(Color::rgba(0x1414_16F2), 1.),
+                self.ink(style.background.unwrap_or(Color::rgba(0x1414_16F2)), 1.),
             );
-            if panel.width > 0. && panel.height > 0. {
-                // D2D 沿轮廓居中描边，内缩半个描边宽度，缩放中仍为一个物理像素。
-                let width = (1. / (dpi * scale)).min(panel.width).min(panel.height);
+            // 默认保持单像素；显式描边以 DIP 为单位随菜单一起缩放。
+            let width = style
+                .border_width
+                .unwrap_or(1. / (dpi * scale))
+                .min(panel.width)
+                .min(panel.height);
+            if width > 0. {
                 let inset = width * 0.5;
                 self.dc.DrawRoundedRectangle(
                     &rounded(panel.outset(-inset), (menu.radius - inset).max(0.)),
-                    self.ink(Color::rgba(0xFFFF_FF1F), 1.),
+                    self.ink(style.border.unwrap_or(Color::rgba(0xFFFF_FF1F)), 1.),
                     width,
                     None,
                 );
@@ -587,14 +617,12 @@ impl Painter {
                 let pressed = menu.pressed == Some(index);
                 if pressed || menu.selected == Some(index) {
                     let fill = if pressed {
-                        Color::SURFACE_PRESSED
+                        style.pressed.unwrap_or(Color::SURFACE_PRESSED)
                     } else {
-                        Color::SURFACE_HOVER
+                        style.hover.unwrap_or(Color::SURFACE_HOVER)
                     };
-                    self.dc.FillRoundedRectangle(
-                        &rounded(row, (menu.radius - menu.padding).max(0.)),
-                        self.ink(fill, 1.),
-                    );
+                    self.dc
+                        .FillRoundedRectangle(&rounded(row, menu.row_radius()), self.ink(fill, 1.));
                 }
                 let (layout, size) = self.layouts.layout(
                     label,
@@ -605,7 +633,7 @@ impl Painter {
                 self.dc.DrawTextLayout(
                     Vector2::new(row.x + menu.padding, row.center().1 - size.height * 0.5),
                     &layout,
-                    self.ink(Color::TEXT_PRIMARY, 1.),
+                    self.ink(style.foreground.unwrap_or(Color::TEXT_PRIMARY), 1.),
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 );
             }
@@ -619,6 +647,8 @@ impl Painter {
         unsafe {
             let dc = self.dc.clone();
             dc.SetTransform(&Matrix3x2::identity());
+            let theme = self.layouts.theme();
+            let controls = Controls::get(theme.as_deref());
             // 在当前变换下直接栅格化缓存的排版，全程由 DirectWrite 对齐基线并保留小数字距。
             // 始终直接传原点，避免 125% 下矩阵平移多出亚像素相位。
             let text_origin = |x: f32, y: f32, scale: f32| {
@@ -639,13 +669,11 @@ impl Painter {
                         None => (run.text.content.as_ref(), c.layout_size.width),
                     };
                     let foreground = run.text.style.color(run.text.color);
-                    let colors = [foreground, run.text.fill_color.unwrap_or(c.accent)];
+                    let colors = [foreground, run.text.fill_color.unwrap_or(c.accent)]
+                        .map(|c| self.layouts.tint(c));
                     let mut entry = self.layouts.cached(
                         s,
-                        Face::Text(
-                            run.text.style,
-                            c.font_size.unwrap_or(run.text.style.metrics().size),
-                        ),
+                        Face::Text(run.text.style, c.font_size),
                         width,
                         run.text.lines,
                         run.text.truncate,
@@ -670,12 +698,13 @@ impl Painter {
                             entry.size,
                             &run.text.spans,
                             colors,
+                            &self.layouts,
                         )?));
                     }
                     // 迁移时字号与 View 分别缩放；在字号变换前固定实时视口，连同高亮一起裁剪。
                     let clip = if c.text_offset.is_some() {
                         Some(r)
-                    } else if entry.ink.is_some() && entry.size.height > c.layout_size.height {
+                    } else if c.glyph.is_none() && entry.size.height > c.layout_size.height {
                         Some(Rect::around(
                             r.midpoint(),
                             Size::new(
@@ -733,6 +762,13 @@ impl Painter {
                     }
                 }
                 Paint::ScrollText(run) => {
+                    if run.editor.is_some()
+                        && let Some(background) = controls.editor.background
+                    {
+                        // 底色跳过全局换色，透明度只作用于底面，正文另画。
+                        self.solid.SetColor(&color(background, c.opacity));
+                        dc.FillRectangle(&rect(r), &self.solid);
+                    }
                     let rows = self.layouts.scroll_rows(run)?;
                     let Size { width, height } = c.layout_size;
                     let line = run.style.line_height();
@@ -847,13 +883,29 @@ impl Painter {
                     self.image.SetBitmap(None);
                 }
                 Paint::Button(button) => {
-                    dc.FillRoundedRectangle(&rounded(r, c.radius), self.surface(button.accent, c));
+                    let style = &controls.button;
+                    self.base(c, r, c.radius, &style.states, button.accent)?;
+                    for (surface, weight) in [
+                        (&style.selected, c.button_state),
+                        (&style.disabled, -c.button_state),
+                        (&style.loading, f32::from(button.loading)),
+                    ] {
+                        if let Some(surface) = surface {
+                            self.part(c, r, c.radius, Some(surface), Color::TEXT_PRIMARY, weight)?;
+                        }
+                    }
+                    self.feedback(c, r, c.radius, &style.states, 1. + c.button_state.min(0.))?;
                     // 选中描边内切，始终与外偏的键盘焦点环分开。
-                    if c.button_state > 0. {
-                        let width = (1.5 * c.scale).min(c.radius);
+                    let width = (style.border_width.unwrap_or(1.5) * c.scale)
+                        .min(r.width.min(r.height) * 0.5);
+                    if c.button_state > 0. && width > 0. {
+                        let alpha = if style.border.is_some() { 1. } else { 0.8 };
                         dc.DrawRoundedRectangle(
-                            &rounded(r.outset(-width * 0.5), c.radius - width * 0.5),
-                            self.ink(Color::TEXT_PRIMARY, c.opacity * c.button_state * 0.8),
+                            &rounded(r.outset(-width * 0.5), (c.radius - width * 0.5).max(0.)),
+                            self.ink(
+                                style.border.unwrap_or(Color::TEXT_PRIMARY),
+                                c.opacity * c.button_state * alpha,
+                            ),
                             width,
                             None,
                         );
@@ -877,16 +929,22 @@ impl Painter {
                     }
                 }
                 Paint::Toggle(toggle) => {
+                    let style = &controls.toggle;
                     let t = c.progress.expect("开关已采样状态弹簧");
-                    let track = rounded(r, c.radius);
-                    dc.FillRoundedRectangle(&track, self.surface(None, c));
-                    let tint = t * (0.8 + 0.1 * c.button_feedback);
-                    dc.FillRoundedRectangle(
-                        &track,
-                        self.ink(toggle.color.unwrap_or(c.accent), c.opacity * tint),
-                    );
-                    // 白色拨钮在两端与轨道同心，行程中段对称拉长，反向时不跳变。
-                    let diameter = r.height.min(r.width) * (20. / 26.);
+                    self.base(c, r, c.radius, &style.states, None)?;
+                    let tint = if style.fill.is_some() {
+                        t
+                    } else {
+                        t * (0.8 + 0.1 * c.button_feedback)
+                    };
+                    let ink = toggle.color.unwrap_or(c.accent);
+                    self.part(c, r, c.radius, style.fill.as_ref(), ink, tint)?;
+                    self.feedback(c, r, c.radius, &style.states, 1.)?;
+                    // 拨钮在两端与轨道同心，行程中段对称拉长，反向时不跳变。
+                    let side = r.height.min(r.width);
+                    let diameter = style
+                        .thumb_size
+                        .map_or(side * (20. / 26.), |s| (s * c.scale).min(side));
                     let travel = (r.width - r.height).max(0.);
                     let width = diameter + travel * (4. / 3.) * t * (1. - t);
                     let x = r.center().0 + travel * (t - 0.5);
@@ -896,28 +954,30 @@ impl Painter {
                         width,
                         diameter,
                     );
-                    dc.FillRoundedRectangle(
-                        &rounded(knob, diameter * 0.5),
-                        self.ink(Color::TEXT_PRIMARY, c.opacity),
-                    );
+                    let radius = style.thumb_radius.map_or(diameter * 0.5, |v| v * c.scale);
+                    let thumb = style.thumb.as_ref();
+                    self.part(c, knob, radius, thumb, Color::TEXT_PRIMARY, 1.)?;
                 }
                 Paint::Segmented(p, count) => {
-                    dc.FillRoundedRectangle(
-                        &rounded(r, c.radius),
-                        self.ink(Color::SURFACE_SUBTLE, c.opacity),
-                    );
+                    let style = &controls.segmented;
+                    let background = style.states.background.as_ref();
+                    self.part(c, r, c.radius, background, Color::SURFACE_SUBTLE, 1.)?;
                     let cell = segmented_cell(r, *count, c.progress.unwrap_or(p.value), c.scale);
                     let tint = p.color.unwrap_or(c.accent).accent_button_tints().0;
-                    dc.FillRoundedRectangle(
-                        &rounded(cell, cell.height.min(cell.width) * 0.5),
-                        self.ink(tint, c.opacity),
-                    );
+                    self.part(c, cell, c.radius, style.fill.as_ref(), tint, 1.)?;
                 }
                 Paint::Choice(option) => {
+                    let style = &controls.segmented;
                     // 强调底移到新选项的同时淡出悬停层，快照到达时不突变。
                     let selection = c.progress.unwrap_or_default();
                     let hover = 0.06 * c.button_feedback * (1. - selection);
-                    if !option.disabled && hover > 0. {
+                    if option.disabled {
+                        if let Some(surface) = &style.disabled {
+                            self.part(c, r, c.radius, Some(surface), Color::TEXT_DISABLED, 1.)?;
+                        }
+                    } else if style.states.hover.is_some() || style.states.pressed.is_some() {
+                        self.feedback(c, r, c.radius, &style.states, 1. - selection)?;
+                    } else if hover > 0. {
                         dc.FillRoundedRectangle(
                             &rounded(r, c.radius),
                             self.ink(Color::TEXT_PRIMARY, hover * c.opacity),
@@ -927,7 +987,7 @@ impl Painter {
                     let (layout, size) = self.layouts.layout(
                         &option.label,
                         Face::text(TextStyle::Label),
-                        (c.layout_size.width - 12.).max(0.),
+                        (c.layout_size.width - 2. * style.label_padding.unwrap_or(6.)).max(0.),
                         1,
                     )?;
                     let scale = c
@@ -940,40 +1000,47 @@ impl Painter {
                         scale,
                     );
                     let ink = if option.disabled {
-                        self.ink(Color::TEXT_DISABLED, c.opacity)
+                        self.ink(
+                            style.disabled_foreground.unwrap_or(Color::TEXT_DISABLED),
+                            c.opacity,
+                        )
                     } else {
-                        self.ink(Color::TEXT_PRIMARY, (0.72 + 0.28 * selection) * c.opacity)
+                        self.ink(
+                            style.foreground.unwrap_or(Color::TEXT_PRIMARY),
+                            (0.72 + 0.28 * selection) * c.opacity,
+                        )
                     };
                     dc.DrawTextLayout(origin, &layout, ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
                 Paint::Progress(p) | Paint::Slider(p) => {
-                    let track = if matches!(c.paint, Paint::Slider(_)) {
-                        self.surface(None, c)
+                    let slider = &controls.slider;
+                    let progress = &controls.progress;
+                    let interactive = matches!(c.paint, Paint::Slider(_));
+                    let fill = if interactive {
+                        self.base(c, r, c.radius, &slider.states, None)?;
+                        slider.fill.as_ref()
                     } else {
-                        self.ink(Color::SURFACE_SUBTLE, c.opacity)
+                        let background = progress.background.as_ref();
+                        self.part(c, r, c.radius, background, Color::SURFACE_SUBTLE, 1.)?;
+                        progress.fill.as_ref()
                     };
-                    dc.FillRoundedRectangle(&rounded(r, c.radius), track);
                     let width = r.width * c.progress.unwrap_or(p.value);
-                    let brush = self.ink(p.color.unwrap_or(c.accent), c.opacity);
-                    if width > 0. {
-                        dc.FillRoundedRectangle(
-                            &rounded(Rect { width, ..r }, c.radius.min(width * 0.5)),
-                            brush,
-                        );
+                    let ink = p.color.unwrap_or(c.accent);
+                    self.part(c, Rect { width, ..r }, c.radius, fill, ink, 1.)?;
+                    if interactive {
+                        self.feedback(c, r, c.radius, &slider.states, 1.)?;
                     }
                     if c.thumb_radius > 0. {
-                        // 定位点与前景共用进度采样，在首尾仍完整显示。
-                        dc.FillEllipse(
-                            &D2D1_ELLIPSE {
-                                point: Vector2::new(r.x + width, r.center().1),
-                                radiusX: c.thumb_radius,
-                                radiusY: c.thumb_radius,
-                            },
-                            brush,
-                        );
+                        // 保留宿主按压弹簧和降低动态效果下的比例，只改变终态直径。
+                        let d = c.thumb_radius * (slider.thumb_size.unwrap_or(14.) / 7.);
+                        let thumb =
+                            Rect::around(Point::new(r.x + width, r.center().1), Size::new(d, d));
+                        let corner = slider.thumb_radius.map_or(d * 0.5, |v| v * c.scale);
+                        self.part(c, thumb, corner, slider.thumb.as_ref().or(fill), ink, 1.)?;
                     }
                 }
                 Paint::ProgressBar(bar) => {
+                    let style = &controls.progress;
                     let value = c.progress.expect("进度条已有宿主采样");
                     let ink = bar.progress.color.unwrap_or(c.accent);
                     let (start, end) = if bar.indeterminate {
@@ -985,35 +1052,31 @@ impl Painter {
                     let segments = bar.segments.max(1);
                     let n = f32::from(segments);
                     // 间距不占读数；窄 Slot 内为每段保留至少一半可绘制宽度。
-                    let gap = (2. * c.scale).min(r.width / (2. * n));
+                    let gap = (style.gap.unwrap_or(2.) * c.scale).min(r.width / (2. * n));
                     let span = (r.width - (n - 1.) * gap) / n;
                     for i in 0..segments {
                         let i = f32::from(i);
                         let x = r.x + i * (span + gap);
                         let local = |v: f32| (v * n - i).clamp(0., 1.);
-                        let fill = |a: f32, b: f32, color, alpha| {
-                            let width = span * (b - a);
-                            if width > 0. {
-                                let rect = Rect {
-                                    x: x + span * a,
-                                    width,
-                                    ..r
-                                };
-                                dc.FillRoundedRectangle(
-                                    &rounded(rect, c.radius.min(width * 0.5)),
-                                    self.ink(color, c.opacity * alpha),
-                                );
-                            }
+                        let piece = |a: f32, b: f32| Rect {
+                            x: x + span * a,
+                            width: span * (b - a),
+                            ..r
                         };
-                        fill(0., 1., bar.track, 1.);
+                        let background = style.background.as_ref();
+                        self.part(c, piece(0., 1.), c.radius, background, bar.track, 1.)?;
                         // 缓冲整层垫在前景下，半透明前景跨越分段时不产生色阶。
                         if let Some(buffer) = c.buffer {
-                            fill(0., local(buffer), ink, 0.4);
+                            let alpha = if style.buffer.is_some() { 1. } else { 0.4 };
+                            let buffer = piece(0., local(buffer));
+                            let paint = style.buffer.as_ref().or(style.fill.as_ref());
+                            self.part(c, buffer, c.radius, paint, ink, alpha)?;
                         }
-                        fill(local(start), local(end), ink, 1.);
+                        let fill = piece(local(start), local(end));
+                        self.part(c, fill, c.radius, style.fill.as_ref(), ink, 1.)?;
                     }
                 }
-                Paint::Ring(p) => self.ring(*p, c, r)?,
+                Paint::Ring(p) => self.ring(*p, c, r, controls.dial(p.gauge))?,
                 Paint::Spinner(color) => {
                     // 弧心从正右方的 135° 匀速前进；进度环从正上方计角。
                     let value = 0.46 + 0.28 * (c.phase * TAU).cos();
@@ -1021,14 +1084,14 @@ impl Painter {
                         value,
                         binding: None,
                         color: *color,
-                        width: None,
+                        width: controls.spinner.stroke_width,
                         start_angle: 225. + 360. * c.phase - 180. * value,
                         clockwise: true,
-                        round: true,
+                        round: controls.spinner.round.unwrap_or(true),
                         segments: 1,
                         gauge: false,
                     };
-                    self.ring(ring, c, r)?;
+                    self.ring(ring, c, r, &controls.spinner)?;
                 }
                 Paint::Series(s) => self.series(s, c, r),
                 Paint::Canvas(canvas) => {
@@ -1259,7 +1322,9 @@ impl Painter {
         .expect("bounded counters");
         let s = std::str::from_utf8(&buf.get_ref()[..buf.position() as usize])
             .expect("formatted UTF-8");
-        let height = TextStyle::Caption.metrics().line_height;
+        let height = TextStyle::Caption
+            .themed(self.layouts.theme().as_deref())
+            .line_height;
         // SAFETY: The caption is drawn into the same SDF-masked cluster target.
         unsafe {
             self.dc.SetTransform(&Matrix3x2::identity());

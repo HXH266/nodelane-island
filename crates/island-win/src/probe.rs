@@ -60,6 +60,15 @@ impl Sample<'_> {
     pub fn presents(&self) -> u64 {
         self.renderer.map_or(0, |r| r.presents)
     }
+    pub fn rasterizations(&self) -> u64 {
+        self.renderer.map_or(0, |r| r.rasterizations)
+    }
+    pub fn adapter(&self) -> Result<String, Error> {
+        Ok(self
+            .renderer
+            .ok_or(Error::Check("no visible render target"))?
+            .adapter()?)
+    }
     fn post(&self, msg: u32, p: Point, key: usize) -> Result<(), Error> {
         let screen = self.display.screen(p);
         let (x, y) = if msg == WM_MOUSEWHEEL {

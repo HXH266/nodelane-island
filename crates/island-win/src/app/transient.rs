@@ -120,6 +120,10 @@ impl App {
                 Ok(Some(t)) => {
                     // 交接不打断同一段 Esc 监听；复核后到达的按键仍能关闭新窗口。
                     self.transient = Some(t);
+                    if self.backdrop {
+                        // 试绘不取样；临时岛显示前，所有窗口须共同通过自排除。
+                        self.set_backdrop(true);
+                    }
                     return;
                 }
                 Ok(None) => return,
@@ -148,16 +152,14 @@ impl App {
         if self.transient_hidden(window.display.rect) {
             return Err(Error::Check("transient monitor hidden"));
         }
-        window.apply_screenshot_hide(self.stage.hide_policy().screenshot);
-        if let Some(renderer) = &self.renderer {
-            window.renderer = Some(renderer.sibling(
-                window.render_window.0,
-                window.display.scale,
-                window.layouts.clone(),
-            )?);
-        } else {
-            window.create_renderer()?;
+        // 临时岛可能先于主窗首帧发布，仍由主窗创建设备并管理桌面取样。
+        if self.renderer.is_none() {
+            self.create_renderer()?;
         }
+        if !self.backdrop {
+            window.apply_screenshot_hide(self.stage.hide_policy().screenshot);
+        }
+        window.create_sibling(self.renderer.as_ref().expect("主窗设备已就绪"))?;
         // 在隐藏窗口完成试绘和空命中区校验。准备失败时原窗口和输入钩子仍然有效。
         window
             .region
@@ -176,7 +178,7 @@ impl App {
             origin,
             now,
             |stage| {
-                renderer.draw_desktop(stage, None, None)?;
+                renderer.draw_desktop(stage, None, None, None)?;
                 #[cfg(test)]
                 if let Some(after) = tests::AFTER_TRANSIENT_DRAW.take() {
                     after();
@@ -235,26 +237,27 @@ impl App {
         let Some(t) = &mut self.transient else { return };
         let origin = t.local_origin();
         let w = &mut t.window;
-        if t.retiring || !self.stage.sync_transient(&mut w.stage, origin, now) {
-            // Retain only the rendered exit spring. Clicks must pass through immediately.
-            if !t.retiring {
-                t.retiring = true;
-                // 其他岛的更多仍使用同一代 Esc 监听；普通外按监听由主窗复核范围。
-                if !self.stage.needs_escape() {
-                    self.hook = None;
-                }
-                // HWND 隐藏后系统可能另选前台，先按原编辑会话归还焦点。
-                w.editor = None;
-                w.keyboard_focus = None;
-                w.input_window.visible(false);
-            }
-            if !w.windows_visible || w.stage.frame().blobs.iter().all(|b| b.opacity == 0.) {
-                self.transient = None;
-                return;
-            }
-        } else {
+        if t.retiring {
+            self.stage.sync_transient_theme(&mut w.stage, now);
+        } else if self.stage.sync_transient(&mut w.stage, origin, now) {
             // 主窗快捷键可以展开另一岛，但不能在临时岛仍持有键盘时再挂载 EDIT。
             self.stage.cancel_autofocus();
+        } else {
+            t.retiring = true;
+            // 其他岛的更多仍使用同一代 Esc 监听；普通外按监听由主窗复核范围。
+            if !self.stage.needs_escape() {
+                self.hook = None;
+            }
+            // HWND 隐藏后系统可能另选前台，先按原编辑会话归还焦点。
+            w.editor = None;
+            w.keyboard_focus = None;
+            w.input_window.visible(false);
+        }
+        if t.retiring
+            && (!w.windows_visible || w.stage.frame().blobs.iter().all(|b| b.opacity == 0.))
+        {
+            self.transient = None;
+            return;
         }
         if (w.captured.is_some() || w.stage.editing() || w.keyboard_focus.is_some())
             && let Err(error) = w.sync_hook(now)

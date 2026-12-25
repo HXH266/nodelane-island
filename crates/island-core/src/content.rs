@@ -7,10 +7,11 @@ use crate::{
     digits::Digits,
     geometry::{Contour, Point},
     layout::{Layout, NodeId, PagerLayout, Paint, Primitive, Slot, ViewPath},
-    motion::{AxisTransform, BoxMotion, Expansion, scaled, translated},
+    motion::{AxisTransform, BoxMotion, Expansion, Motion, scaled, translated},
     scene::{Anchor, BlobId, Body, Presence, SceneBlob},
-    spring::{Limits, Spring},
-    view::{CanvasBrush, CanvasOp, Color, ContentTransition, ImageFit, Rect, Size},
+    spring::{Morph, Spring},
+    theme::{Theme, controls::Surface},
+    view::{Canvas, CanvasBrush, CanvasOp, Color, ContentTransition, ImageFit, Rect, Size},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -73,7 +74,7 @@ pub struct DrawCommand<'a> {
 
 fn font_size(paint: &Paint) -> Option<f32> {
     match paint {
-        Paint::Text(run) => Some(run.text.style.metrics().size),
+        Paint::Text(run) => Some(run.metrics.size),
         Paint::Symbol(symbol) => symbol.size,
         _ => None,
     }
@@ -86,6 +87,15 @@ fn is_text(paint: &Paint) -> bool {
     )
 }
 
+pub(crate) fn more_opacity(body: &Body) -> f32 {
+    // 液桥共用整簇裁剪，行高不足时先收回墨迹。退场时 Blob 缩向三点，单元仍保留完整行高。
+    let Some(row) = body.segments.first() else {
+        return 0.;
+    };
+    let scale = row.geom.height.target / crate::geometry::MIN_COMPACT.height;
+    crate::geometry::smoothstep(22. * scale, 32. * scale, body.geom.height.value)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Effect {
     Activity,
@@ -94,25 +104,38 @@ enum Effect {
     Fade,
 }
 impl Effect {
-    fn values(self, enter: bool, reduced: bool, paint: &Paint) -> (f32, f32, Preset, u64) {
-        if reduced {
-            return (1., 0., Preset::REDUCED_CONTENT, 0);
+    fn delay_ms(self, style: &Motion<'_>) -> f32 {
+        match self {
+            Self::Activity => style.transitions.activity_delay_ms,
+            Self::Expanded => style.transitions.expanded_delay_ms,
+            Self::Blur => style.transitions.blur_delay_ms,
+            Self::Fade => 0.,
         }
-        let (scale, blur, preset, delay) = match (self, enter) {
-            (Self::Activity, true) => (0.88, 6., Preset::CONTENT, 60),
-            (Self::Activity, false) => (0.90, 4., Preset::CONTENT_EXIT, 0),
-            (Self::Expanded, true) => (0.86, 0., Preset::CONTENT, Expansion::CONTENT_DELAY_MS),
-            (Self::Expanded, false) => (1., 0., Preset::EXPAND_FADEOUT, 0),
-            (Self::Blur, true) => (0.94, 6., Preset::CONTENT, 40),
-            (Self::Blur, false) => (0.94, 6., Preset::BLUR_EXIT, 0),
-            (Self::Fade, true) => (0.86, 0., Preset::CONTENT, 0),
-            (Self::Fade, false) => (0.86, 0., Preset::CONTENT_EXIT, 0),
+    }
+
+    fn values(self, enter: bool, style: &Motion<'_>, paint: &Paint) -> (f32, f32, Preset) {
+        let s = style.springs;
+        if style.reduced {
+            return (1., 0., s.reduced_content);
+        }
+        let t = style.transitions;
+        let (scale, blur, preset) = match (self, enter) {
+            (Self::Activity, true) => (t.activity_scale, t.activity_blur, s.content),
+            (Self::Activity, false) => {
+                (t.activity_exit_scale, t.activity_exit_blur, s.content_exit)
+            }
+            (Self::Expanded, true) => (t.expanded_scale, 0., s.content),
+            (Self::Expanded, false) => (1., 0., s.expand_fadeout),
+            (Self::Blur, true) => (t.blur_scale, t.blur, s.content),
+            (Self::Blur, false) => (t.blur_scale, t.blur, s.blur_exit),
+            (Self::Fade, true) => (t.fade_scale, 0., s.content),
+            (Self::Fade, false) => (t.fade_scale, 0., s.content_exit),
         };
         // 文字只随容器和字号变换，入退场保留透明度与时序，不叠加装饰缩放或高斯模糊。
         if is_text(paint) {
-            (1., 0., preset, delay)
+            (1., 0., preset)
         } else {
-            (scale, blur, preset, delay)
+            (scale, blur, preset)
         }
     }
 }
@@ -133,16 +156,19 @@ pub(crate) struct Track {
     accent: Color,
     pub item: Primitive,
     geom: BoxMotion,
-    morph: Preset,
+    morph: Morph,
     alpha: Spring,
     scale: Spring,
-    blur: Spring, // normalized to the 6 DIP maximum
+    blur: Spring, // 保留内置 6 DIP 为归一化单位，主题可超过一个单位。
     font: Spring,
+    font_distance: f32,
     pub progress: Spring,
     // 正文用 progress 表示相对目标的偏移，避免长文上的绝对坐标弹簧因舍入不能停帧。
     pub scroll_y: f32,
     // 一条轨道只绘制一种图元：画布存周期相位，单行文字存累计可见秒数。
     scroll_phase: f64,
+    canvas_visible: Option<bool>,
+    buffer_visible: Option<bool>,
     scroll_since: Option<Duration>,
     text_offset: Option<f32>,
     samples: Vec<Spring>,
@@ -151,6 +177,7 @@ pub(crate) struct Track {
     // 直切只能中断同一节点的内容替换，不能跳过入场或作者指定的透明度变化。
     replacing: bool,
     start: Option<Duration>,
+    phase_entry: bool,
     digits: Digits,
     feedback: Spring,
     button_scale: Spring,
@@ -195,6 +222,112 @@ fn buffer(p: &Paint) -> Option<f32> {
 fn indeterminate(p: &Paint) -> bool {
     matches!(p, Paint::ProgressBar(b) if b.indeterminate)
 }
+
+pub(crate) fn canvas_has_ink(canvas: &Canvas, theme: Option<&Theme>) -> bool {
+    let tile = Rect::new(0., 0., canvas.width, canvas.height);
+    clipped_ink(&canvas.ops, tile, theme)
+}
+
+fn clipped_ink(ops: &[CanvasOp], clip: Rect, theme: Option<&Theme>) -> bool {
+    if clip.width <= 0. || clip.height <= 0. {
+        return false;
+    }
+    // shortcut: 曲线和路径用保守包围盒排除越界墨迹，需识别包围盒内的空洞时再做精确相交。
+    let overlaps = |points: &[(f32, f32)], pad: f32| {
+        points.iter().any(|p| p.0 + pad > clip.x)
+            && points.iter().any(|p| p.0 - pad < clip.right())
+            && points.iter().any(|p| p.1 + pad > clip.y)
+            && points.iter().any(|p| p.1 - pad < clip.bottom())
+    };
+    ops.iter().any(|op| {
+        let (brush, visible) = match *op {
+            CanvasOp::Clip { rect, ref ops } => {
+                return clipped_ink(ops, clip.intersection(rect), theme);
+            }
+            CanvasOp::Rect {
+                rect, ref color, ..
+            } => {
+                let r = clip.intersection(rect);
+                (color, r.width > 0. && r.height > 0.)
+            }
+            CanvasOp::Line {
+                from,
+                to,
+                width,
+                ref color,
+            } => (color, overlaps(&[from, to], width * 0.5)),
+            CanvasOp::Arc {
+                center,
+                radius,
+                width,
+                ref color,
+                ..
+            } => (color, overlaps(&[center], radius + width * 0.5)),
+            CanvasOp::Bezier {
+                from,
+                to,
+                control1,
+                control2,
+                width,
+                ref color,
+            } => (
+                color,
+                overlaps(
+                    &[from, to, control1, control2.unwrap_or(control1)],
+                    width * 0.5,
+                ),
+            ),
+            // D2D 默认斜接上限为半线宽的十倍，不能漏掉穿入裁剪框的尖角。
+            CanvasOp::Path {
+                ref points,
+                fill,
+                width,
+                ref color,
+                ..
+            } => (color, overlaps(points, if fill { 0. } else { width * 5. })),
+        };
+        visible
+            && match brush {
+                CanvasBrush::Solid(color) => color.themed(theme).a > 0,
+                CanvasBrush::Gradient(g) => g.stops.iter().any(|(_, color)| color.a > 0),
+            }
+    })
+}
+
+// 前景和缓冲可以是两幅不同的画布，分别缓存，换快照或换主题时一起失效。
+fn surface_visible(
+    surface: &Surface,
+    rect: Rect,
+    theme: Option<&Theme>,
+    cache: &mut Option<bool>,
+) -> bool {
+    match surface {
+        Surface::Canvas(c) => {
+            *cache.get_or_insert_with(|| c.scale_to(rect).is_some() && canvas_has_ink(c, theme))
+        }
+        Surface::Color(c) => c.themed(theme).a > 0,
+    }
+}
+
+// 自绘前景可能覆盖透明的业务色，也可能整幅透明；续帧按实际前景判断。
+fn fill_visible(
+    item: &Primitive,
+    color: Color,
+    theme: Option<&Theme>,
+    cache: &mut Option<bool>,
+) -> bool {
+    let surface = theme.and_then(|t| match &item.paint {
+        Paint::Spinner(_) => t.controls.spinner.fill.as_ref(),
+        Paint::Ring(r) => t.controls.dial(r.gauge).fill.as_ref(),
+        Paint::Progress(_) | Paint::ProgressBar(_) => t.controls.progress.fill.as_ref(),
+        _ => None,
+    });
+    match surface {
+        Some(s) => surface_visible(s, item.rect, theme, cache),
+        None => color.themed(theme).a > 0,
+    }
+}
+
 fn digits(p: &Paint, reduced: bool) -> Digits {
     match p {
         Paint::Text(t) if !reduced => Digits::new(t),
@@ -253,39 +386,44 @@ impl Track {
         local: Rect,
         effect: Effect,
         now: Duration,
-        reduced: bool,
+        style: &Motion<'_>,
     ) -> Self {
         // 全透明目标不需要入场缩放、模糊或延迟唤醒。
-        let (scale, blur, _, delay) = effect.values(true, reduced || p.opacity == 0., &p.paint);
+        let (scale, blur, delay) = if style.reduced || p.opacity == 0. {
+            (1., 0., 0.)
+        } else {
+            let (scale, blur, _) = effect.values(true, style, &p.paint);
+            (scale, blur, effect.delay_ms(style))
+        };
+        // 倒回入场延迟内再展开时，已回收的图元只补剩余的等待。
+        let resume = plan.resume.filter(|_| effect == Effect::Expanded);
+        let wait = delay - resume.unwrap_or_default() * 1000.;
         Self {
             blob: plan.blob,
             owner: plan.owner.clone(),
             accent: plan.accent,
             item: p.clone(),
             geom: BoxMotion::new(local, p.radius),
-            morph: Preset::MORPH_RETARGET,
+            morph: Morph::Retarget,
             alpha: Spring::with_velocity(0., p.opacity, 0.),
             scale: Spring::with_velocity(scale, 1., 0.),
             blur: Spring::with_velocity(blur / 6., 0., 0.),
             font: Spring::new(font_size(&p.paint).unwrap_or_default()),
+            font_distance: 0.,
             progress: Spring::new(value(&p.paint)),
             scroll_y: 0.,
             scroll_phase: 0.,
+            canvas_visible: None,
+            buffer_visible: None,
             scroll_since: None,
             text_offset: None,
             samples: Vec::new(),
             buffer: buffer(&p.paint).map(Spring::new),
             effect,
             replacing: false,
-            start: (delay > 0).then(|| {
-                let mut wait = Duration::from_millis(delay);
-                // 倒回入场延迟内再展开时，已回收的图元只补剩余的等待。
-                if effect == Effect::Expanded {
-                    wait = wait.saturating_sub(plan.resume);
-                }
-                now.saturating_add(wait)
-            }),
-            digits: digits(&p.paint, reduced),
+            start: style.deadline(now, wait),
+            phase_entry: resume.is_some(),
+            digits: digits(&p.paint, style.reduced),
             feedback: Spring::new(0.),
             button_scale: Spring::new(1.),
             live: true,
@@ -298,14 +436,14 @@ impl Track {
             return_route: None,
         }
     }
-    fn exit(&mut self, effect: Effect, reduced: bool) {
-        let (scale, blur, _, _) = effect.values(false, reduced, &self.item.paint);
+    fn exit(&mut self, effect: Effect, style: &Motion<'_>) {
+        let (scale, blur, _) = effect.values(false, style, &self.item.paint);
         self.alpha.target = 0.;
         self.scale.target = scale;
         self.blur.target = blur / 6.;
         self.effect = effect;
         self.replacing = false;
-        if reduced {
+        if style.reduced {
             self.geom = BoxMotion::new(self.geom.rect(), self.geom.radius.value);
         }
         self.start = None;
@@ -373,14 +511,16 @@ impl Track {
         &mut self,
         dt: f32,
         now: Duration,
-        reduced: bool,
+        style: &Motion<'_>,
         motion: Option<&Expansion>,
         bodies: &[Body],
     ) {
+        let reduced = style.reduced;
+        let springs = style.springs;
         let morph = if reduced {
-            Preset::REDUCED_MORPH
+            springs.reduced_morph
         } else {
-            self.morph
+            self.morph.preset(springs)
         };
         let morph_dt = motion.map_or(dt, |m| m.dt);
         let rewind = motion.and_then(|m| m.rewind.as_ref());
@@ -393,14 +533,15 @@ impl Track {
             {
                 r.migration[0].migrate(&mut self.geom.x, center.x, &body.geom.x);
                 r.migration[1].migrate(&mut self.geom.y, center.y, &body.geom.y);
-                r.horizontal.apply(&mut self.geom.width);
-                r.shape.apply(&mut self.geom.height);
-                r.shape.apply(&mut self.geom.radius);
+                r.horizontal
+                    .apply(&mut self.geom.width, self.geom.distance[2]);
+                r.shape.apply(&mut self.geom.height, self.geom.distance[3]);
+                r.shape.apply(&mut self.geom.radius, self.geom.distance[4]);
                 *center = body.geom.center();
             } else {
                 self.geom.rewind(r, false);
             }
-            r.shape.apply(&mut self.font);
+            r.shape.apply(&mut self.font, self.font_distance);
         } else {
             let expansion =
                 motion.filter(|_| self.migrating && matches!(self.blob, BlobId::Expanded(_)));
@@ -409,68 +550,95 @@ impl Track {
                 morph,
                 morph,
                 expansion.map(|m| m.migration).unwrap_or_default(),
+                style.dip,
             );
             self.font
-                .advance_phase(self.font.target, morph_dt, morph, Limits::DIP);
+                .advance_phase(self.font.target, morph_dt, morph, style.dip);
         }
         for sample in &mut self.samples {
-            sample.advance(dt, Preset::DRAG, Limits::NORMALIZED);
+            sample.advance_scaled(dt, springs.drag, style.normalized);
         }
         let preset = if reduced {
-            Preset::REDUCED_CONTENT
+            springs.reduced_content
         } else if matches!(
             self.item.paint,
             Paint::Toggle(_) | Paint::Segmented(..) | Paint::Choice(_)
         ) {
-            Preset::MICRO
+            style.micro
         } else if matches!(self.item.paint, Paint::Slider(_)) {
-            Preset::DRAG
+            springs.drag
         } else {
-            Preset::CONTENT
+            springs.content
         };
         if matches!(self.item.paint, Paint::ScrollText(_)) {
-            self.progress.advance(dt, Preset::WHEEL, Limits::DIP);
+            self.progress.advance_scaled(dt, springs.wheel, style.dip);
         } else {
-            self.progress.advance(dt, preset, Limits::NORMALIZED);
+            self.progress.advance_scaled(dt, preset, style.normalized);
         }
         if let Some(buffer) = &mut self.buffer {
-            buffer.advance(dt, preset, Limits::NORMALIZED);
+            buffer.advance_scaled(dt, preset, style.normalized);
         }
         let micro = if reduced {
-            Preset::REDUCED_MICRO
+            springs.reduced_micro
         } else if self.feedback.target == 2. {
-            Preset::BUTTON_PRESS
+            springs.button_press
         } else {
-            Preset::MICRO
+            style.micro
         };
-        self.feedback.advance(dt, micro, Limits::NORMALIZED);
-        self.button_scale.advance(dt, micro, Limits::NORMALIZED);
-        self.digits.advance(dt);
+        self.feedback.advance_scaled(dt, micro, style.normalized);
+        // 控件和子内容共用按压弹簧。两轴都足以铺满所在胶囊后无需继续放大，避免坐标溢出。
+        if self.button_scale.target > 1.
+            && let Some(body) = bodies.iter().find(|b| b.id == self.blob)
+        {
+            let x = body.geom.width.target / self.geom.width.target.max(1.);
+            let y = body.geom.height.target / self.geom.height.target.max(1.);
+            self.button_scale.target = self.button_scale.target.min(x.max(y).max(1.));
+        }
+        self.button_scale
+            .advance_scaled(dt, micro, style.normalized);
+        self.digits.advance(dt, springs.digit, style.dip);
         if let Some(r) = rewind
             && !self.live
             && self.effect == Effect::Expanded
         {
-            // 倒放入场的 50 ms 延迟、透明度及缩放；实时读数和按压仍向前推进。
-            self.scale.target = self.effect.values(true, false, &self.item.paint).0;
-            r.content.apply(&mut self.alpha);
-            r.content.apply(&mut self.scale);
-            return;
+            if let Some(curve) = &r.content {
+                // 只倒放入场；实时读数和按压仍向前推进。
+                self.scale.target = self.effect.values(true, style, &self.item.paint).0;
+                curve.apply(&mut self.alpha, self.item.opacity);
+                let distance = 1. - self.scale.target;
+                curve.apply(&mut self.scale, distance);
+                return;
+            }
+            // 周期外入场没有对应的倒放区间，随收起立即独立淡出，归位时一并回收。
+            if r.done {
+                self.alpha.snap(0.);
+                return;
+            }
         }
-        if self.start.is_some_and(|at| now < at) {
-            return;
-        }
-        let dt = if self.effect == Effect::Expanded {
+        let mut dt = if self.effect == Effect::Expanded && style.entry_in_period() {
             morph_dt
         } else {
             dt
         };
-        let dt = self
-            .start
-            .take()
-            .map_or(dt, |at| dt.min(now.saturating_sub(at).as_secs_f32()));
-        let preset = self.effect.values(self.live, reduced, &self.item.paint).2;
+        if let Some(at) = self.start {
+            if self.phase_entry
+                && style.entry_in_period()
+                && let Some(m) = motion
+            {
+                // 展开时期限只负责唤醒；跨过入场点的首帧与几何共用限幅、变速和尾段加速。
+                let Some(entry_dt) = m.entry_dt else { return };
+                dt = entry_dt;
+            } else {
+                if now < at {
+                    return;
+                }
+                dt = dt.min(now.saturating_sub(at).as_secs_f32() * style.speed);
+            }
+            self.start = None;
+        }
+        let preset = self.effect.values(self.live, style, &self.item.paint).2;
         for s in [&mut self.alpha, &mut self.scale, &mut self.blur] {
-            s.advance_phase(s.target, dt, preset, Limits::NORMALIZED);
+            s.advance_phase(s.target, dt, preset, style.normalized);
         }
         if self.replacing && self.appearance_settled() {
             self.replacing = false;
@@ -481,6 +649,8 @@ impl Track {
     }
     fn finish_handoff(&mut self) {
         if let Some(next) = self.handoff.take() {
+            self.canvas_visible = None;
+            self.buffer_visible = None;
             self.sync_scroll(&next.item.paint);
             self.geom = BoxMotion::new(next.local, next.item.radius);
             self.alpha.target = next.item.opacity;
@@ -521,7 +691,7 @@ impl Track {
 
 pub(crate) struct ContentPlan<'a> {
     pub blob: BlobId,
-    pub resume: Duration,
+    pub resume: Option<f32>,
     pub owner: &'a Owner,
     pub layout: &'a Layout,
     pub center: Point,
@@ -636,16 +806,18 @@ pub(crate) struct Content {
     pub pagers: Vec<Pager>,
     pub changed_pages: Vec<BlobId>,
     timing: timing::Sampling,
+    custom_composite: bool,
     paused_scroll: HashMap<(Owner, NodeId), timing::PausedScroll>,
     phase: f64,
     pub(crate) static_preview: bool,
-    indicator_time: f64,
+    sweep_phase: f64,
     sweep: f32,
 }
 
 impl Content {
-    pub fn begin_frame(&mut self, now: Duration, reduced: bool) {
+    pub fn begin_frame(&mut self, now: Duration, reduced: bool, custom_composite: bool) {
         self.timing.begin(now, reduced);
+        self.custom_composite = custom_composite;
     }
 
     pub fn suspend_sampling(&mut self, now: Duration) -> bool {
@@ -802,6 +974,9 @@ impl Content {
         let mut viewport = t.exit_clip;
         let mut offset_y = 0.;
         let mut opacity = t.opacity(body, hit_test);
+        if body.id.more() {
+            opacity *= more_opacity(body);
+        }
         let mut interactive = true;
         if let Some(index) = t.item.page {
             let pager = self.pager(t.blob).filter(|p| p.owns(t))?;
@@ -851,10 +1026,13 @@ impl Content {
         background_covered: impl Fn() -> bool,
         monitor: Rect,
         dt: f32,
+        theme: Option<&Theme>,
     ) -> bool {
+        // 自定义合成可以透出下层或直接采样背景，只有回退到内置合成后才按不透明轮廓判定遮挡。
+        let above = if self.custom_composite { &[] } else { above };
         let mut dirty = false;
         for i in 0..self.tracks.len() {
-            let t = &self.tracks[i];
+            let t = &mut self.tracks[i];
             if t.blob != body.id
                 || t.item.path.slot.is_background()
                     && (!t.live || body.presence != Presence::Live || body.hidden.target <= 0.)
@@ -862,8 +1040,8 @@ impl Content {
                 continue;
             }
             if t.live && t.timed() {
-                if self.exposed(i, body, above, monitor) {
-                    dirty |= self.tracks[i].sample_time(&mut self.timing);
+                if self.exposed(i, body, above, monitor, theme) {
+                    dirty |= self.tracks[i].sample_time(&mut self.timing, theme);
                 } else {
                     self.tracks[i].finish_visible_interval(self.timing.now);
                     self.tracks[i].text_offset = None;
@@ -873,23 +1051,32 @@ impl Content {
             if self.timing.reduced {
                 continue;
             }
+            let mut visible = |color| fill_visible(&t.item, color, theme, &mut t.canvas_visible);
             let period = match &t.item.paint {
-                Paint::Spinner(color) if color.unwrap_or(t.accent).a > 0 => None,
+                Paint::Spinner(color) if visible(color.unwrap_or(t.accent)) => None,
                 Paint::ProgressBar(b)
-                    if b.indeterminate && b.progress.color.unwrap_or(t.accent).a > 0 =>
+                    if b.indeterminate && visible(b.progress.color.unwrap_or(t.accent)) =>
                 {
                     None
                 }
-                Paint::Canvas(c) if !c.ops.is_empty() => {
+                Paint::Canvas(c) => {
                     let Some(scroll) = c.scroll else { continue };
-                    if t.item.path.slot.is_background() && background_covered() {
+                    // 画布可能包含大量指令，只在快照或主题变化后重新判断一次。
+                    if !self.custom_composite
+                        && t.item.path.slot.is_background()
+                        && background_covered()
+                        || !*t
+                            .canvas_visible
+                            .get_or_insert_with(|| canvas_has_ink(c, theme))
+                    {
                         continue;
                     }
                     Some(scroll.period_ms)
                 }
                 _ => continue,
             };
-            if !self.exposed(i, body, above, monitor) {
+            let phase = t.scroll_phase;
+            if !self.exposed(i, body, above, monitor, theme) {
                 continue;
             }
             dirty = true;
@@ -900,13 +1087,20 @@ impl Content {
                 && dt > 0.
             {
                 self.tracks[i].scroll_phase =
-                    (t.scroll_phase + f64::from(dt) * 1000. / f64::from(ms.get())).fract();
+                    (phase + f64::from(dt) * 1000. / f64::from(ms.get())).fract();
             }
         }
         dirty
     }
 
-    fn exposed(&self, i: usize, body: &Body, above: &[SceneBlob], monitor: Rect) -> bool {
+    fn exposed(
+        &self,
+        i: usize,
+        body: &Body,
+        above: &[SceneBlob],
+        monitor: Rect,
+        theme: Option<&Theme>,
+    ) -> bool {
         let t = &self.tracks[i];
         let Some(page) = self.page_sample(t, body, self.timing.reduced, false) else {
             return false;
@@ -922,11 +1116,12 @@ impl Content {
         {
             return false;
         }
-        // 前景端盖可能包住整圆而没包住外接矩形；圆弧还要扣除半个最小线宽。
+        // 前景端盖可能包住整圆而没包住外接矩形。内置线宽至少为 2 DIP，
+        // 主题指定的线宽由 Ring::stroke 限至半径，小表盘仍能留下弧线。
         if matches!(t.item.paint, Paint::Spinner(_)) {
             let center = rect.midpoint();
             let radius = rect.width.min(rect.height) * 0.5;
-            if radius <= scale
+            if (radius <= scale && theme.is_none_or(|t| t.controls.spinner.stroke_width.is_none()))
                 || above
                     .iter()
                     .any(|b| b.opacity == 1. && b.contour.sdf(center) <= -radius)
@@ -941,7 +1136,7 @@ impl Content {
             return false;
         }
         // 与绘制入口一致，视口边缘保留三倍模糊半径和 1 DIP 抗锯齿余量。
-        let pad = 18. * t.blur.value.clamp(0., 1.) + 1.;
+        let pad = 18. * t.blur.value.max(0.) + 1.;
         rect.right() > monitor.x
             && rect.x < monitor.right()
             && rect.bottom() > monitor.y
@@ -952,10 +1147,17 @@ impl Content {
             && (t.blur.value > 0.
                 || !self.tracks[i + 1..]
                     .iter()
-                    .any(|front| self.covers_ink(front, body, rect, t.item.path.slot)))
+                    .any(|front| self.covers_ink(front, body, rect, t.item.path.slot, theme)))
     }
 
-    fn covers_ink(&self, t: &Track, body: &Body, rect: Rect, slot: Slot) -> bool {
+    fn covers_ink(
+        &self,
+        t: &Track,
+        body: &Body,
+        rect: Rect,
+        slot: Slot,
+        theme: Option<&Theme>,
+    ) -> bool {
         let canvas = match &t.item.paint {
             Paint::Canvas(c) if c.scroll.is_none() => Some(c),
             Paint::Image(image, ImageFit::Cover | ImageFit::Stretch) if image.opaque => None,
@@ -964,6 +1166,8 @@ impl Content {
         // 翻页渐隐区不是实心遮挡；只有无页遮罩、完全不透明的图层能截停下层动画。
         if t.blob != body.id
             || t.blur.value > 0.
+            // 着色器可单独采样背景切片，正文不能截停另一张纹理上的滚动。
+            || self.custom_composite && slot.is_background() && !t.item.path.slot.is_background()
             || self
                 .page_sample(t, body, self.timing.reduced, false)
                 .is_none_or(|p| p.opacity != 1. || p.clip.is_some())
@@ -987,7 +1191,11 @@ impl Content {
         // 背景各层共用同一轮廓裁剪，且始终在正文之后。
         if t.item.path.slot.is_background() {
             return slot.is_background()
-                && covers(&canvas.ops, Rect::new(0., 0., canvas.width, canvas.height));
+                && covers(
+                    &canvas.ops,
+                    Rect::new(0., 0., canvas.width, canvas.height),
+                    theme,
+                );
         }
         // 先检查实际裁剪框，留出抗锯齿边缘；再按绘制时的两轴缩放反算局部墨迹。
         let r = rect.outset(1.);
@@ -1003,19 +1211,19 @@ impl Content {
             r.height * sy,
         );
         // 裁剪不移动原点。每一层都须包含全部墨迹，描边和路径的包围盒不能证明遮挡。
-        fn covers(ops: &[CanvasOp], ink: Rect) -> bool {
+        fn covers(ops: &[CanvasOp], ink: Rect, theme: Option<&Theme>) -> bool {
             ops.iter().any(|op| match *op {
                 CanvasOp::Clip { rect, ref ops } => {
                     rect.contains(ink.x, ink.y)
                         && rect.contains(ink.right(), ink.bottom())
-                        && covers(ops, ink)
+                        && covers(ops, ink, theme)
                 }
                 CanvasOp::Rect {
                     rect,
                     corner,
                     color: CanvasBrush::Solid(color),
                 } => {
-                    color.a == 255
+                    color.themed(theme).a == 255
                         && corner >= 0.
                         && 2. * corner <= rect.width.min(rect.height)
                         && Contour::new(rect, corner, 2.).ink_distance(ink) <= 0.
@@ -1023,7 +1231,7 @@ impl Content {
                 _ => false,
             })
         }
-        covers(&canvas.ops, ink)
+        covers(&canvas.ops, ink, theme)
     }
 
     pub fn move_to_monitor(&mut self, bodies: &[Body], moving: Option<Anchor>) {
@@ -1146,10 +1354,11 @@ impl Content {
         plans: &[ContentPlan<'_>],
         bodies: &[Body],
         now: Duration,
-        reduced: bool,
+        style: &Motion<'_>,
         blur: &[BlobId],
         open_page: HashMap<BlobId, u8>,
     ) -> bool {
+        let reduced = style.reduced;
         let pages_changed = self.sync_pagers(plans, reduced, &open_page);
         let owners: HashSet<_> = self
             .tracks
@@ -1160,6 +1369,8 @@ impl Content {
         let new_owners: HashSet<_> = plans.iter().map(|p| p.owner).collect();
         for (order, t) in self.tracks.iter_mut().enumerate() {
             t.seen = false;
+            t.canvas_visible = None;
+            t.buffer_visible = None;
             t.paint_order = order;
         }
         let mut capsule_background = HashMap::new();
@@ -1223,7 +1434,7 @@ impl Content {
                             alpha.value == 0. && alpha.velocity() == 0.
                         })
                 {
-                    let mut t = Track::new(plan, p, local, fx, now, reduced);
+                    let mut t = Track::new(plan, p, local, fx, now, style);
                     if let Some(i) = index {
                         let mut old = self.tracks.swap_remove(i);
                         // 键盘翻页通知可能早于首帧，尚未露出的下一页也要和视口同步伸缩。
@@ -1266,6 +1477,8 @@ impl Content {
                             !a.cells.is_empty()
                                 && !b.cells.is_empty()
                                 && a.text.style == b.text.style
+                                // 主题切换可能改变行高，旧字格的滚动距离不能沿用。
+                                && a.metrics.line_height == b.metrics.line_height
                         });
                     let replace_text =
                         !moved && texts.is_some_and(|(a, b)| a.text.content != b.text.content);
@@ -1354,7 +1567,7 @@ impl Content {
                             && direct(&t.item.paint).is_some()
                             && (t.replacing || t.alpha.value >= t.item.opacity * 0.5);
                         let fx = Effect::Fade;
-                        t.exit(fx, reduced);
+                        t.exit(fx, style);
                         t.fixed_center = None;
                         t.seen = true;
                         // A → B → A reverses the existing A layer at its live velocity.
@@ -1375,7 +1588,7 @@ impl Content {
                             returning.live = true;
                             returning
                         } else {
-                            Track::new(plan, p, local, fx, now, reduced)
+                            Track::new(plan, p, local, fx, now, style)
                         };
                         incoming.replacing = replacing;
                         next.push(incoming);
@@ -1405,11 +1618,12 @@ impl Content {
                                 t.rebase(old, new, reduced);
                             }
                             t.morph = if !migration {
-                                Preset::MORPH_MERGE
+                                Morph::Merge
                             } else if matches!(blob, BlobId::Expanded(_)) {
-                                Preset::MORPH_EXPAND
+                                // 换主时跟随当前展开体的重排弹簧，首次入场则随展开弹簧。
+                                morph.unwrap_or(Morph::Expand)
                             } else {
-                                Preset::MORPH_COLLAPSE
+                                Morph::Collapse
                             };
                             t.blob = *blob;
                         } else if let Some(morph) = morph {
@@ -1420,7 +1634,8 @@ impl Content {
                             let size = font_size(&p.paint).unwrap_or_default();
                             if reduced || size == 0. || t.font.target == 0. {
                                 t.font.snap(size);
-                            } else {
+                            } else if t.font.target != size {
+                                t.font_distance = (t.font.target - size).abs();
                                 t.font.target = size;
                             }
                         }
@@ -1506,7 +1721,7 @@ impl Content {
                         continue;
                     }
                 }
-                next.push(Track::new(plan, p, local, fx, now, reduced));
+                next.push(Track::new(plan, p, local, fx, now, style));
             }
         }
         self.tracks.retain(|t| {
@@ -1565,7 +1780,7 @@ impl Content {
             } else {
                 Effect::Activity
             };
-            t.exit(fx, reduced);
+            t.exit(fx, style);
             t.fixed_center = if reduced && matches!(t.blob, BlobId::Expanded(_)) {
                 bodies
                     .iter()
@@ -1624,7 +1839,31 @@ impl Content {
         }
     }
 
-    pub fn reduce(&mut self, reduced: bool, bodies: &[Body]) {
+    pub fn retime(
+        &mut self,
+        now: Duration,
+        old: &Motion<'_>,
+        new: &Motion<'_>,
+        expansions: &[Expansion],
+    ) {
+        // 换主题只调整尚未兑现的期限，已经出场的墨迹从实时位置和速度续接。
+        for t in &mut self.tracks {
+            let Some(at) = t.start else { continue };
+            let elapsed = if t.phase_entry
+                && old.entry_in_period()
+                && new.entry_in_period()
+                && let Some(m) = expansions.iter().find(|m| m.anchor == *t.blob.anchor())
+            {
+                m.time * 1000.
+            } else {
+                old.elapsed_ms(now, at, t.effect.delay_ms(old))
+            };
+            t.start = new.deadline(now, t.effect.delay_ms(new) - elapsed);
+        }
+    }
+
+    pub fn reduce(&mut self, style: &Motion<'_>, bodies: &[Body]) {
+        let reduced = style.reduced;
         if reduced {
             self.freeze_migrations(bodies);
         }
@@ -1677,7 +1916,7 @@ impl Content {
                     t.digits = digits(&t.item.paint, false);
                 }
                 if !t.live {
-                    let (scale, blur, ..) = t.effect.values(false, false, &t.item.paint);
+                    let (scale, blur, ..) = t.effect.values(false, style, &t.item.paint);
                     t.scale.target = scale;
                     t.blur.target = blur / 6.;
                 }
@@ -1689,6 +1928,7 @@ impl Content {
         hover: Option<(&BlobId, &Owner, &NodeId)>,
         press: Option<(&BlobId, &Owner, &NodeId)>,
         reduced: bool,
+        press_scale: f32,
     ) {
         // 只驱动会绘制反馈的控件；开关迁回只读锚点后也要释放原来的悬停和按压。
         for t in self.tracks.iter_mut().filter(|t| {
@@ -1713,7 +1953,7 @@ impl Content {
                     t.item.paint,
                     Paint::Button(_) | Paint::Toggle(_) | Paint::Choice(_)
                 ) {
-                0.94
+                press_scale
             } else {
                 1.
             };
@@ -1815,45 +2055,50 @@ impl Content {
 
     pub fn advance(
         &mut self,
+        frame_dt: f32,
         dt: f32,
         now: Duration,
-        reduced: bool,
+        style: &Motion<'_>,
         bodies: &[Body],
         expansions: &[Expansion],
     ) {
-        let frame_dt = crate::spring::frame_dt(dt);
+        let reduced = style.reduced;
+        let springs = style.springs;
         for p in &mut self.pagers {
             let preset = if reduced {
-                Preset::REDUCED_CONTENT
+                springs.reduced_content
             } else if p.drag_origin.is_some() {
-                Preset::DRAG
+                springs.drag
             } else {
-                Preset::WHEEL
+                springs.wheel
             };
-            p.position.advance(dt, preset, Limits::NORMALIZED);
+            p.position
+                .advance_scaled(frame_dt, preset, style.normalized);
             // 顶行重排时用与页内容相同的弹簧推进裁剪和行程，避免两页短暂重叠。
             if !p.viewport.settled() {
                 let morph = if reduced {
-                    Preset::REDUCED_MORPH
+                    springs.reduced_morph
                 } else {
                     bodies
                         .iter()
                         .find(|b| b.id == p.blob)
-                        .map_or(Preset::MORPH_RETARGET, |b| b.shape)
+                        .map_or(springs.morph_retarget, |b| b.shape.preset(springs))
                 };
                 let phase = expansions
                     .iter()
                     .find(|m| !reduced && m.anchor == *p.blob.anchor())
                     .map_or(frame_dt, |m| m.dt);
-                p.viewport.advance(phase, morph, morph, Size::default());
+                p.viewport
+                    .advance(phase, morph, morph, Size::default(), style.dip);
             }
         }
         // 合成器停帧时不补时；用有界双精度相位，长时间运行不损失高刷分辨率。
         if !reduced && self.timing.cycling && dt.is_finite() && dt > 0. {
-            // 1.2 秒转圈、1.6 秒折返共用时钟，4.8 秒同时回到起点。
-            self.indicator_time = (self.indicator_time + f64::from(dt)) % 4.8;
-            self.phase = (self.indicator_time / 1.2).fract();
-            self.sweep = Preset::sweep(self.indicator_time);
+            // 只累计圈数，换主题改周期时保留当前角度和短条位置。
+            let step = |ms| f64::from(dt) * 1000. / f64::from(ms);
+            self.phase = (self.phase + step(style.transitions.spinner_period_ms)).fract();
+            self.sweep_phase = (self.sweep_phase + step(style.transitions.sweep_period_ms)).fract();
+            self.sweep = Preset::sweep(self.sweep_phase);
         }
         for t in &mut self.tracks {
             if reduced && t.waiting_for_destination(bodies) {
@@ -1879,7 +2124,7 @@ impl Content {
             let waiting = departure.is_some() && matches!(t.blob, BlobId::Anchor(_))
                 || departing_ink.is_some();
             t.geom.hold_horizontal(waiting);
-            t.advance(frame_dt, now, reduced, motion.filter(|_| !reduced), bodies);
+            t.advance(frame_dt, now, style, motion.filter(|_| !reduced), bodies);
             if let Some((_, after)) = departing_ink {
                 AxisTransform::SCREEN.rebase(&mut t.geom.x, after);
             }
@@ -1919,13 +2164,14 @@ impl Content {
             // 遮挡和接管使用同一块热区，入场缩放不能让边缘点击穿透到提醒本体。
             return (rect, sy);
         }
+        // 欠阻尼缩放越过零时禁止镜像，命中与绘制使用同一正倍率。
+        let appearance = t.scale.value.max(f32::EPSILON);
         if hit_test && matches!(t.item.paint, Paint::Button(_)) {
             // 沿用实时布局，但按钮和所在单元的按压收缩不能把静止指针挤出热区。
-            let scale = t.scale.value;
-            return (scaled(rect, rect.midpoint(), scale), scale * sy);
+            return (scaled(rect, rect.midpoint(), appearance), appearance * sy);
         }
         if hit_test && matches!(&t.item.paint, Paint::Canvas(c) if c.hover) {
-            let scale = if t.replacing { 1. } else { t.scale.value };
+            let scale = if t.replacing { 1. } else { appearance };
             return (scaled(rect, rect.midpoint(), scale), scale * sy);
         }
         let mut ancestor = t.item.parent_button.as_ref();
@@ -1940,22 +2186,22 @@ impl Content {
             rect = scaled(
                 rect,
                 Point::new(center.x + c.x * sx, center.y + c.y * sy),
-                b.button_scale.value,
+                b.button_scale.value.max(f32::EPSILON),
             );
-            inherited_scale *= b.button_scale.value;
+            inherited_scale *= b.button_scale.value.max(f32::EPSILON);
             ancestor = b.item.parent_button.as_ref();
         }
         let segment = body.segments.iter().find(|s| s.owner == t.owner);
         if let Some(segment) = segment.filter(|s| s.scale.value != 1.) {
-            let pivot = body.segment(segment, reduced).rect.midpoint();
-            rect = scaled(rect, pivot, segment.scale.value);
-            inherited_scale *= segment.scale.value;
+            let segment = body.segment(segment, reduced);
+            rect = scaled(rect, segment.rect.midpoint(), segment.scale);
+            inherited_scale *= segment.scale;
         }
         // 开关和分段选项命中直接采样按压前的胶囊。逆算缩放会在像素中心恰落边界时丢失精度。
         let scale = if hit_test && matches!(t.item.paint, Paint::Toggle(_) | Paint::Choice(_)) {
-            t.scale.value
+            appearance
         } else {
-            t.scale.value * t.button_scale.value
+            appearance * t.button_scale.value.max(f32::EPSILON)
         };
         let rect = scaled(rect, rect.midpoint(), scale);
         (rect, scale * sy * inherited_scale)
@@ -2018,10 +2264,6 @@ impl Content {
                 continue;
             };
             let mut alpha = page.opacity;
-            if body.id.more() {
-                // 液桥共用整簇裁剪，行高不足时先收回文字，避免墨迹穿入相邻单元。
-                alpha *= crate::geometry::smoothstep(22., 32., body.geom.height.value);
-            }
             let disabled = t.item.paint.blocks_input();
             let reserved =
                 disabled || hit_test && (t.alert_control() || t.item.paint.editor().is_some());
@@ -2073,7 +2315,10 @@ impl Content {
                     let extra = t.feedback.value.clamp(0., 2.) * scale;
                     rect.y -= extra * 0.5;
                     rect.height += extra;
-                    radius = rect.height * 0.5;
+                    // 只有原本就是胶囊的轨道随增厚保持圆头，直角和小圆角保留布局采样。
+                    if t.item.radius >= t.item.rect.height * 0.5 {
+                        radius += extra * 0.5;
+                    }
                 }
                 // 仅在拖动时长出定位点，松手即隐藏，避免悬停弹簧过冲或回落时露点。
                 if t.live && t.feedback.target == 2. {
@@ -2088,10 +2333,10 @@ impl Content {
             let frozen = t.handoff.as_ref().and_then(|h| h.source_font_size);
             let (font_size, type_ratio, ink_scale) = match &t.item.paint {
                 Paint::Text(run) => {
-                    let target = run.text.style.metrics().size;
+                    let target = run.metrics.size;
                     match frozen {
                         Some(size) => (frozen, size / target, scale),
-                        None => (None, 1., scale * (t.font.value / target)),
+                        None => (None, 1., scale * (t.font.value.max(0.) / target)),
                     }
                 }
                 Paint::Symbol(_) => (Some(frozen.unwrap_or(t.font.value).max(0.)), 1., scale),
@@ -2129,11 +2374,12 @@ impl Content {
                 now,
                 text_offset: if reduced { None } else { t.text_offset },
                 rect,
-                radius,
+                // 换主题时圆角弹簧可能过冲，绘制和命中共用当前短边允许的范围。
+                radius: radius.min(rect.capsule_radius()).max(0.),
                 opacity: alpha,
                 scale: ink_scale,
                 font_size,
-                blur: t.blur.value.clamp(0., 1.) * 6.,
+                blur: t.blur.value.max(0.) * 6.,
                 layout_size: Size::new(
                     if matches!(t.item.paint, Paint::ScrollText(_)) {
                         t.item.rect.width - crate::layout::SCROLL_GUTTER
@@ -2178,7 +2424,7 @@ impl Content {
                 samples: &t.samples,
                 buffer: t.buffer.map(|b| b.value.clamp(progress, 1.)),
                 thumb_radius,
-                button_scale: t.button_scale.value,
+                button_scale: t.button_scale.value.max(f32::EPSILON),
                 button_feedback: if t.item.path.slot == Slot::Overflow {
                     body.segments
                         .iter()
@@ -2202,7 +2448,7 @@ impl Content {
             // 数字滚动只拆绘制，不拆命中；固定宽度读数的留白仍属于整段文字。
             let line = match cmd.paint {
                 Paint::Text(run) if !hit_test && !t.digits.columns.is_empty() => {
-                    run.text.style.metrics().line_height
+                    run.metrics.line_height
                 }
                 _ => {
                     draw(cmd);

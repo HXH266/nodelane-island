@@ -62,7 +62,10 @@ impl<M: TextMeasurer> Stage<M> {
             Anchor::Dock => {
                 let dock = self.committed_dock_position();
                 let target = self.last_targets.first().filter(|t| t.id.dock());
-                let size = target.map_or(MIN_COMPACT, |t| Size::new(t.rect.width, t.rect.height));
+                let size = target.map_or_else(
+                    || self.idle_zone_size(),
+                    |t| Size::new(t.rect.width, t.rect.height),
+                );
                 // 拖动预览逐像素改写 dock_position，快照只能使用松手前已提交的位置。
                 let home = if self.dock_drag.is_some() {
                     self.dock_position_rect(dock, self.viewport, size)

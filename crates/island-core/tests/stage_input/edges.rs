@@ -534,7 +534,8 @@ fn taskbar_folds_then_retreats_and_recovers_on_the_same_side() {
     h.ticks(180);
     let r = h.blob(&DOCK).contour.rect();
     near(r.x, -182.);
-    assert!(r.width <= 480. && r.width > 168. && r.y >= 1032.);
+    near(h.stage.taskbar_slot().unwrap().width, 804.);
+    assert!(r.width <= 804. && r.width > 168. && r.y >= 1032.);
     let mut resized = viewport();
     resized.work.height -= 16.;
     h.input(Input::Viewport(resized));
@@ -656,6 +657,415 @@ fn activity_hold_ignores_folded_members_but_includes_minimal_ones() {
 }
 
 #[test]
+fn theme_feedback_fits_each_screen_axis_through_overshoot_release_and_reset() {
+    use island_core::{SpringPreset, theme::Theme};
+
+    for (position, scale, damping, press) in [
+        (DockPosition::TopCenter, 1000., 1., false),
+        (DockPosition::TopCenter, f32::MAX, 0.12, true),
+        (DockPosition::LeftCenter, f32::MAX, 0.12, false),
+    ] {
+        let mut h = Host::new(false);
+        h.input(Input::DockPosition(position));
+        h.upsert(vertical("timer", 1));
+        h.ticks(180);
+        let base = h.blob(&DOCK).contour;
+        let work = viewport().work;
+        let spring = SpringPreset {
+            response: 0.01,
+            damping_fraction: damping,
+        };
+        let mut theme = Theme {
+            hover_scale: Some(if press { 1. } else { scale }),
+            press_scale: Some(scale),
+            micro: Some(spring),
+            press: Some(spring),
+            ..Default::default()
+        };
+        theme.transitions.max_speed_normalized = 0.;
+        h.input(Input::Theme(Some(theme.into())));
+        h.input(Input::Move(base.center));
+        if press {
+            h.input(left_down(base.center));
+        }
+        let check = |h: &mut Host, frames| {
+            for _ in 0..frames {
+                h.tick();
+                let r = h.blob(&DOCK).contour.rect();
+                let bounds = work.outset(0.001);
+                assert!(r.width > 0. && r.height > 0.);
+                assert!(bounds.contains(r.x, r.y) && bounds.contains(r.right(), r.bottom()));
+                assert!(h.stage.theme_motion(DOCK).scale.is_finite());
+                let canvas = h.stage.frame().clusters[0].bounds;
+                let bleed = 2. * island_core::geometry::BLEED;
+                assert!(canvas.width <= bounds.width + bleed);
+                assert!(canvas.height <= bounds.height + bleed);
+            }
+        };
+        check(&mut h, 90);
+        let grown = h.blob(&DOCK).contour.rect();
+        let fit = (work.width / base.blob.width).min(work.height / base.blob.height);
+        near(grown.width, base.blob.width * fit);
+        near(grown.height, base.blob.height * fit);
+        let added = grown.midpoint();
+        assert!(base.sdf(added) > 0.);
+        assert_eq!(
+            h.stage.hit_test(added).unwrap().owner,
+            Some(Owner::Activity(id("timer")))
+        );
+        assert!(
+            h.stage
+                .hit_test(Point::new(grown.right() + 1., added.y))
+                .is_none()
+        );
+        assert!(!h.tick());
+
+        if press {
+            h.input(Input::CaptureLost);
+        } else {
+            h.input(Input::Theme(None));
+        }
+        check(&mut h, 240);
+        near(
+            h.blob(&DOCK).contour.blob.width,
+            base.blob.width * if press { 1. } else { 1.025 },
+        );
+        assert!(!h.tick());
+        h.input(Input::Leave);
+        check(&mut h, 180);
+        assert_eq!(h.blob(&DOCK).contour, base);
+        assert!(!h.tick());
+        if press {
+            // 首次过冲就松手，展开体会继承本帧倍率，固定画布也须留在本屏。
+            h.input(left_down(base.center));
+            h.tick();
+            h.input(Input::Up(base.center));
+            for _ in 0..180 {
+                h.tick();
+                let canvas = h.stage.frame().clusters[0].morph_bounds.unwrap();
+                let limit = work.outset(island_core::geometry::BLEED + 0.001);
+                assert!(canvas.width <= limit.width && canvas.height <= limit.height);
+            }
+            assert!(!h.tick());
+        }
+    }
+}
+
+#[test]
+fn corner_hover_keeps_the_original_round_edge_under_a_stationary_pointer() {
+    let mut h = Host::new(false);
+    h.input(Input::DockPosition(DockPosition::TopLeft));
+    h.upsert(snapshot("timer", 1));
+    h.input(Input::Theme(Some(
+        island_core::theme::Theme {
+            hover_scale: Some(1000.),
+            ..Default::default()
+        }
+        .into(),
+    )));
+    h.ticks(180);
+    let base = h.blob(&DOCK).contour.rect();
+    let p = Point::new(base.x + 5.5, base.y + 5.5);
+    h.input(Input::Move(p));
+    for _ in 0..180 {
+        h.tick();
+        assert_eq!(h.stage.hit_test(p).unwrap().blob, DOCK);
+    }
+    assert!(h.blob(&DOCK).contour.blob.width > base.width);
+    assert_eq!(h.ticks(72), 0);
+}
+
+#[test]
+fn extreme_press_scale_stays_local_to_the_pressed_segment() {
+    let mut h = Host::new(false);
+    h.upsert(snapshot("a", 2));
+    h.upsert(snapshot("b", 1));
+    let mut theme = island_core::theme::Theme {
+        press_scale: Some(f32::MAX),
+        ..Default::default()
+    };
+    theme.transitions.max_speed_normalized = 0.;
+    h.input(Input::Theme(Some(theme.into())));
+    h.ticks(180);
+    let base = h.blob(&DOCK).contour;
+    let r = h.segment("b").rect;
+    h.input(left_down(r.midpoint()));
+    h.ticks(180);
+    assert_eq!(h.blob(&DOCK).contour, base);
+    near(h.segment("a").scale, 1.);
+    near(
+        h.segment("b").scale,
+        (base.blob.width / r.width).max(base.blob.height / r.height),
+    );
+    assert!(!h.tick());
+}
+
+#[test]
+fn enlarged_detached_blob_changes_screen_before_the_first_drag_frame() {
+    let (a, b) = (viewport(), small_monitor());
+    let mut h = Host::new(false);
+    h.stage.set_desktop(a, [(1, a), (2, b)], h.now);
+    h.input(restore(id("timer"), Placement::clamped(0.5, 0.5)));
+    h.upsert(snapshot("timer", 1));
+    h.input(Input::Theme(Some(
+        island_core::theme::Theme {
+            hover_scale: Some(f32::MAX),
+            ..Default::default()
+        }
+        .into(),
+    )));
+    h.ticks(180);
+    let anchor = h.anchor("timer");
+    let blob = BlobId::Anchor(anchor);
+    let origin = h.center(anchor);
+    h.input(Input::Move(origin));
+    h.ticks(240);
+    near(h.blob(&blob).contour.blob.width, a.work.width);
+
+    let p = b.work.midpoint();
+    h.input(left_down(origin));
+    h.input(Input::Move(p));
+    for _ in 0..5 {
+        let r = h.blob(&blob).contour.rect();
+        let work = b.work.outset(0.001);
+        assert!(work.contains(r.x, r.y) && work.contains(r.right(), r.bottom()));
+        assert_eq!(h.stage.hit_test(p).unwrap().blob, blob);
+        // 换屏立即断开原屏液桥，首帧画布也不能跨过两屏之间的逻辑空隙。
+        assert_eq!(h.stage.frame().clusters.len(), 2);
+        h.tick();
+    }
+    h.input(Input::Up(p));
+    h.ticks(240);
+    near(h.blob(&blob).contour.blob.width, b.work.width);
+    assert!(!h.tick());
+}
+
+#[test]
+fn feedback_refits_when_the_work_area_changes_without_moving_the_dock() {
+    let mut h = Host::new(false);
+    h.upsert(snapshot("timer", 1));
+    h.input(Input::Theme(Some(
+        island_core::theme::Theme {
+            hover_scale: Some(1000.),
+            ..Default::default()
+        }
+        .into(),
+    )));
+    h.ticks(180);
+    let mut screen = viewport();
+    let p = h.center(Anchor::Dock);
+    screen.work.height = 130.;
+    h.input(Input::Viewport(screen));
+    h.input(Input::Move(p));
+    h.ticks(240);
+    near(h.blob(&DOCK).contour.blob.height, 130.);
+    h.input(Input::Viewport(viewport()));
+    h.ticks(240);
+    near(h.blob(&DOCK).contour.blob.width, screen.work.width);
+    h.input(Input::Viewport(screen));
+    near(h.blob(&DOCK).contour.blob.height, 130.);
+    h.ticks(240);
+    assert!(!h.tick());
+}
+
+#[test]
+fn taskbar_remeasurement_revokes_a_retiring_detached_slot() {
+    let mut h = Host::new(false);
+    h.stage.set_taskbars(taskbar(184.));
+    h.input(Input::DockPosition(DockPosition::TaskbarRight));
+    drop_activity(&mut h, "timer", LEFT_DROP);
+    let timer = BlobId::Anchor(h.anchor("timer"));
+    h.input(Input::Command(HostCommand::End(id("timer"))));
+    h.tick();
+    assert!(h.blob(&timer).taskbar_slot.is_some());
+    h.stage.set_taskbars(taskbar(0.));
+    assert!(h.blob(&timer).taskbar_slot.is_none());
+    assert!(h.blob(&DOCK).taskbar_slot.is_some());
+    h.ticks(180);
+    assert!(!h.tick());
+}
+
+#[test]
+fn taskbar_focus_follows_the_expanded_body_after_absorption() {
+    let mut h = Host::new(false);
+    h.stage.set_taskbars(taskbar(184.));
+    h.input(Input::DockPosition(DockPosition::TaskbarLeft));
+    let mut a = snapshot("migrating", 1);
+    a.views.compact_leading = Some(View::text("name", TextStyle::Label).key("name"));
+    a.views.expanded.center = Some(View::text("name", TextStyle::Title).key("name"));
+    h.upsert(a);
+    h.ticks(180);
+    h.input(Input::BeginNavigation);
+    assert!(h.stage.focus_ring().unwrap().taskbar_slot.is_some());
+    h.input(Input::Key(NavigationKey::Enter));
+    h.ticks(180);
+    let ring = h.stage.focus_ring().unwrap();
+    assert_eq!(ring.outline_of, Some(CARD));
+    assert!(ring.taskbar_slot.is_none());
+}
+
+#[test]
+fn taskbar_resize_invalidates_a_stationary_secondary_surface() {
+    let (a, mut b) = (viewport(), small_monitor());
+    let mut h = Host::new(false);
+    h.stage.set_desktop(a, [(1, a), (2, b)], h.now);
+    drop_activity(&mut h, "timer", Point::new(b.work.midpoint().x, b.work.y));
+    h.input(Input::Leave);
+    h.ticks(240);
+    let timer = BlobId::Anchor(h.anchor("timer"));
+    let original = h.blob(&timer).contour;
+    assert!(b.work.contains(original.center.x, original.center.y));
+    assert!(!h.tick());
+    b.work.height -= 12.;
+    h.stage.resize_desktop(a, [(1, a), (2, b)], h.now);
+    assert!(h.tick());
+    assert_eq!(h.blob(&timer).contour, original);
+    let frame = h.stage.frame();
+    assert!(frame.clusters.iter().any(|c| {
+        c.taskbar_top == b.taskbar_top()
+            && c.dirty
+            && c.blobs().iter().any(|&i| frame.blobs[i].id == timer)
+    }));
+    assert!(!h.tick());
+}
+
+#[test]
+fn taskbar_preview_accepts_an_exact_physical_fit_before_measurement() {
+    let mut h = Host::new(false);
+    let mut screen = viewport();
+    screen.monitor.height = 800. / 1.5;
+    screen.work.height = 764. / 1.5 - screen.work.y;
+    assert!(screen.monitor.bottom() - screen.work.bottom() < 24.);
+    h.input(Input::Viewport(screen));
+    let mut theme = island_core::theme::Theme::default();
+    theme.layout.capsule.compact_height = 24.;
+    h.input(Input::Theme(Some(theme.into())));
+    h.ticks(180);
+    h.input(Input::Down(h.center(Anchor::Dock), Gesture::Right));
+    h.input(Input::Up(Point::new(1200., 520.)));
+    assert_eq!(dock_drop(&mut h), DockPosition::TaskbarRight);
+}
+
+#[test]
+fn taskbar_uses_themes_minimum_on_both_sides_and_releases_hits_on_reset() {
+    let mut h = Host::new(false);
+    let mut short = viewport();
+    short.work.height += 24.;
+    h.input(Input::Viewport(short));
+    let mut bars = taskbar(112.);
+    bars[0].bounds.y = short.work.bottom();
+    bars[0].bounds.height = 24.;
+    bars[0].right = 1218.0..1330.;
+    let mut theme = island_core::theme::Theme::default();
+    theme.layout.capsule.compact_min_width = 96.;
+    theme.layout.capsule.compact_height = 24.;
+    h.input(Input::Theme(Some(theme.into())));
+    h.upsert(snapshot("one", 1));
+    h.ticks(180);
+    // 首份测量前，足以容纳主题的矮任务栏也可接收拖入。
+    let drop = Point::new(1200., 1068.);
+    h.input(left_down(h.segment_center("one")));
+    h.input(Input::Up(drop));
+    assert!(h.take_placement().placement.taskbar);
+    h.input(Input::DockPosition(DockPosition::TaskbarLeft));
+    h.upsert(snapshot("two", 1));
+    h.ticks(180);
+    h.stage.set_taskbars(bars.clone());
+    let detached = BlobId::Anchor(h.anchor("one"));
+    let points = [DOCK, detached].map(|id| {
+        let r = h.blob(&id).contour.rect();
+        assert_eq!(r, h.blob(&id).taskbar_slot.unwrap());
+        assert_eq!((r.width, r.height), (96., 24.));
+        assert_eq!(h.stage.hit_test(r.midpoint()).unwrap().blob, id);
+        r.midpoint()
+    });
+    bars[0].left.end -= 1.;
+    h.stage.set_taskbars(bars);
+    assert!(h.stage.taskbar_slot().is_none() && parked(&h, "one"));
+    h.input(Input::Theme(None));
+    assert!(!parked(&h, "one"));
+    assert!(points.into_iter().all(|p| h.stage.hit_test(p).is_none()));
+    h.ticks(180);
+    assert!(!h.tick());
+}
+
+#[test]
+fn taskbar_theme_switch_moves_dock_immediately_and_uses_the_entire_gap() {
+    let mut h = Host::new(false);
+    h.stage.set_taskbars(taskbar(616.));
+    h.input(Input::DockPosition(DockPosition::TaskbarLeft));
+    h.upsert(snapshot("timer", 1));
+    h.ticks(180);
+    let center = h.center(Anchor::Dock);
+    let theme = |width, height| {
+        let mut t = island_core::theme::Theme::default();
+        t.layout.capsule.compact_min_width = width;
+        t.layout.capsule.compact_max_width = width;
+        t.layout.capsule.compact_height = height;
+        Input::Theme(Some(t.into()))
+    };
+    for (width, height) in [(601., 48.), (600., 49.)] {
+        h.input(theme(width, height));
+        assert!(h.stage.taskbar_slot().is_none());
+        assert!(h.blob(&DOCK).taskbar_slot.is_none());
+        assert!(h.stage.hit_test(center).is_none());
+        h.input(theme(600., 48.));
+        assert_eq!(
+            h.blob(&DOCK).contour.rect(),
+            Rect::new(-182., 1032., 600., 48.)
+        );
+        assert_eq!(h.stage.hit_test(center).unwrap().blob, DOCK);
+    }
+    h.ticks(180);
+    assert!(!h.tick());
+}
+
+#[test]
+fn taskbar_hover_scale_is_opt_in_and_stays_inside_the_measured_slot() {
+    for (position, scale) in [
+        (DockPosition::TaskbarLeft, 1.2),
+        (DockPosition::TaskbarRight, 2.),
+        (DockPosition::TaskbarLeft, f32::MAX),
+    ] {
+        let mut h = Host::new(false);
+        h.stage.set_taskbars(taskbar(320.));
+        h.input(Input::DockPosition(position));
+        h.upsert(snapshot("timer", 1));
+        h.ticks(180);
+        let slot = h.stage.taskbar_slot().unwrap();
+        let base = h.blob(&DOCK).contour;
+        h.input(Input::Move(base.center));
+        h.ticks(180);
+        assert_eq!(h.blob(&DOCK).contour, base);
+        h.input(Input::Theme(Some(
+            island_core::theme::Theme {
+                hover_scale: Some(scale),
+                ..Default::default()
+            }
+            .into(),
+        )));
+        for _ in 0..180 {
+            h.tick();
+            let r = h.blob(&DOCK).contour.rect();
+            let bounds = slot.outset(0.001);
+            assert!(bounds.contains(r.x, r.y) && bounds.contains(r.right(), r.bottom()));
+        }
+        let grown = h.blob(&DOCK).contour.rect();
+        let fit = |span: f32, room| span * scale.min(room / span);
+        near(grown.width, fit(base.blob.width, slot.width));
+        near(grown.height, fit(base.blob.height, slot.height));
+        let added = Point::new(grown.midpoint().x, grown.y + 1.);
+        assert!(base.sdf(added) > 0.);
+        assert_eq!(h.stage.hit_test(added).unwrap().blob, DOCK);
+        assert!(h.stage.hit_test(Point::new(added.x, slot.y - 1.)).is_none());
+        assert_eq!(h.ticks(60), 0);
+        h.input(Input::ReducedMotion(true));
+        h.ticks(180);
+        assert_eq!(h.blob(&DOCK).contour, base);
+    }
+}
+
+#[test]
 fn taskbar_wheel_and_auto_hide_keep_every_frame_inside_the_hit_slot() {
     let mut h = crowded_taskbar(false);
     for position in [DockPosition::TaskbarLeft, DockPosition::TaskbarRight] {
@@ -772,6 +1182,26 @@ fn a_full_edge_falls_back_to_free_parking_instead_of_merging() {
         Some(StageEvent::Placements(groups)) if groups.iter()
             .any(|g| g.members == [id("moving")] && g.placement.edge.is_none())
     ));
+}
+
+#[test]
+fn taskbar_clip_follows_the_projected_screen_when_drag_center_leaves_it() {
+    let mut h = Host::new(true);
+    let (a, b) = (viewport(), small_monitor());
+    h.stage.set_desktop(a, [(1, a), (2, b)], h.now);
+    h.upsert(snapshot("timer", 1));
+    h.ticks(180);
+    let c = h.center(Anchor::Dock);
+    h.input(Input::Down(
+        Point::new(c.x - 50., c.y - 13.),
+        Gesture::Right,
+    ));
+    h.input(Input::Move(Point::new(4207.5, 333.5)));
+    assert!(h.center(Anchor::Dock).x > b.monitor.right());
+    let frame = h.stage.frame();
+    assert_eq!(frame.clusters[0].taskbar_top, b.taskbar_top());
+    assert!(frame.hit(Point::new(4224.5, 359.5)).is_some());
+    assert!(frame.hit(Point::new(4224.5, 360.5)).is_none());
 }
 
 #[test]

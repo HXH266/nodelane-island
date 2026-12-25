@@ -32,22 +32,24 @@ use selector::Selector;
 pub use visibility::{Foreground, HidePolicy, WindowMode};
 
 use crate::{
-    COLLAPSE_DELAY, HOVER_DELAY, LEAVE_MARGIN, SpringPreset as Preset,
+    COLLAPSE_DELAY, HOVER_DELAY, LEAVE_MARGIN,
     activity::*,
     arbiter::{Arbiter, Notice, Owner, PluginPolicy, Visibility, WheelSeat},
     content::{Content, ContentPlan, DrawCommand},
     geometry::{
         BLEED, BRIDGE_GAP, DROP_MARGIN, DockEdge, DockPosition, MIN_COMPACT, Point, Taskbar,
-        Viewport, contour_gap, smoothstep,
+        Viewport, contour_gap, rounding_error, smoothstep,
     },
     layout::{self, CompactKind, Layout, NodeId, Paint, TextMeasurer, ViewPath},
-    motion::{BoxMotion, Expansion},
+    motion::{BoxMotion, Expansion, Motion},
     placement::{clamp_outside, clamp_parked},
     prefs::window::Target as PreferencesTarget,
     scene::{
         self, Anchor, BlobId, Body, BridgeMotion, Cluster, Frame, GroupId, Presence, Segment,
         SegmentKind, SegmentMotion,
     },
+    spring::Morph,
+    theme::{CapsuleMetrics, LayoutMetrics},
     view::{ButtonHold, Color, EditorEvent, Rect, Size, TextSelection},
 };
 use std::{
@@ -165,6 +167,7 @@ impl ReducedMotionPolicy {
 #[derive(Clone, Debug)]
 pub enum Input {
     Command(HostCommand),
+    Theme(Option<Arc<crate::theme::Theme>>),
     Configure(Arc<str>, PluginPolicy),
     SilenceAlertLoops,
     Reload(Arc<str>),
@@ -362,6 +365,7 @@ struct LayoutKey {
     form: Form,
     omit: Option<ExpandedSize>,
     expanded_limits: [u32; 2],
+    capsule_limits: [u32; 2],
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -438,6 +442,12 @@ struct Press {
     clickable: bool,
     origin: Point,
     gesture: Gesture,
+    capsule: Option<PressArea>,
+}
+struct PressArea {
+    contour: crate::geometry::Contour,
+    shape: Option<crate::geometry::Polygon>,
+    layout: crate::geometry::Contour,
 }
 struct SliderCapture {
     hit: Hit,
@@ -487,6 +497,10 @@ struct Target {
 
 pub struct Stage<M> {
     measurer: M,
+    theme: Option<Arc<crate::theme::Theme>>,
+    theme_seconds: f64,
+    theme_shader_failed: bool,
+    theme_feedback: [Option<BlobId>; 2],
     viewport: Viewport,
     dock_position: DockPosition,
     taskbars: Vec<Taskbar>,
@@ -568,8 +582,12 @@ pub struct Stage<M> {
 impl<M: TextMeasurer> Stage<M> {
     pub fn new(viewport: Viewport, reduced_motion: bool, measurer: M) -> Self {
         let mut s = Self {
-            more: Arc::new(layout::more(&measurer)),
+            more: Arc::new(layout::more(&measurer, 26.)),
             measurer,
+            theme: None,
+            theme_seconds: 0.,
+            theme_shader_failed: false,
+            theme_feedback: [None; 2],
             viewport,
             dock_position: DockPosition::default(),
             taskbars: Vec::new(),
@@ -648,6 +666,156 @@ impl<M: TextMeasurer> Stage<M> {
     }
     pub fn frame(&self) -> &Frame {
         &self.frame
+    }
+
+    pub fn theme(&self) -> Option<&Arc<crate::theme::Theme>> {
+        self.theme.as_ref()
+    }
+
+    pub fn theme_animated(&self) -> bool {
+        self.theme.as_ref().is_some_and(|t| t.animated)
+            && !self.theme_shader_failed
+            && !self.reduced
+            && self.preview.is_none()
+            && !self.frame.blobs.is_empty()
+            && !self.concealed()
+    }
+
+    fn theme_shader_active(&self) -> bool {
+        !self.theme_shader_failed && self.theme.as_ref().is_some_and(|t| t.shader.is_some())
+    }
+
+    /// 按本次实际合成结果更新命中和遮挡。保留主题原件，换设备后可在原帧恢复多边形。
+    pub fn set_theme_shader_active(&mut self, active: bool) {
+        let failed = !active
+            && self
+                .theme
+                .as_ref()
+                .is_some_and(|t| t.shader.is_some() || t.has_custom_shape());
+        if self.theme_shader_failed != failed {
+            self.theme_shader_failed = failed;
+            // 静止时可能没有下一帧，立即重算可见循环和期限，不重复推进相位。
+            self.rebuild_frame(0.);
+        }
+    }
+
+    fn sync_theme_shapes(&mut self) {
+        let Some(t) = self.theme.as_ref().filter(|t| t.has_custom_shape()) else {
+            return;
+        };
+        for blob in &mut self.frame.blobs {
+            blob.shape = if self.theme_shader_failed {
+                None
+            } else {
+                match blob.id {
+                    BlobId::Anchor(_) => t.shape.clone(),
+                    BlobId::Expanded(_) => t.expanded_shape.clone(),
+                }
+            };
+        }
+    }
+
+    pub fn theme_inputs(&self) -> (f32, Option<Point>, bool) {
+        let cursor = self
+            .cursor
+            .filter(|_| self.theme.as_ref().is_some_and(|t| t.pointer));
+        (
+            self.theme_seconds as f32,
+            cursor,
+            self.motion_policy.effective(self.system_reduced),
+        )
+    }
+
+    pub fn theme_motion(&self, id: BlobId) -> crate::theme::BlobMotion {
+        let Some(body) = self.body(&id) else {
+            return Default::default();
+        };
+        let (v, _, _) = body.transform_velocity(self.reduced);
+        let drag = self
+            .drag
+            .as_ref()
+            .is_some_and(|d| id == BlobId::Anchor(Anchor::Detached(d.id)))
+            || self.dock_drag.is_some() && id.dock()
+            || self.page_drag_blob() == Some(id)
+            || self
+                .slider
+                .as_ref()
+                .is_some_and(|s| s.dragging && s.hit.blob == id)
+            || self.scroll_drag.is_some_and(|(blob, ..)| blob == id);
+        crate::theme::BlobMotion {
+            hovered: self.theme_feedback[0] == Some(id),
+            pressed: self.theme_feedback[1] == Some(id),
+            dragging: drag,
+            retiring: body.presence == Presence::Retiring,
+            scale: body.scale.value,
+            outline: body.outline.value,
+            reveal: body.hidden.value,
+            expansion_time: self
+                .expansions
+                .iter()
+                .find(|m| m.anchor == *id.anchor())
+                .map_or(0., |m| m.time),
+            velocity: [
+                v.x,
+                v.y,
+                body.geom.width.velocity(),
+                body.geom.height.velocity(),
+            ],
+        }
+    }
+
+    fn set_theme(&mut self, theme: Option<Arc<crate::theme::Theme>>) {
+        if let (Some(active), Some(update)) = (&self.theme, &theme)
+            && active.same_program(update)
+        {
+            // 参数只影响像素合成，不重置动效时钟、布局与正文缓存。
+            self.dirty |= active.uniforms != update.uniforms;
+            self.theme = theme;
+            return;
+        }
+        let old = Motion::new(self.theme.as_deref(), self.reduced);
+        let new = Motion::new(theme.as_deref(), self.reduced);
+        for expansion in &mut self.expansions {
+            expansion.retime(&old, &new);
+        }
+        for body in &mut self.bodies {
+            if let Some(at) = body.wait_shape {
+                let delay = |m: &Motion<'_>| match body.id {
+                    BlobId::Expanded(_) => m.transitions.blur_delay_ms,
+                    BlobId::Anchor(_) => m.transitions.idle_delay_ms,
+                };
+                let elapsed = old.elapsed_ms(self.now, at, delay(&old));
+                body.wait_shape = new.deadline(self.now, delay(&new) - elapsed);
+            }
+        }
+        self.content.retime(self.now, &old, &new, &self.expansions);
+        let old_slot = self.taskbar_slot();
+        self.theme = theme;
+        self.theme_seconds = 0.;
+        self.theme_shader_failed = false;
+        self.measurer.set_theme(self.theme.as_ref());
+        self.reflow_menu();
+        self.cache.clear();
+        self.more = Arc::new(layout::more(
+            &self.measurer,
+            self.metrics().segment_cross().clamp(1., 26.),
+        ));
+        // 缩小主题后，上一次因空间不足而暂时归位的分组也可能重新放得下。
+        if !self.placements.is_empty() || !self.parks.is_empty() {
+            self.update_parking();
+        }
+        // 即使文字尺寸、外形不变，换色也必须使已缓存的内容切片失效。
+        for b in &mut self.bodies {
+            b.invalidate_content();
+        }
+        self.dirty = true;
+        if !self.refresh_motion(self.now) {
+            self.sync_content(None, Some(self.now), None);
+        }
+        // 主题改变了入槽条件时，和 UIA 更新一样立即交还或接管命中区。
+        if old_slot != self.taskbar_slot() {
+            self.snap_to_viewport(Some(Anchor::Dock));
+        }
     }
     /// 宿主在归还键盘焦点前确认交接意图；实际开窗请求仍由 drain_events 分发。
     pub fn preferences_pending(&self) -> bool {
@@ -792,8 +960,10 @@ impl<M: TextMeasurer> Stage<M> {
             _ => false,
         };
         let is_move = matches!(input, Input::Move(_));
+        let cursor = self.cursor;
         self.canvas_synced = false;
         self.handle_input(input, at, free_move);
+        self.invalidate_theme_pointer(cursor);
         // 菜单、捕获和键盘导航可能提前消费输入，退出时也要重新计时。
         self.update_auto_hide();
         let synced = std::mem::take(&mut self.canvas_synced);
@@ -883,6 +1053,7 @@ impl<M: TextMeasurer> Stage<M> {
                 self.arbiter.apply_command(command, now);
                 self.sync_parking();
             }
+            Input::Theme(theme) => self.set_theme(theme),
             Input::Configure(plugin, p) => {
                 self.wheel_delta = 0;
                 self.retain_alert_loops(|_, id, channel| {
@@ -956,19 +1127,17 @@ impl<M: TextMeasurer> Stage<M> {
                 }
                 let slot = self.taskbar_slot();
                 let top_bar = self.has_top_bar(self.viewport);
-                if self.viewport.monitor.y != viewport.monitor.y {
-                    // The top bleed can change even when every target stays in place.
+                if self.viewport.monitor.y != viewport.monitor.y
+                    || self.viewport.taskbar_top() != viewport.taskbar_top()
+                {
+                    // 目标不动时，屏幕边缘的出血和任务栏裁切仍可能改变。
                     for body in &mut self.bodies {
                         body.dirty = true;
                     }
                     self.dirty = true;
                 }
                 self.viewport = viewport;
-                if let Some(mut menu) = self.menu.take() {
-                    menu.place(self.monitor_at(menu.origin).1.work, self.cursor);
-                    self.menu = Some(menu);
-                    self.dirty = true;
-                }
+                self.reflow_menu();
                 self.cache.clear();
                 // 捕获中指针可能一直静止；按新工作区重新判断吸附并丢弃过期空隙。
                 if let Some(d) = &self.dock_drag
@@ -982,15 +1151,18 @@ impl<M: TextMeasurer> Stage<M> {
                 // 工作区变化可能先于 UIA 通知到达，此时旧空隙已失效。
                 if self.taskbar_slot() != slot || self.has_top_bar(self.viewport) != top_bar {
                     self.snap_to_viewport(Some(Anchor::Dock));
+                } else {
+                    // 布局目标未变时也要刷新本屏的放大范围，供本帧命中和下一次悬停使用。
+                    self.rebuild_frame(0.);
                 }
             }
             Input::ReducedMotion(reduced) => {
                 self.system_reduced = reduced;
-                self.set_reduced_motion(self.motion_policy.effective(reduced), now);
+                self.refresh_motion(now);
             }
             Input::ReducedMotionPolicy(policy) => {
                 self.motion_policy = policy;
-                self.set_reduced_motion(policy.effective(self.system_reduced), now);
+                self.refresh_motion(now);
             }
             Input::Hidden(hidden) => {
                 if self.manual_hidden != hidden {
@@ -1110,6 +1282,7 @@ impl<M: TextMeasurer> Stage<M> {
                     self.pressed = Some(Press {
                         clickable: gesture == Gesture::Right
                             || !hit.blocked && self.alert_ready(&hit),
+                        capsule: self.press_area(&hit),
                         hit,
                         origin: p,
                         gesture,
@@ -1228,12 +1401,19 @@ impl<M: TextMeasurer> Stage<M> {
             }
         }
     }
-    fn set_reduced_motion(&mut self, reduced: bool, now: Duration) {
+    fn refresh_motion(&mut self, now: Duration) -> bool {
+        // 记住用户策略，主题撤销时恢复；着色器始终能读取真实偏好。
+        let reduced = self.motion_policy.effective(self.system_reduced)
+            && !self.theme.as_ref().is_some_and(|t| t.ignore_reduced_motion);
         if self.reduced == reduced {
-            return;
+            if self.theme.as_ref().is_some_and(|t| t.shader.is_some()) {
+                self.dirty = true;
+            }
+            return false;
         }
         // Capture the last drawn migration before removing its parent transforms.
-        self.content.reduce(reduced, &self.bodies);
+        self.content
+            .reduce(&Motion::new(self.theme.as_deref(), reduced), &self.bodies);
         self.reduced = reduced;
         if reduced && let Some(menu) = &mut self.menu {
             menu.reduce(self.cursor);
@@ -1246,6 +1426,7 @@ impl<M: TextMeasurer> Stage<M> {
         }
         self.dirty |= !self.frame.blobs.is_empty();
         self.sync_content(None, Some(now), None);
+        true
     }
 
     fn reconcile_reading(&mut self) {
@@ -1330,11 +1511,12 @@ impl<M: TextMeasurer> Stage<M> {
             self.arbiter.next_deadline(),
             self.button_press.as_ref().and_then(|p| p.next),
             self.animation_start().filter(|at| *at > self.now),
-            // An empty Expanded surface has no hover paint. Remember its entry time for
-            // the next Button without waking the UI solely to clear the debounce.
+            // 展开体空白处仅自定义着色器会读取悬停状态；内置合成只记入场时间，供后续控件复用。
             self.hover_at.filter(|_| {
                 self.hover.as_ref().is_some_and(|h| {
-                    h.control().is_some() || !matches!(h.blob, BlobId::Expanded(_))
+                    h.control().is_some()
+                        || !matches!(h.blob, BlobId::Expanded(_))
+                        || self.theme_shader_active()
                 })
             }),
             self.dwell.map(|(_, at)| at),
@@ -1357,9 +1539,14 @@ impl<M: TextMeasurer> Stage<M> {
         self.collapse_at.values().copied().min()
     }
 
+    fn invalidate_theme_pointer(&mut self, previous: Option<Point>) {
+        self.dirty |= previous != self.cursor && self.theme.as_ref().is_some_and(|t| t.pointer);
+    }
+
     /// Reconcile window ownership and the current pointer before expiring a leave
     /// deadline. The pointer may have returned while the host was asleep.
     pub fn sample_pointer(&mut self, point: Option<Point>, now: Duration) {
+        let previous = self.cursor;
         if self
             .menu
             .as_ref()
@@ -1368,6 +1555,7 @@ impl<M: TextMeasurer> Stage<M> {
             // The input region can move under a stationary pointer during entry.
             // Only a subsequent physical move transfers row selection to the pointer.
             self.cursor = point;
+            self.invalidate_theme_pointer(previous);
             return;
         }
         if self.cursor != point {
@@ -1385,6 +1573,7 @@ impl<M: TextMeasurer> Stage<M> {
             let is_move = point.is_some();
             self.canvas_synced = false;
             self.handle_input(point.map_or(Input::Leave, Input::Move), now, false);
+            self.invalidate_theme_pointer(previous);
             self.update_auto_hide();
             let synced = std::mem::take(&mut self.canvas_synced);
             if !is_move || !synced {
@@ -1498,6 +1687,61 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     fn rebuild_frame(&mut self, dt: f32) {
+        let concealed = self.concealed();
+        let dock_viewport = self.anchor_viewport(Anchor::Dock);
+        let dock_top = self.dock_top(dock_viewport);
+        let dock_bounds = Rect {
+            y: dock_top,
+            height: dock_viewport.work.bottom() - dock_top,
+            ..dock_viewport.work
+        };
+        // 按缩放前的支点选屏，避免放大后的中心反过来改变可用范围。
+        let mut refit = false;
+        for i in 0..self.bodies.len() {
+            let b = &self.bodies[i];
+            // 退场和整体隐藏期间可能已无布局目标，不能沿用系统按钮已经占用的旧槽。
+            if (concealed || b.presence == Presence::Retiring)
+                && let Some(slot) = b.taskbar_slot
+                && !self
+                    .taskbar(self.monitor_at(slot.midpoint()).1)
+                    .is_some_and(|bar| {
+                        [DockPosition::TaskbarLeft, DockPosition::TaskbarRight]
+                            .into_iter()
+                            .any(|side| bar.slot(side, self.taskbar_minimum()) == Some(slot))
+                    })
+            {
+                self.bodies[i].taskbar_slot = None;
+                self.bodies[i].dirty = true;
+                self.dirty = true;
+            }
+            let b = &self.bodies[i];
+            let work = if b.id.moves_with(Anchor::Dock) {
+                dock_bounds
+            } else {
+                self.monitor_at(b.geom.center()).1.work
+            };
+            if b.scale_bounds != Some(work) {
+                let b = &mut self.bodies[i];
+                // 副屏的任务栏边界可以单独改变，即便静止轮廓不动也要重算出血裁切。
+                if b.scale_bounds
+                    .is_some_and(|old| old.bottom() != work.bottom())
+                {
+                    b.dirty = true;
+                    self.dirty = true;
+                }
+                b.scale_bounds = Some(work);
+                if b.scale.value > 1. || b.scale_x.value > 1. {
+                    b.invalidate_content();
+                    refit = true;
+                }
+            }
+        }
+        if refit {
+            // 跨屏拖动先切换位置，旧屏的缩放边界可能让液桥误连。按新轮廓复核，不推进弹簧。
+            let style = Motion::new(self.theme.as_deref(), self.reduced);
+            scene::bridges(&mut self.bodies, 0., &style);
+            self.dirty = true;
+        }
         // A split or a disappearing Blob changes the old surface too. Carry its
         // pending paint to the surviving members before rebuilding the cluster list.
         for cluster in &self.frame.clusters {
@@ -1518,41 +1762,31 @@ impl<M: TextMeasurer> Stage<M> {
                 }
             }
         }
-        let concealed = self.concealed();
         // 完全隐藏时仍绘制原场景的退场；有穿透时只保留获准锚点及其展开体。
         let fullscreen = (self.arbiter.hidden() && !concealed).then_some(self.arbiter.decision());
         self.frame.rebuild(&self.bodies, self.reduced, fullscreen);
+        self.sync_theme_shapes();
         let can_cycle = !concealed && self.preview.is_none();
-        let dock_viewport = self.anchor_viewport(Anchor::Dock);
-        let dock_top = self.dock_top(dock_viewport);
-        let dock_bounds = Rect {
-            y: dock_top,
-            height: dock_viewport.work.bottom() - dock_top,
-            ..dock_viewport.work
-        };
         let dragging = self.dragging_blob();
         let pinned = self
             .pin
             .as_ref()
             .is_some_and(|p| p.center_offset().is_some());
-        self.content.begin_frame(self.now, self.reduced);
+        self.content
+            .begin_frame(self.now, self.reduced, self.theme_shader_active());
         for c in &mut self.frame.clusters {
             let mut settled = true;
             let mut morph = false;
             let mut bounds = c.bounds;
             let mut raster_stable = true;
             let mut dirty = false;
+            let screen = Viewport::nearest_x(&self.monitors, c.bounds.midpoint().x, |s| s.1)
+                .map_or(self.viewport, |s| s.1);
             // 正文共用液桥遮罩，只检查合成在整簇上方的不透明 Blob。
             let top = *c.blobs().last().expect("簇内至少有一个 Blob");
             for (slot, &i) in c.blobs().iter().enumerate() {
                 let blob = &mut self.frame.blobs[i];
                 let id = blob.id;
-                let p = blob.contour.center;
-                let screen = self
-                    .monitors
-                    .iter()
-                    .find(|(_, v)| v.monitor.contains(p.x, p.y))
-                    .map_or(self.viewport, |(_, v)| *v);
                 let b = self
                     .bodies
                     .iter_mut()
@@ -1615,6 +1849,7 @@ impl<M: TextMeasurer> Stage<M> {
                         background_covered,
                         screen.monitor,
                         dt,
+                        self.theme.as_deref(),
                     )
                 {
                     b.invalidate_content();
@@ -1625,6 +1860,7 @@ impl<M: TextMeasurer> Stage<M> {
                 dirty |= b.dirty;
             }
             c.settled = settled;
+            c.taskbar_top = screen.taskbar_top();
             c.morph_bounds = (morph && !dragging).then_some(bounds);
             c.raster_stable = raster_stable;
             c.dirty = dirty || !settled;
@@ -1653,18 +1889,32 @@ impl<M: TextMeasurer> Stage<M> {
     pub fn advance(&mut self, dt: f32, now: Duration) -> bool {
         self.canvas_synced = false;
         self.expire_input(now);
+        // 只有材质时间在变化时，复用已排版的静止帧和 D2D 内容。
+        let animated = self.theme_animated();
+        if animated {
+            self.theme_seconds += f64::from(dt.max(0.));
+        }
         if !self.dirty && self.is_settled() {
             self.flush_canvas_hover();
-            return false;
+            return animated;
+        }
+        // 只钳制真实帧间隔，再换算动效相位。循环读数不丢弃长帧时间。
+        let style = Motion::new(self.theme.as_deref(), self.reduced);
+        let speed = style.speed;
+        let real_dt = crate::spring::frame_dt(dt);
+        let mut frame_dt = real_dt * speed;
+        // 极慢主题的步长可能小到无法从归一化相位扣除，隐藏和退场仍须能收尾。
+        if 1. - frame_dt == 1.
+            && (self.concealed() || self.bodies.iter().any(|b| b.presence == Presence::Retiring))
+        {
+            frame_dt = real_dt;
         }
         if let Some(menu) = &mut self.menu {
-            menu.advance(dt, self.reduced, self.cursor);
+            menu.advance(frame_dt, &style, self.cursor);
         }
         if let Some(nav) = &mut self.navigation {
-            nav.advance(dt, self.reduced);
+            nav.advance(frame_dt, &style);
         }
-        // 只钳制真实帧间隔。展开尾段换算后的相位可超过 50 ms，循环读数仍用原始时间。
-        let frame_dt = crate::spring::frame_dt(dt);
         // 每组只等自己的迁移墨迹。先采样旧坐标系，内容推进时再换回新坐标系。
         self.expansions.retain_mut(|motion| {
             let body = |id| self.bodies.iter().find(|b| b.id == id);
@@ -1678,11 +1928,7 @@ impl<M: TextMeasurer> Stage<M> {
             }
             if !self.reduced {
                 // 提醒交接先等同组接管轮廓，再推进共用相位。
-                motion.advance(
-                    card.shape_dt(frame_dt, now),
-                    &card.geom,
-                    card.presence == Presence::Retiring,
-                );
+                motion.advance(card.shape_dt(frame_dt, now, speed), card, &style);
             }
             true
         });
@@ -1706,7 +1952,7 @@ impl<M: TextMeasurer> Stage<M> {
             }
             b.advance(
                 frame_dt,
-                self.reduced,
+                &style,
                 self.now,
                 fading_ink,
                 motion.filter(|_| !self.reduced),
@@ -1719,16 +1965,23 @@ impl<M: TextMeasurer> Stage<M> {
                 && !b.geom.settled()
             {
                 let size = Size::new(b.geom.width.value, b.geom.height.value);
-                let center = pin.place(self.viewport, size).midpoint();
+                let layout = LayoutMetrics::get(self.theme.as_deref());
+                let center = pin.place(self.viewport, size, layout).midpoint();
                 b.geom.x.value = center.x;
                 b.geom.y.value = center.y;
             }
         }
-        self.content
-            .advance(dt, self.now, self.reduced, &self.bodies, &self.expansions);
+        self.content.advance(
+            frame_dt,
+            dt * speed,
+            self.now,
+            &style,
+            &self.bodies,
+            &self.expansions,
+        );
         self.expansions
             .retain(|m| !m.rewind.as_ref().is_some_and(|r| r.done));
-        scene::bridges(&mut self.bodies, self.reduced, dt);
+        scene::bridges(&mut self.bodies, frame_dt, &style);
         self.finish_flights();
         self.bodies.retain(|b| {
             b.presence != Presence::Retiring
@@ -1746,7 +1999,7 @@ impl<M: TextMeasurer> Stage<M> {
             let hit = self.pending_editor.take().expect("已核对自动聚焦目标");
             self.begin_editing(hit, None);
         }
-        self.rebuild_frame(dt);
+        self.rebuild_frame(dt * speed);
         for b in &mut self.bodies {
             b.dirty = false;
         }
@@ -1778,11 +2031,14 @@ impl<M: TextMeasurer> Stage<M> {
                 let Some(body) = self.bodies.iter().find(|b| b.id == target.id) else {
                     return false;
                 };
+                let Some(blob) = self.frame.blobs.iter().find(|b| b.id == target.id) else {
+                    return false;
+                };
                 let mut visible = false;
                 self.content.draw(body, self.reduced, |c| {
                     visible |= matches!(c.owner, Owner::Alert(owner) if owner == id)
                         && (c.interactive || c.blocks_input)
-                        && body.contour(self.reduced).sdf(c.rect.midpoint()) <= 0.;
+                        && blob.sdf(c.rect.midpoint()) <= 0.;
                 });
                 visible
             }) else {

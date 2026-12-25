@@ -510,7 +510,11 @@ fn canvas_replays_local_curves_and_gradients_and_unwinds_failed_clips() -> Resul
             },
             band(gradient(
                 axis,
-                Box::new([(0., Color::rgb(0xff0000)), (1., Color::rgba(0x0000ff00))]),
+                // 密集色标放在起点，中央采样仍跨越不透明红到全透明蓝，能检出错误的直通插值。
+                (0..255)
+                    .map(|i| (i as f32 / 65536., Color::rgb(0xff0000)))
+                    .chain([(1., Color::rgba(0x0000ff00))])
+                    .collect(),
             )),
             CanvasOp::Line {
                 from: (126., 3.),
@@ -552,7 +556,7 @@ fn canvas_replays_local_curves_and_gradients_and_unwinds_failed_clips() -> Resul
             gpu.painter.command(draw(&paint), (0., 0.), &layers, 0)?;
             dc.EndDraw(None, None)?;
             dc.SetTarget(None);
-            layers.view.GetResource()?.cast()?
+            layers.view(1).GetResource()?.cast()?
         };
         let frame = gpu.readback(&source)?;
         let at =

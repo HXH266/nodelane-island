@@ -1,9 +1,5 @@
 use super::*;
-use crate::{
-    scene::MenuSnapshot,
-    spring::{Limits, Spring},
-    view::TextStyle,
-};
+use crate::{scene::MenuSnapshot, spring::Spring, view::TextStyle};
 
 const PADDING: f32 = 4.;
 const ROW_HEIGHT: f32 = 30.;
@@ -130,8 +126,9 @@ pub(super) struct Menu {
     pub(super) target: Hit,
     context: Context,
     pub(super) origin: Point,
-    width: f32,
     bounds: Rect,
+    radius: f32,
+    padding: f32,
     labels: Vec<Arc<str>>,
     commands: Vec<Command>,
     selected: Option<usize>,
@@ -146,10 +143,43 @@ impl Menu {
         matches!(self.press, Some(RowPress::Pointer(_)))
     }
 
-    pub(super) fn place(&mut self, work: Rect, cursor: Option<Point>) {
-        let width = self.width.min(work.width.max(0.));
-        let height =
-            (self.labels.len() as f32 * ROW_HEIGHT + 2. * PADDING).min(work.height.max(0.));
+    pub(super) fn place(&mut self, work: Rect, cursor: Option<Point>, text: &impl TextMeasurer) {
+        // 打开期间切换主题也要重测，让行高、绘制和命中同步变化。
+        let theme = text.theme();
+        let style = crate::theme::controls::Controls::get(theme.as_deref()).menu;
+        let limit = style.width.unwrap_or(220.).min(work.width.max(0.));
+        let mut label_width = 0_f32;
+        let mut line = 0_f32;
+        for label in &self.labels {
+            let size = text.measure(label, TextStyle::Subtitle, limit, 1);
+            label_width = label_width.max(size.width);
+            line = line.max(size.height);
+        }
+        let rows = self.labels.len() as f32;
+        // 行内与面板各有两侧留白。空间不足时先给每行保留一行文字和一个省略号。
+        let mut padding = style.padding.unwrap_or(PADDING);
+        if 4. * padding + label_width > limit {
+            let ellipsis = text.measure("…", TextStyle::Subtitle, limit, 1);
+            padding = padding.min((limit - ellipsis.width).max(0.) / 4.);
+        }
+        self.padding = padding.min((work.height - rows * line).max(0.) / (2. * (rows + 1.)));
+        let padding = self.padding;
+        let width = style
+            .width
+            .unwrap_or(168.)
+            .max(label_width + 4. * padding)
+            .min(limit);
+        let row = style
+            .row_height
+            .unwrap_or(ROW_HEIGHT)
+            .max(line + 2. * padding);
+        let height = (rows * row + 2. * padding).min(work.height.max(0.));
+        // 首尾行高亮与面板同心，圆角超过半行时会把高亮画出命中轮廓。
+        self.radius = style
+            .radius
+            .unwrap_or(12.)
+            .min(width * 0.5)
+            .min(self.padding + (height - 2. * self.padding) / (2. * rows));
         self.bounds = Rect::new(
             self.origin
                 .x
@@ -164,13 +194,13 @@ impl Menu {
     }
 
     fn snapshot(&self) -> MenuSnapshot<'_> {
-        let padding = PADDING.min(self.bounds.width.min(self.bounds.height) * 0.5);
+        let padding = self.padding;
         MenuSnapshot {
             bounds: self.bounds,
-            radius: 12.,
+            radius: self.radius,
             padding,
             row_height: (self.bounds.height - 2. * padding) / self.labels.len() as f32,
-            opacity: self.opacity.value,
+            opacity: self.opacity.value.clamp(0., 1.),
             scale: self.scale.value,
             labels: &self.labels,
             selected: self.selected,
@@ -187,20 +217,21 @@ impl Menu {
         }
     }
 
-    pub(super) fn advance(&mut self, dt: f32, reduced: bool, cursor: Option<Point>) {
+    pub(super) fn advance(&mut self, dt: f32, style: &Motion<'_>, cursor: Option<Point>) {
         let scale = self.scale.value;
-        self.scale.advance(dt, Preset::MENU, Limits::NORMALIZED);
+        self.scale
+            .advance_scaled(dt, style.springs.menu, style.normalized);
         if self.scale.value != scale && !self.keyboard_selection {
             self.point_to(cursor);
         }
-        self.opacity.advance(
+        self.opacity.advance_scaled(
             dt,
-            if reduced {
-                Preset::REDUCED_CONTENT
+            if style.reduced {
+                style.springs.reduced_content
             } else {
-                Preset::MENU
+                style.springs.menu
             },
-            Limits::NORMALIZED,
+            style.normalized,
         );
     }
 
@@ -296,22 +327,13 @@ impl<M: TextMeasurer> Stage<M> {
             return;
         };
         let (labels, commands) = context.rows();
-        let width = labels
-            .iter()
-            .map(|label| {
-                self.measurer
-                    .measure(label, TextStyle::Subtitle, 220., 1)
-                    .width
-                    + 4. * PADDING
-            })
-            .fold(168., f32::max)
-            .min(220.);
         let mut menu = Menu {
             target,
             context,
             origin,
-            width,
             bounds: Rect::default(),
+            radius: 0.,
+            padding: 0.,
             labels,
             commands,
             selected: keyboard.then_some(0),
@@ -320,13 +342,25 @@ impl<M: TextMeasurer> Stage<M> {
             scale: Spring::with_velocity(if self.reduced { 1. } else { 0.94 }, 1., 0.),
             opacity: Spring::with_velocity(0., 1., 0.),
         };
-        menu.place(self.monitor_at(origin).1.work, Some(origin));
+        menu.place(self.monitor_at(origin).1.work, Some(origin), &self.measurer);
         self.menu = Some(menu);
         self.hover = None;
         self.hover_at = None;
         self.hold_reading();
         self.feedback();
         self.dirty = true;
+    }
+
+    pub(super) fn reflow_menu(&mut self) {
+        if let Some(mut menu) = self.menu.take() {
+            menu.place(
+                self.monitor_at(menu.origin).1.work,
+                self.cursor,
+                &self.measurer,
+            );
+            self.menu = Some(menu);
+            self.dirty = true;
+        }
     }
 
     fn dismiss_menu(&mut self) {

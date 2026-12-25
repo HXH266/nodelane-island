@@ -9,7 +9,7 @@ use island_core::{
     hotkey::Bindings,
     prefs::{
         SettingKind, SettingValue,
-        window::{ChannelEdit, ShortcutSelection},
+        window::{ChannelEdit, ShortcutSelection, ThemeChoice, ThemeStatus},
     },
     stage::{HidePolicy, WindowMode},
 };
@@ -451,6 +451,25 @@ impl Runtime {
             "cursor",
             monitor_policy_to_toml(policy),
         )])
+    }
+
+    pub(super) fn theme(&self, choice: ThemeChoice) -> Result<()> {
+        let value = match choice {
+            ThemeChoice::Auto => "auto".to_owned(),
+            ThemeChoice::Builtin => "builtin".to_owned(),
+            ThemeChoice::Plugin(id) => {
+                // 列表打开期间插件可能撤回、超时或换代，只接受仍持有候选的提供者。
+                ensure!(
+                    self.routes
+                        .diagnostics()
+                        .plugin(&id)
+                        .is_some_and(|p| p.theme != ThemeStatus::Unavailable),
+                    "插件主题已不可用，请重新选择"
+                );
+                format!("plugin:{id}")
+            }
+        };
+        self.submit(vec![edit(&["theme"], "auto", value)])
     }
 
     pub(super) fn dock_position(&self, position: DockPosition) -> Result<()> {

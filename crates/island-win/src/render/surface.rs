@@ -4,12 +4,12 @@ use island_core::{
     Stage, TextMeasurer,
     geometry::bucket_pixels,
     scene::{BlobId, Cluster, FocusRing, Frame, MAX_CLUSTER_BLOBS, SceneBlob},
-    view::{Color, Rect},
+    view::Rect,
 };
 use std::time::{Duration, Instant};
 use windows::{
     Win32::{
-        Foundation::{E_INVALIDARG, POINT},
+        Foundation::{E_INVALIDARG, POINT, RECT},
         Graphics::{
             Direct2D::{Common::D2D_RECT_F, ID2D1DeviceContext},
             Direct3D11::*,
@@ -43,7 +43,7 @@ struct Edge {
     k: f32,
     group: u32,
 }
-// Matches the raster passes in blob.hlsl.
+// Matches the raster passes in island.hlsl.
 #[repr(u32)]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Pass {
@@ -66,8 +66,60 @@ pub(super) struct Constants {
     flat_edge: f32,
     pub blobs: [Blob; MAX_CLUSTER_BLOBS],
     edges: [Edge; MAX_CLUSTER_BLOBS - 1],
+    pub theme: ThemeInputs,
 }
-const _: () = assert!(size_of::<Constants>() == 32 + 8 * 80 + 7 * 16);
+const _: () = assert!(size_of::<Constants>() == 32 + 8 * 80 + 7 * 16 + 80 + 8 * 48);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct ThemeInputs {
+    time: f32,
+    scale: f32,
+    pointer: [f32; 2],
+    expanded: u32,
+    pointer_present: u32,
+    reduced: u32,
+    transient: u32,
+    hovered: u32,
+    pressed: u32,
+    dragging: u32,
+    retiring: u32,
+    menu: u32,
+    navigating: u32,
+    editing: u32,
+    pub revision: u32,
+    pub size: [f32; 2],
+    pub origin: [f32; 2],
+    motion: [[f32; 4]; MAX_CLUSTER_BLOBS],
+    velocity: [[f32; 4]; MAX_CLUSTER_BLOBS],
+    taskbar_px: [[f32; 4]; MAX_CLUSTER_BLOBS],
+}
+
+impl ThemeInputs {
+    pub fn finish(&mut self, surface: &Surface, revision: u32) {
+        self.revision = revision;
+        self.size = [surface.size.0 as f32, surface.size.1 as f32];
+        self.origin = surface.offset.expect("已放置表面").into();
+    }
+
+    pub fn new(stage: &Stage<impl TextMeasurer>, scale: f32, offset: (f32, f32)) -> Self {
+        let (time, pointer, reduced) = stage.theme_inputs();
+        Self {
+            time,
+            scale,
+            pointer: pointer.map_or([0.; 2], |p| {
+                [p.x - offset.0 / scale, p.y - offset.1 / scale]
+            }),
+            pointer_present: pointer.is_some().into(),
+            reduced: reduced.into(),
+            transient: stage.is_transient().into(),
+            menu: stage.menu_open().into(),
+            navigating: stage.navigating().into(),
+            editing: stage.editing().into(),
+            ..Default::default()
+        }
+    }
+}
 
 impl Constants {
     pub fn from_cluster(
@@ -141,6 +193,26 @@ impl Constants {
                 background,
             };
         }
+        if stage.theme().is_some_and(|t| t.shader.is_some()) {
+            result.theme = ThemeInputs::new(stage, scale, offset);
+            let t = &mut result.theme;
+            for (slot, &i) in c.blobs().iter().enumerate() {
+                let id = frame.blobs[i].id;
+                let state = stage.theme_motion(id);
+                t.expanded |= u32::from(matches!(id, BlobId::Expanded(_))) << slot;
+                t.hovered |= u32::from(state.hovered) << slot;
+                t.pressed |= u32::from(state.pressed) << slot;
+                t.dragging |= u32::from(state.dragging) << slot;
+                t.retiring |= u32::from(state.retiring) << slot;
+                t.motion[slot] = [
+                    state.scale,
+                    state.outline,
+                    state.reveal,
+                    state.expansion_time,
+                ];
+                t.velocity[slot] = state.velocity;
+            }
+        }
         for (slot, e) in result.edges.iter_mut().zip(c.folds()) {
             result.links += 1;
             *slot = Edge {
@@ -155,7 +227,7 @@ impl Constants {
 
     pub fn focus(ring: &FocusRing, scale: f32, origin: (f32, f32)) -> Self {
         let c = ring.contour;
-        let ink = Color::TEXT_PRIMARY;
+        let ink = ring.color;
         let mut result = Self {
             pass: Pass::FocusRing,
             focus_width: ring.width * scale,
@@ -187,6 +259,8 @@ impl Constants {
     // Float cancellation from (world - visual origin) can change the final
     // mantissa bits on a rigid translation. Compare only local centers with tolerance.
     pub fn same_raster(mut self, other: &Self) -> bool {
+        // 时间和指针只影响最后一次合成，不改变 Direct2D 离屏纹理。
+        self.theme = other.theme;
         for (a, b) in self.blobs.iter_mut().zip(&other.blobs) {
             if (a.center[0] - b.center[0]).abs() > 0.001
                 || (a.center[1] - b.center[1]).abs() > 0.001
@@ -200,10 +274,10 @@ impl Constants {
 }
 
 pub(super) struct Buffers {
-    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     pub back: ID3D11Texture2D,
     pub output: ID3D11RenderTargetView,
     pub layers: Option<Layers>,
+    pub targets: super::passes::Targets,
     #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     pub readback: Option<ID3D11Texture2D>,
 }
@@ -239,10 +313,82 @@ pub(super) struct Surface {
     pub members: Vec<BlobId>,
     pub revisions: [u64; MAX_CLUSTER_BLOBS],
     pub last: Option<Constants>,
+    pub taskbar: Option<TaskbarClip>,
     pub has_overlay: bool,
     pub buffers: Option<Buffers>,
     #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     pub presents: u64,
+}
+
+// 同屏的两侧胶囊在拖动时可能属于同一簇。以交换链原点换算空隙，保留中间的系统按钮。
+#[derive(Default, PartialEq)]
+pub(super) struct TaskbarClip {
+    rects: [RECT; MAX_CLUSTER_BLOBS + 3],
+    count: usize,
+}
+
+impl TaskbarClip {
+    pub fn new(
+        top: Option<f32>,
+        slots: impl Iterator<Item = Option<Rect>>,
+        scale: f32,
+        origin: (f32, f32),
+        size: (u32, u32),
+        inputs: &mut ThemeInputs,
+    ) -> Option<Self> {
+        let (w, h) = (size.0 as i32, size.1 as i32);
+        let x = |v: f32| (v * scale - origin.0).round();
+        let y = |v: f32| (v * scale - origin.1).round();
+        let top = (y(top?) as i32).clamp(0, h);
+        let mut bottom = h;
+        let mut gaps = [(0, 0); MAX_CLUSTER_BLOBS];
+        let mut n = 0;
+        let mut in_work_area = false;
+        for (i, slot) in slots.enumerate() {
+            if let Some(r) = slot {
+                // 同屏左右槽共用任务栏上下边。渐隐和最终裁切都以真实交换链原点为准。
+                let (left, right) = (x(r.x), x(r.right()));
+                inputs.taskbar_px[i] = [left, y(r.y), right, y(r.bottom())];
+                gaps[n] = ((left as i32).clamp(0, w), (right as i32).clamp(0, w));
+                bottom = (y(r.bottom()) as i32).clamp(top, h);
+                n += 1;
+            } else {
+                in_work_area = true;
+            }
+        }
+        if top == h && in_work_area {
+            return None;
+        }
+        gaps[..n].sort_unstable();
+        let mut result = Self::default();
+        let mut clear = |left, top, right, bottom| {
+            if left < right && top < bottom {
+                result.rects[result.count] = RECT {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                };
+                result.count += 1;
+            }
+        };
+        // 展开体和液桥仍可绘制到工作区；单独的胶囊只保留槽内像素。
+        if !in_work_area {
+            clear(0, 0, w, top);
+        }
+        let mut left = 0;
+        for &(start, end) in &gaps[..n] {
+            clear(left, top, start, bottom);
+            left = left.max(end);
+        }
+        clear(left, top, w, bottom);
+        clear(0, bottom, w, h);
+        (result.count > 0).then_some(result)
+    }
+
+    pub fn excluded(&self) -> &[RECT] {
+        &self.rects[..self.count]
+    }
 }
 
 pub(super) fn offset(
@@ -301,6 +447,22 @@ pub(super) fn raster_anchor(b: &SceneBlob, scale: f32, settled: bool) -> (f32, f
 }
 
 impl Surface {
+    pub fn reset_theme(&mut self) {
+        self.last = None;
+        if let Some(buffers) = &mut self.buffers {
+            buffers.targets = Default::default();
+        }
+    }
+
+    pub fn reset_members(&mut self) {
+        self.last = None;
+        self.members.clear();
+        if let Some(buffers) = &mut self.buffers {
+            // 簇分裂或合并时保留同尺寸的中间纹理，下一次绘制前清空历史。
+            buffers.targets.history_pass = None;
+        }
+    }
+
     fn swap_chain(
         factory: &IDXGIFactory2,
         device: &ID3D11Device,
@@ -360,6 +522,7 @@ impl Surface {
                 members: Vec::with_capacity(MAX_CLUSTER_BLOBS),
                 revisions: [0; MAX_CLUSTER_BLOBS],
                 last: None,
+                taskbar: None,
                 has_overlay: false,
                 buffers: None,
                 #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
@@ -479,17 +642,20 @@ impl Surface {
         Ok(true)
     }
 
-    pub fn resize(
-        &mut self,
-        context: &ID3D11DeviceContext,
-        want: (u32, u32),
-        settled: bool,
-    ) -> Result<Option<Duration>> {
-        let size = if settled {
+    // 同屏动效结束再缩桶；跨屏时旧宽和新高可能组合成两块屏都容纳不下的交换链。
+    pub fn target_size(&self, p: Projection, want: (u32, u32), settled: bool) -> (u32, u32) {
+        if settled || self.projection != p {
             want
         } else {
             (self.size.0.max(want.0), self.size.1.max(want.1))
-        };
+        }
+    }
+
+    pub fn resize(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        size: (u32, u32),
+    ) -> Result<Option<Duration>> {
         if self.size == size {
             return Ok(None);
         }
@@ -523,11 +689,12 @@ impl Surface {
     ) -> Result<&Buffers> {
         // SAFETY: 各簇串行绘制，切换目标前没有进行中的 BeginDraw。
         unsafe { dc.SetDpi(96. * scale, 96. * scale) };
-        if self
-            .buffers
-            .as_ref()
-            .is_none_or(|b| b.layers.as_ref().map_or(0, |l| l.count) < layer_count)
-        {
+        if let Some(buffers) = &mut self.buffers {
+            // 同一簇增加背景切片时，只扩充内容层，历史帧仍对应当前画布。
+            if buffers.layers.as_ref().map_or(0, |l| l.count) < layer_count {
+                buffers.layers = Some(Layers::new(device, dc, self.size, layer_count, scale)?);
+            }
+        } else {
             // SAFETY: Buffer zero and the RTV belong to the current bucket. Only
             // diagnostic renderers allocate a CPU-readable copy before each flip.
             unsafe {
@@ -545,10 +712,10 @@ impl Surface {
                     None
                 };
                 self.buffers = Some(Buffers {
-                    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                     back,
                     output,
                     layers,
+                    targets: Default::default(),
                     #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                     readback,
                 });

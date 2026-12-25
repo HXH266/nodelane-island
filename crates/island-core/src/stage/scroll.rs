@@ -73,7 +73,8 @@ impl Track {
         let line = self.run().style.line_height();
         let first = (a.min(b) / line) as usize;
         let end = ((a.max(b) + self.item.rect.height) / line).ceil() as usize;
-        first.saturating_sub(4)..end + 4
+        // 极小字号可能让可见行数超过 usize，精排时再按实际行表取交集。
+        first.saturating_sub(4)..end.saturating_add(4)
     }
 }
 

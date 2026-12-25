@@ -34,15 +34,23 @@ type Target = (Option<Size>, ImageFit);
 
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PIXELS: u64 = 16 * 1024 * 1024;
-// 同一插件的原图与所有派生纹理共用预算，包含 Lua 和宿主快照仍在使用的像素。
+// 同一插件的 View 原图与派生纹理共用预算，包含 Lua 和宿主快照仍在使用的像素。
 const MAX_LIVE_PIXELS: u64 = 2 * MAX_PIXELS;
 const MAX_IMAGES: usize = 256;
 
-fn read_image(path: &Path) -> Result<Vec<u8>> {
+fn read_image(path: &Path, limit: usize) -> Result<Vec<u8>> {
     // 文件可在读取中增长，限制实际读取量，不能只信 metadata。
     let file = fs::File::open(path)?;
     let mut bytes = Vec::new();
-    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    if limit > MAX_BYTES {
+        // 大纹理先排除 WIC 长度字段放不下的文件，按实际大小尝试预留，避免逐次扩容。
+        let len = file.metadata()?.len();
+        if len > limit as u64 {
+            return Err(Error::runtime("主题纹理超出 WIC 内存流长度范围"));
+        }
+        bytes.try_reserve_exact(len as usize).into_lua_err()?;
+    }
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -59,7 +67,7 @@ impl crate::PluginSpec {
             return Err("expected a positive icon size".into());
         }
         let path = self.source.with_file_name(path.as_ref());
-        let bytes = read_image(&path).map_err(|e| e.to_string())?;
+        let bytes = read_image(&path, MAX_BYTES).map_err(|e| e.to_string())?;
         decode_image(&bytes, Some(Size::new(size_dip, size_dip))).map(Some)
     }
 }
@@ -123,6 +131,28 @@ pub(crate) fn pixel_size((size, fit): Target, natural: Pixels) -> Pixels {
 struct ImageSource {
     pixels: Arc<DecodedImage>,
     dominant: OnceCell<Option<Color>>,
+}
+
+pub(crate) fn theme_textures(dir: &Path, rows: Table) -> Result<Vec<Arc<DecodedImage>>> {
+    // ps_5_0 的 t0..t3 已留给正文、上一 Pass、历史帧和桌面。先检查数量，避免无用的文件读取。
+    if rows.raw_len() > 124 {
+        return Err(Error::runtime("textures 超出 D3D11 纹理槽容量"));
+    }
+    // 每次 apply 只在本次快照内去重，不能把直接加载的纹理放进 View 的弱缓存和预算。
+    let mut decoder = None;
+    super::read_array(rows, |src| match src {
+        Source::Resource(image) => Ok(image),
+        Source::Icon(_) => Err(Error::runtime(
+            "主题纹理的 HICON 需先用 ui.image_source 拷贝",
+        )),
+        _ => {
+            let decoder = match decoder.as_mut() {
+                Some(d) => d,
+                None => decoder.insert(Decoder::for_theme()?),
+            };
+            decoder.load(dir, src, (None, ImageFit::Stretch))
+        }
+    })
 }
 
 impl UserData for ImageSource {
@@ -351,9 +381,17 @@ struct Decoder {
     cache: HashMap<u64, Variants>,
     factory: IWICImagingFactory,
     lua: Option<mlua::WeakLua>,
+    theme_textures: bool,
 }
 
 impl Decoder {
+    fn for_theme() -> Result<Self> {
+        Ok(Self {
+            theme_textures: true,
+            ..Self::new(None)?
+        })
+    }
+
     fn new(lua: Option<&Lua>) -> Result<Self> {
         // SAFETY: The plugin message pump owns an MTA reference until after the VM is dropped.
         let factory =
@@ -363,6 +401,7 @@ impl Decoder {
             cache: HashMap::new(),
             factory,
             lua: lua.map(Lua::weak),
+            theme_textures: false,
         })
     }
 
@@ -440,7 +479,9 @@ impl Decoder {
 
     fn load(&mut self, dir: &Path, src: Source, target: Target) -> Result<Arc<DecodedImage>> {
         match src {
-            Source::Path(path) => self.encoded(&read_image(&dir.join(path))?, target),
+            Source::Path(path) => {
+                self.encoded(&read_image(&dir.join(path), self.byte_limit())?, target)
+            }
             Source::Bytes(bytes) => self.encoded(&bytes.as_bytes(), target),
             Source::Icon(icon) => self.icon(icon, target),
             Source::Resource(src) => self.resize(&src, target),
@@ -519,9 +560,22 @@ impl Decoder {
             .upgrade()
     }
 
+    fn byte_limit(&self) -> usize {
+        // IWICStream::InitializeFromMemory 的长度为 DWORD，必须在 windows 绑定转换前校验。
+        if self.theme_textures {
+            u32::MAX as usize
+        } else {
+            MAX_BYTES
+        }
+    }
+
     fn encoded(&mut self, bytes: &[u8], target: Target) -> Result<Arc<DecodedImage>> {
-        if bytes.is_empty() || bytes.len() > MAX_BYTES {
-            return Err(Error::runtime("invalid WIC stream length (maximum 32 MiB)"));
+        if bytes.is_empty() || bytes.len() > self.byte_limit() {
+            return Err(Error::runtime(if self.theme_textures {
+                "主题纹理数据为空或超出 WIC 内存流长度范围"
+            } else {
+                "invalid WIC stream length (maximum 32 MiB)"
+            }));
         }
         let hash = source_hash(bytes);
         if let Some(image) = self.lookup(hash, target) {
@@ -549,7 +603,17 @@ impl Decoder {
                 .into_lua_err()?;
             decoder.GetFrame(0).into_lua_err()?
         };
-        self.decode(&frame, hash, dimensions(&frame)?, target)
+        self.decode(&frame, hash, self.dimensions(&frame)?, target)
+    }
+
+    fn dimensions(&self, bitmap: &IWICBitmapSource) -> Result<Pixels> {
+        let (mut w, mut h) = (0, 0);
+        // SAFETY: 输出槽在同步调用期间有效，先扩到 u64 再计算像素数。
+        unsafe { bitmap.GetSize(&mut w, &mut h) }.into_lua_err()?;
+        if w == 0 || h == 0 || !self.theme_textures && u64::from(w) * u64::from(h) > MAX_PIXELS {
+            return Err(Error::runtime("图像像素数超出限制"));
+        }
+        Ok((w, h))
     }
 
     fn icon(&mut self, hicon: HICON, target: Target) -> Result<Arc<DecodedImage>> {
@@ -559,7 +623,7 @@ impl Decoder {
         // SAFETY: The plugin lends the HICON for this call. Its WIC bitmap owns a copy of
         // the icon's pixels. The handle is never retained as either a cache key or a resource.
         let bitmap = unsafe { self.factory.CreateBitmapFromHICON(hicon) }.into_lua_err()?;
-        let natural = dimensions(&bitmap)?;
+        let natural = self.dimensions(&bitmap)?;
         let hash = source_hash((natural, copy_pixels(&bitmap, natural)?));
         if let Some(image) = self.lookup(hash, target) {
             return Ok(image);
@@ -615,7 +679,7 @@ impl Decoder {
     }
 
     fn check_budget(&mut self, size: Pixels) -> Result<()> {
-        if self.fits(size) {
+        if self.theme_textures || self.fits(size) {
             return Ok(());
         }
         // LuaJIT 不统计 userdata 外的像素。到达上限时先释放已失去引用的旧 View，再决定是否拒绝。
@@ -676,16 +740,6 @@ fn source_hash(data: impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
     data.hash(&mut hasher);
     hasher.finish()
-}
-
-fn dimensions(bitmap: &IWICBitmapSource) -> Result<Pixels> {
-    let (mut w, mut h) = (0, 0);
-    // SAFETY: Both outputs are writable and the bitmap remains live for the call.
-    unsafe { bitmap.GetSize(&mut w, &mut h) }.into_lua_err()?;
-    if !(1..=MAX_PIXELS).contains(&(u64::from(w) * u64::from(h))) {
-        return Err(Error::runtime("图像像素数超出限制"));
-    }
-    Ok((w, h))
 }
 
 fn copy_pixels(bitmap: &IWICBitmapSource, (width, height): Pixels) -> Result<Box<[u8]>> {

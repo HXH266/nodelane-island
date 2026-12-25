@@ -710,6 +710,10 @@ fn canvas_snapshots_gradients_and_rolls_back_only_the_failed_clip() -> Result<()
             width,
             color: CanvasBrush::Gradient(linear),
         },
+        CanvasOp::Clip {
+            rect: inner,
+            ops: clipped,
+        },
         CanvasOp::Clip { rect, ops },
         CanvasOp::Rect {
             color: CanvasBrush::Gradient(radial),
@@ -724,6 +728,7 @@ fn canvas_snapshots_gradients_and_rolls_back_only_the_failed_clip() -> Result<()
         ((10., 10.), 8., -90., -270., 2.)
     );
     assert_eq!(*rect, Rect::new(1., 2., 30., 10.));
+    assert_eq!(*inner, Rect::new(5., 2., 24., 10.));
     assert_eq!(
         linear.kind,
         GradientKind::Linear {
@@ -744,7 +749,6 @@ fn canvas_snapshots_gradients_and_rolls_back_only_the_failed_clip() -> Result<()
     );
     assert_eq!(radial.stops[0].1, Color::TEXT_PRIMARY);
     let [
-        CanvasOp::Clip { ops: clipped, .. },
         CanvasOp::Bezier {
             control2: Some((5., 6.)),
             to: (7., 8.),
@@ -762,6 +766,93 @@ fn canvas_snapshots_gradients_and_rolls_back_only_the_failed_clip() -> Result<()
 }
 
 #[test]
+fn canvas_flattens_deep_clips_in_order_and_discards_failed_subtrees() -> Result<()> {
+    let (views, _) = views(
+        vm()?
+            .load(
+                r##"
+        return {minimal=ui.canvas(40, 20, function(g)
+            local stops = {}
+            for i = 0, 256 do stops[i+1] = {i/256, "#FFFFFF"} end
+            local tint = g:linear_gradient(0, 0, 40, 0, stops)
+            local function nested(n)
+                if n == 0 then return g:rect(0, 0, 40, 20, {color=tint}) end
+                g:clip(n/256, 0, 20, 12, function() nested(n-1) end)
+            end
+            g:clip(0, 3, 40, 20, function()
+                g:line(0, 0, 1, 1)
+                assert(not pcall(g.clip, g, 0, 0, 40, 20, function()
+                    nested(256)
+                    error("discard even completed inner clips")
+                end))
+                nested(256)
+                g:clip(0, 0, 2, 2, function() g:line(0,0,1,1) end)
+                g:rect(0, 0, 1, 1)
+            end)
+        end)}
+    "##,
+            )
+            .eval()?,
+    )?;
+    let ViewKind::Canvas(canvas) = views.minimal.unwrap().kind else {
+        panic!()
+    };
+    let [
+        CanvasOp::Clip {
+            rect: first,
+            ops: before,
+        },
+        CanvasOp::Clip { rect, ops },
+        CanvasOp::Clip {
+            rect: last,
+            ops: after,
+        },
+    ] = &*canvas.ops
+    else {
+        panic!("{canvas:?}")
+    };
+    assert_eq!(first, last);
+    assert!(matches!(&**before, [CanvasOp::Line { .. }]));
+    assert!(matches!(&**after, [CanvasOp::Rect { .. }]));
+    assert_eq!(*rect, Rect::new(1., 3., 19. + 1. / 256., 9.));
+    assert!(
+        matches!(&**ops, [CanvasOp::Rect { color: CanvasBrush::Gradient(g), .. }] if g.stops.len() == 257)
+    );
+    Ok(())
+}
+
+#[test]
+fn canvas_suspended_clip_cannot_roll_back_another_coroutines_writes() -> Result<()> {
+    let (views, _) = views(
+        vm()?
+            .load(
+                r#"
+        return {minimal=ui.canvas(16, 16, function(g)
+            local co = coroutine.create(function()
+                g:clip(0, 0, 1, 1, function()
+                    g:line(0, 0, 1, 1)
+                    coroutine.yield()
+                    error("rollback")
+                end)
+            end)
+            assert(coroutine.resume(co))
+            assert(not pcall(g.rect, g, 4, 4, 2, 2))
+            assert(not pcall(g.clip, g, 0, 0, 1, 1, function() end))
+            assert(not coroutine.resume(co))
+            g:rect(4, 4, 2, 2)
+        end)}
+    "#,
+            )
+            .eval()?,
+    )?;
+    let ViewKind::Canvas(canvas) = views.minimal.unwrap().kind else {
+        panic!()
+    };
+    assert!(matches!(&*canvas.ops, [CanvasOp::Rect { .. }]));
+    Ok(())
+}
+
+#[test]
 fn canvas_rejects_invalid_geometry_and_stops_before_publication() -> Result<()> {
     vm()?
         .load(
@@ -775,10 +866,8 @@ fn canvas_rejects_invalid_geometry_and_stops_before_publication() -> Result<()> 
             assert(not pcall(g.linear_gradient, g, -2e38, 0, 2e38, 0, stops))
             assert(not pcall(g.radial_gradient, g, 0, 0, 0, stops))
             assert(not pcall(g.radial_gradient, g, 2e38, 0, 2e38, stops))
-            local too_many = {}
-            for i = 0, 16 do too_many[i+1] = {i/16, "#FFFFFF"} end
             for _, bad in ipairs({
-                {}, {stops[1]}, too_many, {stops[1], [3]=stops[2]},
+                {}, {stops[1]}, {stops[1], [3]=stops[2]},
                 {stops[2], stops[1]}, {stops[1], stops[1]},
                 {{-1,"#000000"}, stops[2]}, {stops[1], {1.1,"#FFFFFF"}},
                 {{-1e-50,"#000000"}, stops[2]}, {stops[1], {1.00000001,"#FFFFFF"}},
@@ -798,12 +887,7 @@ fn canvas_rejects_invalid_geometry_and_stops_before_publication() -> Result<()> 
             assert(not pcall(g.bezier, g, {{0,0},{1,1},{2,2},{3,3},{4,4}}))
             assert(not pcall(g.clip, g, 0,0,-1,1, function() end))
             assert(not pcall(g.clip, g, 2e38,0,2e38,1, function() end))
-            local function nested(n)
-                if n == 0 then return g:line(0,0,8,8) end
-                g:clip(0,0,8,8,function() nested(n-1) end)
-            end
-            assert(not pcall(nested, 9))
-            nested(8)
+            assert(not pcall(g.clip, g, 0,0,1,1, false))
         end)
     "##,
         )

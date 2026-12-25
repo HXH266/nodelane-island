@@ -1,6 +1,6 @@
 # 使用 LuaJIT，并以 lua51.dll 动态链接
 
-插件运行时选 LuaJIT 而非 Lua 5.4：LuaJIT 的 FFI 让一个 `.lua` 文件就能 `ffi.cdef` 后直接调用任何 Win32 API 或第三方 C DLL，无需编译——这是“像 Windhawk 一样自由但更简单”的核心。宿主通过 mlua 以 **dylib** 方式链接 `lua51.dll`（`LUA_LINK=dylib`，**不启用 `vendored`**），因为 Windows 上 Lua C 模块按 DLL 名绑定符号：若宿主静态内嵌 LuaJIT，`require` 进来的 C 模块会绑定到另一份 `lua51.dll`，形成两套运行时并崩溃。
+插件运行时选用 LuaJIT。插件可在单个 `.lua` 文件中用 `ffi.cdef` 声明并调用 Win32 API 或第三方 C DLL，无需编译。宿主通过 mlua 以 **dylib** 方式链接 `lua51.dll`（`LUA_LINK=dylib`，**不启用 `vendored`**），因为 Windows 上 Lua C 模块按 DLL 名绑定符号：若宿主静态内嵌 LuaJIT，`require` 进来的 C 模块会绑定到另一份 `lua51.dll`，形成两套运行时并崩溃。
 
 ## Considered Options
 

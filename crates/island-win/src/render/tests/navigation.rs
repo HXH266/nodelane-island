@@ -4,6 +4,7 @@ use island_core::{
     activity::{ExpandedViews, Extent, TransientRoot, TransientSnapshot, TransientStart},
     arbiter::PluginPolicy,
     stage::NavigationKey,
+    theme::controls::{Controls, Surface as ControlSurface},
     view::Size,
 };
 use std::path::Path;
@@ -17,6 +18,26 @@ mod timed;
 mod toggle;
 
 type TestResult = std::result::Result<(), crate::Error>;
+
+fn control_theme(controls: Controls) -> Input {
+    let theme = island_core::theme::Theme {
+        controls: controls.into(),
+        ..Default::default()
+    };
+    Input::Theme(Some(theme.into()))
+}
+
+fn canvas_surface(color: Color) -> ControlSurface {
+    let rect = CanvasOp::Rect {
+        rect: Rect::new(0., 0., 8., 4.),
+        corner: 0.,
+        color: color.into(),
+    };
+    let island_core::view::ViewKind::Canvas(canvas) = View::canvas(8., 4., [rect]).kind else {
+        unreachable!()
+    };
+    ControlSurface::Canvas(canvas)
+}
 
 fn export_dpi(key: &str, scale: f32, frames: Vec<(&'static str, Pixels)>) -> TestResult {
     if let Some(dir) = std::env::var_os(key) {
@@ -429,6 +450,78 @@ fn series_readback_distinguishes_centered_waves_from_bands_and_tracks_the_latest
             vec![("waveform", wave), ("equalizer", eq), ("sparkline", line)],
         )?;
     }
+    Ok(())
+}
+
+#[test]
+fn theme_dials_and_tracks_use_independent_surfaces_and_share_canvas_commands() -> TestResult {
+    let mut d = Desktop::new(1.25, false)?;
+    let mut gauge = View::ring(1., None);
+    if let island_core::view::ViewKind::Ring(r) = &mut gauge.kind {
+        r.ring.gauge = true;
+        r.ring.start_angle = 225.;
+        r.ring.clockwise = false;
+        r.ring.segments = 3;
+    }
+    let views = ActivityViews {
+        compact_leading: Some(View::symbol("Music")),
+        expanded: ExpandedViews {
+            leading: Some(View::ring(1., None)),
+            trailing: Some(gauge),
+            bottom: Some(View::hstack(
+                16.,
+                vec![View::progress(1., None), View::slider(1., None)],
+            )),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    d.activity("meters", 1, views);
+    d.settle();
+    d.open();
+    d.settle();
+    let blue = Color::rgb(0x4EA8F4);
+    let green = Color::rgb(0x2ECC94);
+    let mut controls = Controls::default();
+    controls.ring.size = Some(36.);
+    controls.ring.stroke_width = Some(6.);
+    controls.ring.fill = Some(canvas_surface(blue));
+    controls.gauge.size = Some(40.);
+    controls.gauge.stroke_width = Some(8.);
+    controls.gauge.fill = Some(canvas_surface(green));
+    controls.progress.fill = controls.ring.fill.clone();
+    controls.slider.fill = controls.gauge.fill.clone();
+    controls.slider.radius = Some(0.);
+    d.input(control_theme(controls));
+    d.settle();
+    let after = d.capture(None)?;
+    let mut hits = 0;
+    let mut slider = None;
+    d.stage.draw_commands(|c| {
+        let (dx, ink) = match c.paint {
+            Paint::Ring(r) if r.gauge => (16., green),
+            Paint::Ring(_) => (15., blue),
+            Paint::Progress(_) => (0., blue),
+            Paint::Slider(_) => {
+                slider = Some(c.rect.midpoint());
+                (0., green)
+            }
+            _ => return,
+        };
+        let (x, y) = c.rect.center();
+        near(d.pixel(&after, Point::new(x + dx, y)), bgra(ink));
+        hits += 1;
+    });
+    assert_eq!(hits, 4);
+    d.input(Input::Move(slider.unwrap()));
+    d.settle();
+    d.stage.draw_commands(|c| {
+        if matches!(c.paint, Paint::Slider(_)) {
+            assert_eq!((c.radius, c.rect.height), (0., 7.));
+        }
+    });
+    d.capture(None)?;
+    assert_idle(&mut d)?;
     Ok(())
 }
 
@@ -917,6 +1010,80 @@ fn menu_readback_dimensions_ink_and_states() -> TestResult {
             ],
         )?;
     }
+    Ok(())
+}
+
+#[test]
+fn theme_menu_padding_rows_and_hover_share_the_same_bounds() -> TestResult {
+    let mut d = Desktop::new(1.25, false)?;
+    d.settle();
+    let origin = Point::new(476., 18.);
+    d.input(Input::Down(origin, Gesture::Right));
+    d.input(Input::Up(origin));
+    d.settle();
+    let hover = Color::rgb(0x1569E0);
+    let mut controls = Controls::default();
+    controls.menu.hover = Some(hover);
+    controls.menu.width = Some(240.);
+    controls.menu.row_height = Some(40.);
+    controls.menu.padding = Some(6.);
+    controls.menu.radius = Some(8.);
+    d.input(control_theme(controls));
+    d.settle();
+    let menu = d.stage.menu().unwrap();
+    assert_eq!((menu.bounds.width, menu.radius), (240., 8.));
+    assert_eq!((menu.padding, menu.row_height), (6., 40.));
+    let row = menu.row_rect(1);
+    d.input(Input::Move(Point::new(row.x + 0.1, row.y + 0.1)));
+    assert_eq!(d.stage.menu().unwrap().selected, None);
+    let point = Point::new(row.right() - 12., row.center().1);
+    d.input(Input::Move(point));
+    d.settle();
+    assert_eq!(d.stage.menu().unwrap().selected, Some(1));
+    let after = d.capture(None)?;
+    near(d.pixel(&after, point), bgra(hover));
+    assert_idle(&mut d)?;
+    // 只要能放下文字，主题可给窄菜单设置超过宽度 20% 的留白。
+    let mut controls = Controls::default();
+    controls.menu.width = Some(120.);
+    controls.menu.padding = Some(25.);
+    d.input(control_theme(controls));
+    d.settle();
+    assert_eq!(d.stage.menu().unwrap().padding, 25.);
+    d.capture(None)?;
+    Ok(())
+}
+
+#[test]
+fn theme_change_remeasures_an_open_menu_and_updates_row_hits() -> TestResult {
+    let mut d = Desktop::new(1.5, false)?;
+    d.settle();
+    let origin = Point::new(476., 18.);
+    d.input(Input::Down(origin, Gesture::Right));
+    d.input(Input::Up(origin));
+    d.settle();
+    let before = d.capture(None)?;
+    let bounds = d.stage.menu().unwrap().bounds;
+    let theme = island_core::theme::Theme {
+        font_scale: Some(2.),
+        ..Default::default()
+    };
+    d.input(Input::Theme(Some(theme.into())));
+    d.settle();
+    let menu = d.stage.menu().unwrap();
+    let last = menu.row_rect(menu.labels.len() - 1).midpoint();
+    assert!(last.y > bounds.bottom());
+    d.input(Input::Move(last));
+    d.settle();
+    assert_eq!(d.stage.menu().unwrap().selected, Some(3));
+    assert!(d.capture(None)?.bgra != before.bgra);
+    d.input(Input::Theme(None));
+    d.settle();
+    let menu = d.stage.menu().unwrap();
+    assert_eq!(menu.bounds, bounds);
+    assert_eq!(menu.selected, None);
+    assert!(d.capture(None)?.bgra == before.bgra);
+    assert_idle(&mut d)?;
     Ok(())
 }
 

@@ -50,6 +50,7 @@
 - **移动**：左键拖出单个活动，右键或 `Alt` + 左键拖动整条胶囊。拖到屏幕边缘或底部任务栏即可吸附。
 - **展开与收起**：点击活动展开，点击岛外收起。可在「快捷键」中为常用活动设置组合键。
 - **减少打扰**：在「首页」设置自动隐藏、全屏避让和截图中隐藏，在「通知与提醒」调整提醒音。
+- **[切换主题](docs/usage.md#切换主题)**：安装主题插件后，在「首页 → 交互与动效 → 主题」选择使用的外观，随时可以切回内置主题。
 
 [停靠与隐藏](docs/usage.md#调整停靠区) · [快捷键](docs/usage.md#快捷键) · [提醒声音](docs/usage.md#提醒声音) · [插件管理](docs/usage.md#安装与更新插件)
 
@@ -74,7 +75,7 @@ git clone https://github.com/Wy2926/nodelane-island-plugin.git ..\island-plugins
 教程假定宿主目录名为 `island`。如果使用默认克隆目录 `nodelane-island`，请将教程命令中的 `..\island` 换成 `..\nodelane-island`，并将插件仓库 `.luarc.json` 中的宿主 SDK 路径改为 `../nodelane-island/sdk/lua`。
 
 - [开发指南](https://github.com/Wy2926/nodelane-island-plugin/blob/main/docs/index.md) · [可运行示例](https://github.com/Wy2926/nodelane-island-plugin/blob/main/docs/examples/index.md) · [随包模块](https://github.com/Wy2926/nodelane-island-plugin/blob/main/docs/modules/index.md) · [打包与发布](docs/design/plugin-publishing.md#打包与发布)
-- [插件 API 参考](docs/plugin-api/index.md) · [HTTP 请求](docs/plugin-api/http.md) · [呈现模板](docs/plugin-api/views/presentation.md) · [偏好表单](docs/plugin-api/preferences/forms.md) · [Lua 声明](sdk/lua/island.d.lua) · [原生 ABI](sdk/include/island.h)
+- [插件 API 参考](docs/plugin-api/index.md) · [主题与自定义 HLSL](docs/plugin-api/theme.md) · [HTTP 请求](docs/plugin-api/http.md) · [呈现模板](docs/plugin-api/views/presentation.md) · [偏好表单](docs/plugin-api/preferences/forms.md) · [Lua 声明](sdk/lua/island.d.lua) · [原生 ABI](sdk/include/island.h)
 
 仅 Debug 或启用 `dev-tools` 的构建支持 `island --dev-plugins DIR`。指定[开发目录](docs/plugin-api/runtime.md#开发目录)后，保存源码即可热重载。正式版使用 `island-cli.exe` 打包后导入。
 
@@ -129,6 +130,8 @@ cargo tree --locked --workspace -e normal --depth 1 --no-dedupe
 ```
 
 默认测试在 Windows 桌面会话中直接启动 `island.exe`：`desktop` 检查真实绘制、Placement 恢复与静止零帧，`plugins` 用隔离的 AppData 检查插件加载、Presentation 回调、热重载和卸载。两项都无需另加 feature。另见 [GPUI 偏好窗口测试与截图](docs/qa-checklist.md#nodelane-island-插件与偏好)。
+
+`theme` 在隔离的子进程中加载[暮汐](docs/plugin-api/theme-example.md)，验证透明度、命中、展开与收起、停帧和撤销，另检查 HLSL 动态合成、纹理、多 Pass 与历史帧。设置 `ISLAND_EXPORT_THEME_FRAMES` 为输出目录后执行 `cargo test --locked -p island --test theme -- --nocapture` 可导出暮汐与内置主题的对比截图。`cargo test --locked -p island-win --lib desktop_texture_is_available_then_released_without_readback -- --ignored` 在允许 DXGI 桌面复制的交互式会话验证桌面纹理的取得和释放，不回读桌面像素。
 
 ## Release 自检与测量
 

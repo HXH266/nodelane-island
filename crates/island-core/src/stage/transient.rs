@@ -19,34 +19,49 @@ impl Pin {
             .map(|(_, pivot)| Point::new(0.5 - pivot.x, 0.5 - pivot.y))
     }
 
-    fn work_pivot(&self, work: Rect) -> Option<Point> {
+    // 单根 View 仍用自己的尺寸契约；分栏与紧凑态共用一个支点。
+    fn minimum(&self, c: &CapsuleMetrics) -> Size {
+        if self.root.is_some() {
+            Size::new(MIN_COMPACT.height, MIN_COMPACT.height)
+        } else {
+            Size::new(c.segment_min_width + 2. * c.segment_inset, c.compact_height)
+        }
+    }
+
+    fn work_pivot(&self, work: Rect, c: &CapsuleMetrics) -> Option<Point> {
         let (align, pivot) = self.work_area?;
+        let minimum = self.minimum(c);
         // 只为最小轮廓向内避让。直接给位置弹簧提供定位点，避免从不同尺寸的中心反算时跨过半像素。
-        let at = |start: f32, length: f32, a: f32, p: f32| {
+        let at = |start: f32, length: f32, a: f32, p: f32, min: f32| {
             let room = (length - 16.).max(1.);
-            let min = MIN_COMPACT.height.min(room);
+            let min = min.min(room);
             let inset = min * p;
             start + (length - room) * 0.5 + (room * a).clamp(inset, inset + (room - min))
         };
         Some(Point::new(
-            at(work.x, work.width, align.x, pivot.x),
-            at(work.y, work.height, align.y, pivot.y),
+            at(work.x, work.width, align.x, pivot.x, minimum.width),
+            at(work.y, work.height, align.y, pivot.y, minimum.height),
         ))
     }
 
-    fn gap(&self) -> f32 {
-        if self.attached { 6. } else { 12. }
+    fn gap(&self, c: &CapsuleMetrics) -> f32 {
+        if self.attached {
+            c.attachment_gap
+        } else {
+            c.transient_gap
+        }
     }
 
-    pub fn available(&self, viewport: Viewport) -> Size {
+    pub fn available(&self, viewport: Viewport, c: &CapsuleMetrics) -> Size {
         let work = viewport.work;
         let r = self.origin;
         let mut w = work.width - 16.;
         let mut h = work.height - 16.;
-        let margin = crate::TOP_MARGIN + self.gap();
+        let margin = crate::TOP_MARGIN + self.gap(c);
+        let minimum = self.minimum(c);
         if let Some((align, pivot)) = self.work_area {
             // 定位点两侧都要容得下支点分出的部分。
-            let limit = |length: f32, a: f32, p: f32| {
+            let limit = |length: f32, a: f32, p: f32, min: f32| {
                 let fraction = if a < p {
                     a / p
                 } else if a > p {
@@ -54,27 +69,28 @@ impl Pin {
                 } else {
                     1.
                 };
-                (length * fraction).max(MIN_COMPACT.height).min(length)
+                (length * fraction).max(min).min(length)
             };
-            w = limit(w, align.x, pivot.x);
-            h = limit(h, align.y, pivot.y);
+            w = limit(w, align.x, pivot.x, minimum.width);
+            h = limit(h, align.y, pivot.y, minimum.height);
         } else if self.side {
             w = w.min((r.x - work.x).max(work.right() - r.right()) - margin);
         } else {
             let room = (r.y - work.y).max(work.bottom() - r.bottom()) - margin;
             // 外部矩形可能占满整屏。两侧都放不下胶囊时允许覆盖，岛上来源仍须避让。
-            if self.attached || room >= 34. {
+            if self.attached || room >= minimum.height {
                 h = h.min(room);
             }
         }
         Size::new(w.max(1.), h.max(1.))
     }
 
-    pub fn place(&self, viewport: Viewport, size: Size) -> Rect {
+    pub fn place(&self, viewport: Viewport, size: Size, layout: &LayoutMetrics) -> Rect {
+        let c = &layout.capsule;
         let work = viewport.work;
         let r = self.origin;
         if let Some((_, pivot)) = self.work_area {
-            let point = self.work_pivot(work).expect("工作区定位点");
+            let point = self.work_pivot(work, c).expect("工作区定位点");
             return Rect::new(
                 point.x - size.width * pivot.x,
                 point.y - size.height * pivot.y,
@@ -83,14 +99,27 @@ impl Pin {
             );
         }
         let center = r.midpoint();
+        let gap = self.gap(c);
         if self.side {
             let left = center.x < work.midpoint().x;
-            return viewport.side_rect(r, center.y, size, left, false);
+            return viewport.side_rect(r, center.y, size, left, false, gap);
         }
-        let gap = self.gap();
         let below = work.bottom() - r.bottom();
+        // 各档可独立指定高度，XL 不一定最高。胶囊和展开体须始终从同一侧长出。
+        let reserve = || {
+            use ExpandedSize::{L, M, S, Xl};
+            [S, M, L, Xl]
+                .into_iter()
+                .map(|tier| {
+                    layout
+                        .tier(tier)
+                        .height
+                        .unwrap_or_else(|| tier.dimensions(f32::MAX).1)
+                })
+                .fold(self.reserve_height.max(c.compact_height), f32::max)
+        };
         let above = below < r.y - work.y
-            && (self.root.is_some() || below < self.reserve_height + gap + crate::TOP_MARGIN);
+            && (self.root.is_some() || below < reserve() + gap + crate::TOP_MARGIN);
         let y = if above {
             r.y - gap - size.height
         } else {
@@ -102,7 +131,9 @@ impl Pin {
 
 impl<M: TextMeasurer> Stage<M> {
     pub(super) fn work_pivot(&self) -> Option<Point> {
-        self.pin.as_ref()?.work_pivot(self.viewport.work)
+        self.pin
+            .as_ref()?
+            .work_pivot(self.viewport.work, &self.metrics())
     }
 
     /// 主窗口提供本次发布的身份，窗口层只在身份改变时解析锚点。
@@ -209,11 +240,11 @@ impl<M: TextMeasurer> Stage<M> {
                 },
                 attached: source.is_some(),
                 side: source.is_some_and(|a| self.vertical(a)),
-                // 自定义高度首发就选更宽裕的一侧；旧分栏仍先为 XL 预留空间。
+                // 显式高度首发就选更宽裕的一侧；默认档位随主题重算预留。
                 reserve_height: if snapshot.views.expanded.height.is_some() {
                     f32::INFINITY
                 } else {
-                    ExpandedSize::Xl.dimensions(f32::MAX).1
+                    0.
                 },
                 direct: snapshot.initial != TransientStart::Compact,
                 notify_layout: snapshot.notify_layout,
@@ -256,7 +287,7 @@ impl<M: TextMeasurer> Stage<M> {
         now: Duration,
         draw: impl FnOnce(&Self) -> Result<bool, E>,
     ) -> Result<bool, E> {
-        child.set_reduced_motion(self.reduced, now);
+        self.sync_transient_theme(child, now);
         self.apply_transient(child, &mut snapshot, origin, now);
         child.advance(0., now);
         if !draw(child)? {
@@ -278,10 +309,27 @@ impl<M: TextMeasurer> Stage<M> {
         Ok(false)
     }
 
+    /// 退场期间只同步主题和降动效，不再接收同名发布的内容或输入。
+    pub fn sync_transient_theme(&self, child: &mut Self, now: Duration) {
+        let changed = child.motion_policy != self.motion_policy
+            || child.system_reduced != self.system_reduced;
+        child.motion_policy = self.motion_policy;
+        child.system_reduced = self.system_reduced;
+        if self.theme.as_ref().map(Arc::as_ptr) != child.theme.as_ref().map(Arc::as_ptr) {
+            child.set_theme(self.theme.clone());
+            child.theme_seconds = self.theme_seconds;
+        }
+        // 同批也可能只更新着色器参数，此时 set_theme 不会触发重排和动效策略刷新。
+        if changed {
+            child.refresh_motion(now);
+        }
+    }
+
     /// 独立窗口只承载这一次发布。原始锚点按岛在该屏上的当前缩放比例换算。
-    /// 交互和更新在同一 UI 线程合并，返回 false 后仅需推进退场动画。
+    /// 返回 false 后仅同步主题并推进退场动画。
     pub fn sync_transient(&mut self, child: &mut Self, origin: Rect, now: Duration) -> bool {
         self.expire_scene(now);
+        self.sync_transient_theme(child, now);
         let mut moved = false;
         let mut reposition = false;
         if let Some(pin) = &mut child.pin {
@@ -306,7 +354,6 @@ impl<M: TextMeasurer> Stage<M> {
         let Some(active) = &mut self.arbiter.transient else {
             return false;
         };
-        child.set_reduced_motion(self.reduced, now);
         if let Some(mut snapshot) = active.pending.take() {
             self.apply_transient(child, &mut snapshot, origin, now);
         } else if moved {
@@ -317,8 +364,9 @@ impl<M: TextMeasurer> Stage<M> {
         }
         child.sync_canvas_hover();
         let active = self.arbiter.transient.as_mut().expect("已核对发布");
+        let metrics = child.metrics();
         let pin = child.pin.as_mut().expect("已锁定锚点");
-        let available = pin.available(child.viewport);
+        let available = pin.available(child.viewport, &metrics);
         let first = pin.reported.is_none();
         if pin.reported.replace(available) != Some(available) && pin.notify_layout {
             self.events
@@ -406,25 +454,38 @@ impl<M: TextMeasurer> Stage<M> {
         let owner = Owner::Activity(id.clone());
         let pin = self.pin.as_ref().expect("临时岛已锁定锚点");
         let offset = pin.center_offset().unwrap_or_default();
-        // 胶囊也要能从同一支点展开；其他来源沿用原来的工作区宽度上限。
-        let width = if pin.work_area.is_some() {
-            pin.available(self.viewport).width
-        } else {
-            self.viewport.work.width - 16.
-        };
+        // 胶囊与展开体共用来源侧的可用空间。
+        let c = self.metrics();
+        let available = pin.available(self.viewport, &c);
+        let metrics = c.constrained(available.width, available.height, false);
         let form = Form::compact(
             CompactKind::Segment {
                 first: true,
                 last: true,
             },
-            (width - 8.).max(0.),
+            (available.width - 2. * metrics.segment_inset).max(0.),
         );
-        let compact = (!pin.direct).then(|| self.layout(&owner, form, None));
+        let compact = (!pin.direct).then(|| self.layout_for(&owner, form, None, &metrics));
         let pin = self.pin.as_ref().expect("临时岛已锁定锚点");
+        let theme = LayoutMetrics::get(self.theme.as_deref());
         let start = match &compact {
-            Some(c) => pin.place(self.viewport, Size::new(c.size.width + 8., 34.)),
+            Some(layout) => pin.place(
+                self.viewport,
+                Size::new(
+                    layout.size.width + 2. * metrics.segment_inset,
+                    metrics.compact_height,
+                ),
+                theme,
+            ),
             None if pin.attached => pin.origin,
-            None => pin.place(self.viewport, Size::new(34., 34.)),
+            None => {
+                let min = pin.minimum(&c);
+                let size = Size::new(
+                    min.width.min(available.width),
+                    min.height.min(available.height),
+                );
+                pin.place(self.viewport, size, theme)
+            }
         };
         let (id, form, layout, rect, radius) =
             if let Some(Owner::Activity(id)) = self.arbiter.decision().expanded(Anchor::Dock) {
@@ -437,11 +498,9 @@ impl<M: TextMeasurer> Stage<M> {
                     .size;
                 let form = Form::Expanded(tier);
                 let card = self.layout(&owner, form, None);
-                let rect = self
-                    .pin
-                    .as_ref()
-                    .expect("临时岛已锁定锚点")
-                    .place(self.viewport, card.size);
+                let pin = self.pin.as_ref().expect("临时岛已锁定锚点");
+                let theme = LayoutMetrics::get(self.theme.as_deref());
+                let rect = pin.place(self.viewport, card.size, theme);
                 let radius = card.radius;
                 (BlobId::Expanded(Anchor::Dock), form, card, rect, radius)
             } else {
@@ -450,7 +509,7 @@ impl<M: TextMeasurer> Stage<M> {
                     form,
                     compact.expect("直达临时岛不经过胶囊"),
                     start,
-                    start.height * 0.5,
+                    start.capsule_radius(),
                 )
             };
         let center = Point::new(offset.x * rect.width, offset.y * rect.height);

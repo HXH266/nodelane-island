@@ -1,10 +1,9 @@
 //! Animated Blob contours and their bounded SDF clusters.
 use crate::{
-    SpringPreset as Preset,
     arbiter::{Decision, Owner},
     geometry::*,
-    motion::{BoxMotion, Expansion, translated},
-    spring::{Limits, Spring},
+    motion::{BoxMotion, Expansion, Motion, translated},
+    spring::{Morph, Spring},
     view::{Color, Rect, Size},
 };
 
@@ -77,6 +76,11 @@ pub struct MenuSnapshot<'a> {
 }
 
 impl MenuSnapshot<'_> {
+    /// 行高亮与面板同心，命中也扣除高亮框外的四角。
+    pub fn row_radius(&self) -> f32 {
+        (self.radius - self.padding).max(0.)
+    }
+
     pub fn row_rect(&self, index: usize) -> Rect {
         Rect::new(
             self.bounds.x + self.padding,
@@ -104,7 +108,11 @@ impl MenuSnapshot<'_> {
         let y = center.y + (point.y - center.y) / self.scale;
         (0..self.labels.len()).find(|&i| {
             let row = self.row_rect(i);
-            x >= row.x && x < row.right() && y >= row.y && y < row.bottom()
+            x >= row.x
+                && x < row.right()
+                && y >= row.y
+                && y < row.bottom()
+                && Contour::new(row, self.row_radius(), 2.).sdf(Point::new(x, y)) <= 0.
         })
     }
 }
@@ -113,8 +121,11 @@ impl MenuSnapshot<'_> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FocusRing {
     pub contour: Contour,
+    pub monitor: Rect,
+    pub taskbar_slot: Option<Rect>,
     /// Whole-Blob contours share that Blob's physical pixel alignment.
     pub outline_of: Option<BlobId>,
+    pub color: Color,
     pub width: f32,
     pub opacity: f32,
 }
@@ -168,6 +179,26 @@ pub struct Shadows {
 fn mix(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
+
+// 贴角放大后仍须覆盖原轮廓，否则静止指针会反复进出。圆角增长 d 时，两侧余量 x、y
+// 需满足 (d-x)² + (d-y)² ≤ d²（负项按零计）；幂次不足 2 时按斜切角保守估算。
+fn fit_corners(scale: f32, work: Rect, base: Rect, radius: f32, exponent: f32) -> f32 {
+    if scale <= 1. || radius <= 0. {
+        return scale;
+    }
+    let x = (base.x - work.x).min(work.right() - base.right()).max(0.);
+    let y = (base.y - work.y).min(work.bottom() - base.bottom()).max(0.);
+    if (scale - 1.) * radius <= x + y {
+        return scale;
+    }
+    let extra = if exponent >= 2. {
+        (2. * x * y).sqrt()
+    } else {
+        0.
+    };
+    scale.min(1. + (x + y + extra) / radius)
+}
+
 fn shadows(t: f32) -> Shadows {
     let (a, b, t) = if t <= 1. {
         (
@@ -198,6 +229,8 @@ pub struct SceneBlob {
     pub id: BlobId,
     pub owner: Option<Owner>,
     pub contour: Contour,
+    /// 自定义外形沿用实时布局框，液桥宽度和吸附阈值仍由原轮廓驱动。
+    pub shape: Option<Polygon>,
     /// 仅锚点本体可在这段实测空隙内接收工作区外的输入。
     pub taskbar_slot: Option<Rect>,
     /// 光栅参照（屏幕 DIP）：工作区锚点按支点对齐，其余按水平中心（Dock 取停靠端）和上沿对齐。
@@ -212,6 +245,16 @@ pub struct SceneBlob {
     /// Changes when local View content needs repainting, independent of Blob translation.
     pub content_revision: u64,
     pub z: (u8, u64),
+}
+
+impl SceneBlob {
+    /// Blob 自身的实际距离场；包含液桥的命中由 Cluster 统一折叠。
+    pub fn sdf(&self, p: Point) -> f32 {
+        match &self.shape {
+            Some(shape) => shape.sdf(self.contour, p),
+            None => self.contour.sdf(p),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -241,8 +284,8 @@ pub(crate) struct Body {
     pub geom: BoxMotion,
     // 位置弹簧与内容共用支点。记录从支点到轮廓中心的宽高比例，默认以中心为原点。
     pub center_offset: Point,
-    pub shape: Preset,
-    pub position: Preset,
+    pub shape: Morph,
+    pub position: Morph,
     pub exponent: Spring,
     pub scale: Spring,
     pub scale_x: Spring,
@@ -255,8 +298,9 @@ pub(crate) struct Body {
     pub reveal_offset: f32,
     pub reveal_side: bool,
     pub taskbar_slot: Option<Rect>,
+    pub scale_bounds: Option<Rect>,
     pub nudge: Spring,
-    pub micro: Preset,
+    pub pressed: bool,
     pub presence: Presence,
     pub wait_shape: Option<std::time::Duration>,
     pub stroke: Option<Color>,
@@ -293,8 +337,8 @@ impl Body {
             owner: None,
             geom,
             center_offset: Point::default(),
-            shape: Preset::MORPH_RETARGET,
-            position: Preset::MORPH_RETARGET,
+            shape: Morph::Retarget,
+            position: Morph::Retarget,
             exponent: Spring::new(2.),
             scale: Spring::new(1.),
             scale_x: Spring::new(1.),
@@ -306,8 +350,9 @@ impl Body {
             reveal_offset: 0.,
             reveal_side: false,
             taskbar_slot: None,
+            scale_bounds: None,
             nudge: Spring::new(0.),
-            micro: Preset::MICRO,
+            pressed: false,
             presence: Presence::Live,
             wait_shape: None,
             stroke: None,
@@ -323,6 +368,13 @@ impl Body {
         }
     }
 
+    fn scale_area(&self) -> Option<(Rect, bool)> {
+        match self.taskbar_slot.filter(|r| self.geom.y.target >= r.y) {
+            Some(slot) => Some((slot, true)),
+            None => self.scale_bounds.map(|work| (work, false)),
+        }
+    }
+
     pub fn transform(&self, reduced: bool) -> (Point, f32, f32) {
         let mut center = self.geom.center();
         let visibility = self.hidden.value.clamp(0., 1.);
@@ -332,24 +384,48 @@ impl Body {
             &mut center.y
         };
         *normal -= (1. - visibility) * self.reveal_offset;
-        let (mut sx, mut sy) = if reduced {
+        let (scale, pulse) = if reduced {
             (1., 1.)
         } else {
             center.x += self.nudge.value;
-            let s = self.scale.value * mix(0.88, 1., visibility);
-            (s * self.scale_x.value, s)
+            // 欠阻尼按压可越过零。保留弹簧速度，但绘制、命中和逆变换必须共用正倍率。
+            let s = self.scale.value.max(f32::EPSILON) * mix(0.88, 1., visibility);
+            (s, self.scale_x.value.max(f32::EPSILON))
         };
-        // 在滚轮位移、显隐和弹簧回弹之后约束实际轮廓，墨迹、单元与命中共用同一变换。
-        if let Some(r) = self.taskbar_slot.filter(|r| self.geom.y.target >= r.y) {
-            let w = self.geom.width.value.max(1.);
-            let h = self.geom.height.value.max(1.);
-            sx = sx.min(r.width / w);
-            sy = sy.min(r.height / h);
-            let dx = w * sx * 0.5;
-            let dy = h * sy * 0.5;
-            center.x = center.x.max(r.x + dx).min(r.right() - dx);
-            center.y = center.y.max(r.y + dy).min(r.bottom() - dy);
-        }
+        let Some((r, taskbar)) = self
+            .scale_area()
+            .filter(|&(_, taskbar)| taskbar || scale > 1. || pulse > 1.)
+        else {
+            return (center, scale * pulse, scale);
+        };
+        // 先扣除横向脉冲再乘倍率，避免极大值相乘溢出。任务栏两轴独立，工作区保持等比。
+        let w = self.geom.width.value.max(1.);
+        let h = self.geom.height.value.max(1.);
+        let x = scale.min(r.width / w / pulse);
+        let y = scale.min(r.height / h);
+        let (sx, sy) = if taskbar {
+            (x * pulse, y)
+        } else {
+            let fit = fit_corners(
+                x.min(y),
+                r,
+                self.surface_rect(self.geom.rect()),
+                self.geom.radius.value,
+                self.exponent.value,
+            );
+            (fit * pulse, fit)
+        };
+        // 工作区锚定的 Transient 以支点缩放；平移支点，让墨迹、单元和命中一起避让。
+        let (w, h) = (w * sx, h * sy);
+        let offset = self.center_offset;
+        center.x = center
+            .x
+            .max(r.x + (0.5 - offset.x) * w)
+            .min(r.right() - (0.5 + offset.x) * w);
+        center.y = center
+            .y
+            .max(r.y + (0.5 - offset.y) * h)
+            .min(r.bottom() - (0.5 + offset.y) * h);
         (center, sx, sy)
     }
 
@@ -370,7 +446,7 @@ impl Body {
         Contour::new(
             self.surface_rect(Rect::around(center, size)),
             (self.geom.radius.value * sy).max(0.),
-            self.exponent.value.max(2.),
+            self.exponent.value.max(self.exponent.target.min(2.)),
         )
     }
 
@@ -432,6 +508,7 @@ impl Body {
             id: self.id,
             owner: self.owner.clone(),
             contour,
+            shape: None,
             taskbar_slot: self.taskbar_slot,
             raster_x: contour.center.x,
             raster_y: contour.rect().y,
@@ -445,36 +522,39 @@ impl Body {
         })
     }
 
-    pub fn shape_dt(&self, dt: f32, now: std::time::Duration) -> f32 {
-        self.wait_shape
-            .map_or(dt, |at| dt.min(now.saturating_sub(at).as_secs_f32()))
+    pub fn shape_dt(&self, dt: f32, now: std::time::Duration, speed: f32) -> f32 {
+        self.wait_shape.map_or(dt, |at| {
+            dt.min(now.saturating_sub(at).as_secs_f32() * speed)
+        })
     }
 
     pub fn advance(
         &mut self,
         dt: f32,
-        reduced: bool,
+        style: &Motion<'_>,
         now: std::time::Duration,
         fading_ink: Option<Rect>,
         motion: Option<&Expansion>,
     ) {
+        let reduced = style.reduced;
+        let springs = style.springs;
         let expanded = matches!(self.id, BlobId::Expanded(_));
         let rewind = motion.and_then(|m| m.rewind.as_ref());
         let morph_dt = motion.map_or(dt, |m| m.dt);
         let shape = if reduced {
-            Preset::REDUCED_MORPH
+            springs.reduced_morph
         } else {
-            self.shape
+            self.shape.preset(springs)
         };
-        let position = if reduced && self.position != Preset::DRAG {
+        let position = if reduced && self.position != Morph::Drag {
             shape
         } else {
-            self.position
+            self.position.preset(springs)
         };
         // 轮廓等待交接或仍在遮盖旧内容时，同步暂停退场淡出。
         let mut retire_dt = 0.;
         if self.wait_shape.is_none_or(|at| at <= now) {
-            let shape_dt = self.shape_dt(morph_dt, now);
+            let shape_dt = self.shape_dt(morph_dt, now, style.speed);
             self.wait_shape = None;
             retire_dt = shape_dt;
             let source = fading_ink.map(|ink| {
@@ -487,19 +567,21 @@ impl Body {
             });
             if let Some(r) = rewind {
                 self.geom.rewind(r, expanded);
-                r.shape.apply(&mut self.exponent);
+                let distance = r.exponent - self.exponent.target;
+                r.normalized.apply(&mut self.exponent, distance);
             } else {
                 let remaining = if expanded {
                     self.geom.remaining()
                 } else {
                     Size::default()
                 };
-                self.geom.advance(shape_dt, shape, position, remaining);
+                self.geom
+                    .advance(shape_dt, shape, position, remaining, style.dip);
                 self.exponent.advance_phase(
                     self.exponent.target,
                     shape_dt,
                     shape,
-                    Limits::NORMALIZED,
+                    style.normalized,
                 );
             }
             if let Some((ink, geom, exponent, previous)) = source
@@ -512,17 +594,19 @@ impl Body {
             }
         }
         let micro = if reduced {
-            Preset::REDUCED_MICRO
+            springs.reduced_micro
+        } else if self.pressed {
+            style.press
         } else {
-            self.micro
+            style.micro
         };
         for s in &mut self.segments {
             let preset = if reduced {
-                Preset::REDUCED_MICRO
+                springs.reduced_micro
             } else if s.feedback.target == 2. {
-                Preset::PRESS
+                style.press
             } else {
-                Preset::MICRO
+                style.micro
             };
             if !s.geom.settled() || !s.feedback.is_settled() || !s.scale.is_settled() {
                 self.content_revision = self.content_revision.wrapping_add(1);
@@ -530,31 +614,57 @@ impl Body {
                 if let Some(r) = rewind {
                     s.geom.rewind(r, false);
                 } else {
-                    s.geom.advance(morph_dt, shape, shape, Size::default());
+                    s.geom
+                        .advance(morph_dt, shape, shape, Size::default(), style.dip);
                 }
-                s.feedback.advance(dt, preset, Limits::NORMALIZED);
-                s.scale.advance(dt, preset, Limits::NORMALIZED);
+                s.feedback.advance_scaled(dt, preset, style.normalized);
+                // 多单元按压只缩放本单元，两轴都能铺满胶囊后无需继续放大。
+                if s.scale.target > 1. {
+                    let x = self.geom.width.target / s.geom.width.target.max(1.);
+                    let y = self.geom.height.target / s.geom.height.target.max(1.);
+                    s.scale.target = s.scale.target.min(x.max(y).max(1.));
+                }
+                s.scale.advance_scaled(dt, preset, style.normalized);
             }
         }
         if !self.surface_alpha.is_settled() {
             self.content_revision = self.content_revision.wrapping_add(1);
             self.surface_alpha
-                .advance(dt, Preset::REDUCED_MICRO, Limits::NORMALIZED);
+                .advance_scaled(dt, springs.reduced_micro, style.normalized);
         }
-        self.outline.advance(dt, micro, Limits::NORMALIZED);
+        self.outline.advance_scaled(dt, micro, style.normalized);
         if !reduced {
-            self.scale.advance(
+            // 先缩短弹簧行程，避免极大倍率让速度溢出，或松手、撤销主题后仍需从屏外回程。
+            if self.scale.target > 1.
+                && let Some((r, taskbar)) = self.scale_area()
+            {
+                let x = r.width / self.geom.width.target.max(1.);
+                let y = r.height / self.geom.height.target.max(1.);
+                let limit = if taskbar {
+                    x.max(y)
+                } else {
+                    fit_corners(
+                        x.min(y),
+                        r,
+                        self.surface_rect(self.geom.target_rect()),
+                        self.geom.radius.target,
+                        self.exponent.target,
+                    )
+                };
+                self.scale.target = self.scale.target.min(limit.max(1.));
+            }
+            self.scale.advance_scaled(
                 dt,
                 if self.presence == Presence::Retiring {
-                    Preset::CONTENT
+                    springs.content
                 } else {
                     micro
                 },
-                Limits::NORMALIZED,
+                style.normalized,
             );
             self.scale_x
-                .advance(dt, Preset::IDLE_PULSE, Limits::NORMALIZED);
-            self.nudge.advance(dt, Preset::WHEEL, Limits::DIP);
+                .advance_scaled(dt, springs.idle_pulse, style.normalized);
+            self.nudge.advance_scaled(dt, springs.wheel, style.dip);
             if self.scale_x.target > 1. && self.scale_x.value >= self.scale_x.target {
                 self.scale_x.target = 1.;
             }
@@ -565,14 +675,15 @@ impl Body {
             }
         }
         if let Some(r) = rewind {
-            r.shape.apply(&mut self.shadow);
+            let distance = 2. - self.shadow.target;
+            r.normalized.apply(&mut self.shadow, distance);
             if expanded {
                 // 展开体从实色槽位生成，回到首帧才交还给胶囊，不叠加透明度动画。
                 if r.done {
                     self.opacity.snap(0.);
                 }
             } else {
-                r.shape.apply(&mut self.opacity);
+                r.normalized.apply(&mut self.opacity, 1.);
             }
         } else {
             let shadow = if self.bridge_motion == BridgeMotion::Stretching {
@@ -581,31 +692,31 @@ impl Body {
                 shape
             };
             self.shadow
-                .advance_phase(self.shadow.target, morph_dt, shadow, Limits::NORMALIZED);
+                .advance_phase(self.shadow.target, morph_dt, shadow, style.normalized);
             let retiring = self.presence == Presence::Retiring;
             let fade = if !reduced && retiring && self.id.detached() {
-                Preset::CONTENT
+                springs.content
             } else {
                 shape
             };
             let dt = if retiring { retire_dt } else { morph_dt };
             self.opacity
-                .advance_phase(self.opacity.target, dt, fade, Limits::NORMALIZED);
+                .advance_phase(self.opacity.target, dt, fade, style.normalized);
         }
         // 退场或被吸收的锚点首次过零即结束，避免回弹后重新成为整簇的光栅参照。
         if self.opacity.target == 0. && self.opacity.value < 0. {
             self.opacity.snap(0.);
         }
-        self.hidden.advance(
+        self.hidden.advance_scaled(
             dt,
             if reduced {
-                Preset::REDUCED_MORPH
+                springs.reduced_morph
             } else if self.hidden.target == 0. {
-                Preset::CONTENT
+                springs.content
             } else {
-                Preset::HIDDEN_REVEAL
+                springs.hidden_reveal
             },
-            Limits::NORMALIZED,
+            style.normalized,
         );
     }
 
@@ -629,7 +740,7 @@ impl Body {
                 r.width * sx,
                 r.height * sy,
             ),
-            scale: s.scale.value,
+            scale: s.scale.value.max(f32::EPSILON),
             surface_alpha: alpha / 255.
                 * self.hidden.value.clamp(0., 1.)
                 * self.opacity.value.clamp(0., 1.),
@@ -658,7 +769,8 @@ impl Body {
     }
 }
 
-pub(crate) fn bridges(bodies: &mut [Body], reduced: bool, dt: f32) {
+pub(crate) fn bridges(bodies: &mut [Body], dt: f32, style: &Motion<'_>) {
+    let reduced = style.reduced;
     for i in 0..bodies.len() {
         let body = &bodies[i];
         let old = body.bridge;
@@ -723,7 +835,7 @@ pub(crate) fn bridges(bodies: &mut [Body], reduced: bool, dt: f32) {
             bridge.k.snap(0.);
         } else {
             bridge.k.target = width;
-            bridge.k.advance(dt, Preset::MICRO, Limits::DIP);
+            bridge.k.advance_scaled(dt, style.micro, style.dip);
         }
         if !connected && bridge.k.is_settled() && bridge.k.target == 0. {
             bridge.target = None;
@@ -750,6 +862,7 @@ pub struct Coupling {
 pub struct Cluster {
     anchor: Anchor,
     pub bounds: Rect,
+    pub taskbar_top: Option<f32>,
     /// 形变期间覆盖当前与目标轮廓的画布范围，含出血，不参与命中。
     pub morph_bounds: Option<Rect>,
     /// Geometry and offscreen content have no active springs in this cluster.
@@ -803,13 +916,34 @@ impl Cluster {
 
     /// Resolve the highest interactive Blob at p, including liquid bridges.
     pub fn hit<'a>(&self, blobs: &'a [SceneBlob], p: Point) -> Option<&'a SceneBlob> {
-        if self.nlinks == 0 {
+        if self.nlinks == 0 && self.taskbar_top.is_none_or(|y| p.y < y) {
             return self
                 .blobs()
                 .iter()
                 .rev()
                 .map(|&i| &blobs[i])
-                .find(|b| b.interactive && b.contour.sdf(p) <= 0.);
+                .find(|b| b.interactive && b.sdf(p) <= 0.);
+        }
+        self.hit_field(blobs, p).1
+    }
+
+    /// 输入区按整簇距离跳过不跨边界的像素，指针仍按最高 Z 序选择命中对象。
+    pub fn hit_field<'a>(&self, blobs: &'a [SceneBlob], p: Point) -> (f32, Option<&'a SceneBlob>) {
+        // 与 Win32 输入区一致：进入任务栏后只允许槽内本体命中，液桥不能跨到系统按钮。
+        if self.taskbar_top.is_some_and(|y| p.y >= y) {
+            let mut distance = f32::INFINITY;
+            let mut hit = None;
+            for &i in self.blobs() {
+                let b = &blobs[i];
+                if b.interactive && b.taskbar_slot.is_some_and(|r| r.contains(p.x, p.y)) {
+                    let d = b.sdf(p);
+                    distance = distance.min(d);
+                    if d <= 0. {
+                        hit = Some(b);
+                    }
+                }
+            }
+            return (distance, hit);
         }
         let mut fields = [0.; MAX_CLUSTER_BLOBS];
         let mut nearest = [0; MAX_CLUSTER_BLOBS];
@@ -820,7 +954,7 @@ impl Cluster {
             if !b.interactive {
                 continue;
             }
-            fields[slot] = b.contour.sdf(p);
+            fields[slot] = b.sdf(p);
             nearest[slot] = slot;
             inside[slot] = (fields[slot] <= 0.).then_some(slot);
             roots |= 1 << slot;
@@ -835,12 +969,17 @@ impl Cluster {
                 nearest[b] = nearest[a];
             }
         }
-        for slot in (0..self.count).rev() {
-            if roots & (1 << slot) != 0 && fields[slot] <= 0. {
-                return Some(&blobs[self.indices[inside[slot].unwrap_or(nearest[slot])]]);
+        let mut distance = f32::INFINITY;
+        let mut hit = None;
+        for slot in 0..self.count {
+            if roots & (1 << slot) != 0 {
+                distance = distance.min(fields[slot]);
+                if fields[slot] <= 0. {
+                    hit = Some(&blobs[self.indices[inside[slot].unwrap_or(nearest[slot])]]);
+                }
             }
         }
-        None
+        (distance, hit)
     }
     pub fn blobs(&self) -> &[usize] {
         &self.indices[..self.count]
@@ -858,6 +997,7 @@ impl Cluster {
         Self {
             anchor,
             bounds: Rect::default(),
+            taskbar_top: None,
             morph_bounds: None,
             settled: true,
             raster_stable: true,
@@ -1078,19 +1218,19 @@ mod tests {
         ];
         bodies[0].drop_target = true;
         bodies[1].bridge_motion = BridgeMotion::Stretching;
-        bridges(&mut bodies, false, 0.01);
+        bridges(&mut bodies, 0.01, &Motion::new(None, false));
         assert!(bodies[1].bridge.k.velocity() > 0.);
         bodies[1].remove_motion_effects();
 
         for (gap, attached) in [(10., true), (12., false), (7., false), (6.5, true)] {
             bodies[1].geom.y.snap(bodies[0].geom.y.value + 34. + gap);
-            bridges(&mut bodies, true, 0.01);
+            bridges(&mut bodies, 0.01, &Motion::new(None, true));
             let bridge = bodies[1].bridge;
             assert_eq!(bridge.connected, attached);
             assert_eq!(bridge.target, attached.then_some(Anchor::Dock));
             assert_eq!(bridge.k, Spring::new(0.));
         }
-        bridges(&mut bodies, false, 0.01);
+        bridges(&mut bodies, 0.01, &Motion::new(None, false));
         assert!(bodies[1].bridge.k.value > 0.);
     }
 }

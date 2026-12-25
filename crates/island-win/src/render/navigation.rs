@@ -41,7 +41,11 @@ impl Overlay<'_> {
 
     pub fn bounds(&self) -> Rect {
         match self {
-            Self::Ring(ring) => ring.contour.rect().outset(ring.width * 0.5),
+            Self::Ring(ring) => {
+                // 焦点环只为当前屏可见部分申请交换链，着色器仍使用完整轮廓。
+                let r = ring.contour.rect().outset(ring.width * 0.5);
+                r.intersection(ring.monitor)
+            }
             Self::Menu(menu) => menu.bounds,
         }
     }
@@ -110,27 +114,48 @@ impl Renderer {
         i: usize,
         overlay: &Overlay<'_>,
         projection: Projection,
-        settled: bool,
+        stage: &island_core::Stage<impl island_core::TextMeasurer>,
     ) -> Result<(bool, bool)> {
         let scale = projection.scale;
         let origin = overlay.origin(scale);
         let s = &mut self.pool[i];
+        let size = s.target_size(projection, overlay.bucket(scale), stage.is_settled());
         let moved = s.place(projection, origin)? | s.restore_chain()?;
         let pipeline = &self.pipeline;
-        s.resize(&pipeline.context, overlay.bucket(scale), settled)?;
-        let constants = match overlay {
+        s.resize(&pipeline.context, size)?;
+        let mut constants = match overlay {
             Overlay::Ring(ring) => Constants::focus(ring, scale, origin),
             Overlay::Menu(menu) => Constants::menu(menu.opacity),
         };
+        if pipeline.program(constants.pass).is_some() {
+            constants.theme = super::surface::ThemeInputs::new(stage, scale, origin);
+            constants.theme.finish(s, pipeline.uniform_revision);
+        }
         let paint_menu = match overlay {
             Overlay::Ring(_) => false,
             Overlay::Menu(menu) => {
                 self.menu_cache.update(menu) || s.last.as_ref().is_none_or(|c| c.pass != Pass::Menu)
             }
         };
-        if !paint_menu && s.last.as_ref() == Some(&constants) {
+        let slot = match overlay {
+            Overlay::Ring(ring) => ring.taskbar_slot,
+            Overlay::Menu(_) => None,
+        };
+        let taskbar = super::surface::TaskbarClip::new(
+            stage
+                .monitor_at(overlay.bounds().midpoint())
+                .1
+                .taskbar_top(),
+            std::iter::once(slot),
+            scale,
+            origin,
+            size,
+            &mut constants.theme,
+        );
+        if !paint_menu && s.taskbar == taskbar && s.last.as_ref() == Some(&constants) {
             return Ok((moved, false));
         }
+        s.taskbar = taskbar;
         s.last = None;
         s.members.clear();
         s.has_overlay = false;

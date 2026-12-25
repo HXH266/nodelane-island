@@ -23,8 +23,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         "cargo::rustc-link-arg=/MANIFESTINPUT:{}/compat.manifest",
         env!("CARGO_MANIFEST_DIR")
     );
-    println!("cargo::rerun-if-changed=src/render/blob.hlsl");
-    let source = include_bytes!("src/render/blob.hlsl");
+    println!("cargo::rerun-if-changed=../../sdk/hlsl/island.hlsl");
+    let source = include_bytes!("../../sdk/hlsl/island.hlsl");
     let output = PathBuf::from(env::var_os("OUT_DIR").ok_or("missing Cargo OUT_DIR")?);
     for (entry, profile, filename) in [
         (s!("vertex"), s!("vs_5_0"), "blob.vs.cso"),
@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             D3DCompile(
                 source.as_ptr().cast(),
                 source.len(),
-                s!("blob.hlsl"),
+                s!("island.hlsl"),
                 None,
                 None,
                 entry,

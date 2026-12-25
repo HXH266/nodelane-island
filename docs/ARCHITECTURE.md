@@ -88,16 +88,18 @@ flowchart LR
 ## 帧循环
 
 - 平时 UI 线程阻塞在 `MsgWaitForMultipleObjectsEx` 上：等 Win32 消息或插件快照的事件句柄。**没有动画就没有帧。**
-- 有活动弹簧、可见的不确定进度、循环滚动画布或需要连续采样的墨迹时等待[合成器节拍](adr/0001-windows-only-native-rendering.md)（Win11 优先原生时钟，明确亮屏却报告遮挡时与 Win10 共用 `DwmFlush`），每轮分别消费最多 64 条邮箱输入和 64 条 Win32 消息（退出优先），再推进闭式解析弹簧、插值布局、绘制并调用 `Present(1, 0)`。有余量时保留事件或消息唤醒，不等生产者停下。弹簧静止且无连续变化时退出动画循环。
+- 有活动弹簧、可见的动态材质、不确定进度、循环滚动画布或需要连续采样的墨迹时等待[合成器节拍](adr/0001-windows-only-native-rendering.md)（Win11 优先原生时钟，明确亮屏却报告遮挡时与 Win10 共用 `DwmFlush`），每轮分别消费最多 64 条邮箱输入和 64 条 Win32 消息（退出优先），再推进闭式解析弹簧、插值布局、绘制并调用 `Present(1, 0)`。有余量时保留事件或消息唤醒，不等生产者停下。弹簧静止且无连续变化时退出动画循环。
 - [时钟快照](plugin-api/views/progress.md#时钟快照与进度绑定)以插件线程创建时的单调时间为基准，与 UI 共用进程原点。进度绑定按帧时刻采样，经过消息合并或恢复可见时直接定位；偏好预览跨进程前冻结读数。单行自主滚动单独累计可见时间。低速读数、起止停留和逐段变色通过 `Stage::next_deadline` 唤醒，`clock:at` 在插件消息泵使用同一基准反算单次到期时间。
 - 转场全部由宿主的弹簧完成，可随时打断并从当前速度续接（见 [ADR-0004](adr/0004-host-owns-all-animation.md)）。不确定进度与循环滚动画布按合成帧间隔推进。画布按指定周期平移与裁剪预录图元，只使可见内容所在簇重绘，不新增定时器。降低动态效果默认跟随系统 `SPI_GETCLIENTAREAANIMATION`（Phase 4 支持在 `NodeLane Island 插件与偏好` 中按三态覆盖：`跟随系统` / `始终降低动态` / `始终完整动效`），生效时冻结相位，复用同一套弹簧管线，切换为快响应临界阻尼预设（`0.12 s / 1.00`、`k_meta = 0`、无缩放与模糊）。
 
 ## 渲染管线
 
+[主题选择](plugin-api/theme-management.md)由宿主保存。插件在独占线程解析布局和动效、解码纹理并用 FXC 编译 HLSL，整份提交成功后才替换本代候选。当前提供者失效时恢复内置主题。参数更新只替换共享快照中的 `float4` 数组，沿用程序、正文缓存和动效时钟。桌面与临时岛复用只读资源，各自持有参数缓冲和历史帧。UI 线程不回调 Lua。
+
 D3D11 设备以 `D3D11_CREATE_DEVICE_BGRA_SUPPORT` 创建，使用 `DXGI_FORMAT_B8G8R8A8_UNORM` 与预乘 alpha（`DXGI_ALPHA_MODE_PREMULTIPLIED`）FLIP swapchain：
 
 1. **离屏内容（Direct2D + DirectWrite）**：将各 **Slot** 的 View 绘制到离屏预乘纹理。DirectWrite 复用排版，按当前字号绘制并对齐基线；换字单层淡入，滚动数位按行高错开。高斯模糊只用于非文字图元。
-2. **SDF 外形与合成（D3D11 像素着色器单次 pass）**。每簇绘制一个全屏三角形，解析评估至多 8 个 **Blob** 的 `L2` 胶囊、圆或 `L_n` 连续曲率超椭圆。正宽耦合边以 `smooth-min` 融合，已连接的 Blob 在深重叠处以零宽边取精确并集。没有耦合边的分量按 Z 序叠放。着色器计算双层环境阴影与物理 `1px` 内切描边，将离屏内容纹理乘以实时 SDF 覆盖率后合成到 swapchain 后备缓冲。[ADR-0010](adr/0010-seamless-multi-segment-fusion.md)
+2. **SDF 外形与合成（D3D11，默认单 Pass）**。每簇绘制一个全屏三角形，解析评估至多 8 个 **Blob** 的胶囊、圆、超椭圆或自定义多边形。正宽耦合边以 `smooth-min` 融合，已连接的 Blob 在深重叠处以零宽边取精确并集。没有耦合边的分量按 Z 序叠放。内置主题使用双层环境阴影与物理 `1px` 内切描边。[主题插件](plugin-api/theme.md)可使用宿主融合场或直接合成正文和背景，按需开启[后处理和历史帧](plugin-api/theme-passes.md)与[桌面取样](plugin-api/theme-backdrop.md)。仅材质时间、指针或实时参数变化时复用内容纹理。动态材质随可见窗口的合成帧时钟推进。[ADR-0010](adr/0010-seamless-multi-segment-fusion.md)
 3. **提交**：渲染窗口带 `WS_EX_NOREDIRECTIONBITMAP`。每簇一条三缓冲 swapchain 挂在各自的 DirectComposition visual 上，尺寸为簇包围盒加出血区并按 64 物理像素分桶。[形变期间固定画布原点](adr/0010-seamless-multi-segment-fusion.md#渲染输入与持久化)，整簇平移只改 visual 的整像素偏移，静止的簇不提交。全屏三角形每帧覆盖整个后备缓冲，使用 `FLIP_DISCARD`，驱动明确拒绝此描述时回退到三缓冲 `FLIP_SEQUENTIAL`。
 
 全幅背景与胶囊主体背景在各自正文下方单独合成，按所属展开体或胶囊的实时 SDF 裁剪。收起时全幅背景停滚，随展开内容倒放入场效果；主体背景随胶囊可见性续帧或停滚。
@@ -109,7 +111,7 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
 - Dock 和所有 Detached Blob 共用一个桌面 `Stage`、一对窗口、同一合成帧时钟和渲染管线。分组不复制插件或窗口。键盘焦点、指针捕获各只有一个；菜单、关闭和 `Esc` 作用于当前交互目标。
 - **Dock** 默认跟随光标，也可跟随前台窗口、跟随主屏或固定在指定显示器（按接口路径或设备名摘要标识，离线暂回主屏，接回恢复）。`DockPosition` 独立选择八个预设、沿边万分比或任务栏侧别，默认上中。**Detached Blob** 留在各自的停放屏幕。**Transient** 首发时确定屏幕和物理锚点。来源单元按自身所在屏投影，外部矩形按最大相交面积选屏。临时岛按需使用同一 UI 线程上的窗口对，默认不激活，独立核对工作区、DPI 和全屏状态，不参与吸附。
 - [双窗口分离](adr/0006-split-render-and-input-windows.md)：渲染窗口以 `WS_EX_LAYERED | WS_EX_TRANSPARENT` 跨进程穿透，覆盖虚拟桌面，按簇使用所在屏的缩放。[输入窗口](adr/0010-seamless-multi-segment-fusion.md)只接收各屏工作区内可交互 Blob、它们之间的液桥和菜单上的输入；在任务栏内只接收各自实测空隙内的 Dock 或 Detached Blob 本体，在外部桌面顶栏上只接收贴顶 Dock 及其吸收展开体。输入窗的窗口矩形只包住当帧可交互像素行的外接矩形，随交互轮廓收紧，避免截图工具的窗口识别把透明工作区当成整屏窗口；`screenshot_hide` 只负责捕获像素亲和性，两者互不替代。
-- **底部任务栏**：MTA 后台线程通过 UI Automation 批量读取控件边界，拖动或停靠期间订阅结构和几何变化，合并成最新快照交给 UI。宿主只在空隙内布局。[可选扩展](../scripts/taskbar/README.md)以未显示的标记窗口为占位请求，在 Explorer 内调整按钮组边距；宿主仍以实测结果为准。
+- **底部任务栏**：MTA 后台线程通过 UI Automation 批量读取控件边界，拖动或停靠期间订阅结构和几何变化，合并成最新快照交给 UI。宿主只使用实测空隙，空间不足时退回同侧工作区，保持系统按钮布局不变。
 - Dock 或 Detached Blob 占用任务栏空隙时，按所在屏跟踪任务栏 HWND。桌面发出 `EVENT_OBJECT_REORDER` 时，监听线程只在实际遮挡时通知 UI，UI 复核后将岛窗[插回任务栏正上方](adr/0006-split-render-and-input-windows.md)，保留上方菜单和其他置顶窗口的顺序。
 - **[常驻胶囊临时定位](plugin-api/positioning.md)**：一个插件代次持有定位权，按需接收 Dock 和各 Detached Blob 的原位、屏幕与交互快照。宿主[整批校验临时目标](adr/0017-temporary-positioning.md)，统一命中和动效，不回写 `DockPosition` 或 `Placement`。
 - 前台窗口切换、重新显示或解除隐藏时，复用前台窗口通知核对普通前台窗口与外部桌面顶栏的实际 Z 序；外部顶栏持有前台焦点或展开弹出面板期间暂不抢层，待其交互结束并确认错序后，按渲染窗、输入窗、临时岛的顺序无激活地恢复置顶。

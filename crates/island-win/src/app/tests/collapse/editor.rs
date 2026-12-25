@@ -223,6 +223,148 @@ fn autofocus(app: &mut App, input: Input, now: &mut Duration) -> Result<HWND, Er
 }
 
 #[test]
+fn editor_composite_tracks_native_selection_and_restores_the_same_edit() -> Result<(), Error> {
+    use island_core::theme::Theme;
+    use windows::Win32::Graphics::Gdi::{COLOR_HIGHLIGHT, GetSysColor};
+    fixture(|app, _, _| {
+        // 在隔离桌面只开 GPU 读回，焦点、选区与分层子窗仍走正式路径。
+        app.test = true;
+        app.create_renderer()?;
+        app.test = false;
+        let mut now = Duration::ZERO;
+        let h = autofocus(app, note("ABC", single_line()), &mut now)?;
+        let capture = |a: &App| a.renderer.as_ref().unwrap().capture(a.display.extent());
+        let alpha = || -> Result<u8, Error> {
+            let mut value = 0;
+            // SAFETY: 只读取隔离桌面当前 EDIT 的合成透明度。
+            unsafe { GetLayeredWindowAttributes(h, None, Some(&raw mut value), None)? };
+            Ok(value)
+        };
+        let shader = include_bytes!(concat!(env!("OUT_DIR"), "/blob.ps.cso"));
+        let apply =
+            |app: &mut App, now: &mut Duration, code: &[u8], background| -> Result<(), Error> {
+                let mut theme = Theme {
+                    shader: Some(code.into()),
+                    editor_composite: true,
+                    ..Default::default()
+                };
+                Arc::make_mut(&mut theme.controls).editor.background = background;
+                app.stage.handle(Input::Theme(Some(theme.into())), *now);
+                settle(&mut app.stage, now);
+                app.sync_hook(*now)?;
+                app.draw(false, *now)
+            };
+        app.draw(false, now)?;
+        assert_eq!(alpha()?, 255);
+        let before = capture(app)?;
+        apply(app, &mut now, shader, None)?;
+        assert_eq!(alpha()?, 1);
+        let active = capture(app)?;
+        assert!(before.bgra != active.bgra);
+        let rasters = app.renderer.as_ref().unwrap().rasterizations;
+        app.draw(false, now)?;
+        assert_eq!(rasters, app.renderer.as_ref().unwrap().rasterizations);
+        assert!(!app.needs_clock() && !app.needs_draw(false));
+        // SAFETY: 本线程光标显隐配对；只触发一次同步刷新，不等待真实闪烁周期。
+        unsafe {
+            HideCaret(Some(h))?;
+            SendMessageW(h, EM_SCROLLCARET, None, None);
+        }
+        app.draw(false, now)?;
+        let hidden = capture(app)?;
+        // SAFETY: 归还上面的 HideCaret 计数，后续输入仍由 EDIT 处理。
+        unsafe { ShowCaret(Some(h))? };
+        assert!(active.bgra != hidden.bgra);
+        // SAFETY: 子类过程必须看见同步选区变化，即使插件没有订阅编辑事件。
+        unsafe { SendMessageW(h, EM_SETSEL, None, Some(LPARAM(-1))) };
+        assert!(app.needs_draw(false));
+        app.draw(false, now)?;
+        let selected = capture(app)?;
+        assert!(active.bgra != selected.bgra);
+        // 只在编辑框内取样，内置着色器将预乘正文叠在不透明黑底上。
+        let rect = app.stage.editor_view().unwrap().0.rect;
+        let scale = app.display.scale;
+        let count = |frame: &crate::Pixels, color: [u8; 4]| {
+            let x = ((rect.x * scale).round() as i32 - frame.left) as usize;
+            let y = ((rect.y * scale).round() as i32 - frame.top) as usize;
+            let width = (rect.width * scale).round() as usize;
+            let (pixels, _) = frame.bgra.as_chunks::<4>();
+            pixels
+                .chunks_exact(frame.width as usize)
+                .skip(y)
+                .take((rect.height * scale).round() as usize)
+                .flat_map(|row| &row[x..x + width])
+                .filter(|&&p| p == color)
+                .count()
+        };
+        let tint = Some(Color::rgba(0xC8643280));
+        apply(app, &mut now, shader, tint)?;
+        assert_eq!(alpha()?, 1);
+        let tinted = capture(app)?;
+        assert!(count(&tinted, [25, 50, 100, 255]) > 0);
+        // SAFETY: 使用系统实际的选区颜色，兼容自定义高对比度方案。
+        let [r, g, b, _] = unsafe { GetSysColor(COLOR_HIGHLIGHT) }.to_le_bytes();
+        assert!(count(&tinted, [b, g, r, 255]) > 0);
+        // SAFETY: 收起选区，保留同一份原生草稿。白字与全透明白底必须能分开。
+        unsafe { SendMessageW(h, EM_SETSEL, Some(WPARAM(3)), Some(LPARAM(3))) };
+        apply(app, &mut now, shader, Some(Color::rgba(0xFFFFFF00)))?;
+        assert_eq!(alpha()?, 1);
+        let transparent = capture(app)?;
+        assert!(count(&transparent, [255; 4]) > 0);
+        assert!(count(&transparent, [0, 0, 0, 255]) > count(&transparent, [255; 4]));
+        // 透明白底的系统反色光标是黑色。去掉底色后在黑色胶囊上也要能看清光标。
+        // SAFETY: 同一线程显隐配对，强制对照帧不依赖系统的闪烁周期。
+        unsafe {
+            HideCaret(Some(h))?;
+            SendMessageW(h, EM_SCROLLCARET, None, None);
+        }
+        app.draw(false, now)?;
+        let transparent_hidden = capture(app)?;
+        // SAFETY: 恢复原生光标；其位置和显隐始终由原 EDIT 管理。
+        unsafe { ShowCaret(Some(h))? };
+        assert!(count(&transparent, [255; 4]) > count(&transparent_hidden, [255; 4]));
+        let rasters = app.renderer.as_ref().unwrap().rasterizations;
+        app.draw(false, now)?;
+        assert_eq!(rasters, app.renderer.as_ref().unwrap().rasterizations);
+        assert!(!app.needs_clock() && !app.needs_draw(false));
+        // SAFETY: 通过原生控件替换选区，输入法上下文和点击目标仍属于同一 HWND。
+        unsafe {
+            let mut r = RECT::default();
+            GetWindowRect(h, &mut r)?;
+            let center = POINT {
+                x: (r.left + r.right) / 2,
+                y: (r.top + r.bottom) / 2,
+            };
+            assert_eq!(WindowFromPoint(center), h);
+            let context = ImmGetContext(h);
+            assert!(!context.is_invalid());
+            let _ = ImmReleaseContext(h, context);
+            SendMessageW(h, EM_SETSEL, None, Some(LPARAM(-1)));
+            SendMessageW(h, WM_CHAR, Some(WPARAM('D' as usize)), Some(LPARAM(1)));
+        }
+        assert!(app.needs_draw(false));
+        apply(app, &mut now, b"invalid shader", tint)?;
+        assert_eq!(alpha()?, 255);
+        assert!(!app.renderer.as_ref().unwrap().has_editor_pixels());
+        // SAFETY: 无效着色器只影响显示，焦点和原生撤销记录应完整保留。
+        unsafe {
+            assert_eq!(GetFocus(), h);
+            assert_eq!(GetWindowTextLengthW(h), 1);
+            assert_ne!(SendMessageW(h, WM_UNDO, None, None).0, 0);
+            assert_eq!(GetWindowTextLengthW(h), 3);
+        }
+        // 即使着色器不可用，回到阅读态也应使用原主题的底色 alpha。
+        app.stage.handle(Input::CancelInteraction, now);
+        // 和消息泵一样先更新帧快照，绘制端才能看到退出编辑后的正文版本。
+        assert!(app.advance(0., now)?);
+        app.draw(false, now)?;
+        let reading = capture(app)?;
+        assert!(count(&reading, [25, 50, 100, 255]) > 0);
+        Ok(())
+    })
+}
+
+#[test]
 fn screenshot_hide_excludes_and_restores_the_render_window_and_editor() -> Result<(), Error> {
     fixture(|app, _, _| {
         app.apply_screenshot_hide(true);
@@ -633,10 +775,10 @@ fn editor_autofocus_selection_limits_readonly_and_exit_events() -> Result<(), Er
                     text,
                     EditorOptions {
                         style: ScrollStyle {
-                            role: TextStyle::Title,
                             font: Some("Consolas".into()),
                             size: 18.,
                             multiline,
+                            ..TextStyle::Title.into()
                         },
                         color: Color::rgb(0x56D3AA),
                         autofocus: true,

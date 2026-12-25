@@ -40,6 +40,8 @@ mod segmented;
 mod selector;
 #[path = "stage_input/slider.rs"]
 mod slider;
+#[path = "stage_input/theme_layout.rs"]
+mod theme_layout;
 #[path = "stage_input/timing.rs"]
 mod timing;
 #[path = "stage_input/toggle.rs"]

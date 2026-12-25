@@ -216,6 +216,7 @@ impl Worker {
         let activity_prefix = spec.activity_key_prefix();
         let handlers = install_commands(lua, &island, &spec, &self.state)?;
         let positioning = crate::positioning::Positioning::install(lua, &island, &self.out)?;
+        crate::theme::install(lua, &island, &self.out, source_dir)?;
         let script = spec.script.clone();
         let name = format!("@{}", spec.source.display());
         let prefs = Preferences::install(

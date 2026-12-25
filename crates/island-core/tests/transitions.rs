@@ -6,12 +6,519 @@ use island_core::{
     layout::{Identity, Monospace, NodeId, Paint},
     scene::{Anchor, BlobId},
     stage::{Gesture, Input},
+    theme::{Theme, Typography},
     view::{Align, CanvasOp, Color, ContentTransition as Transition, Rect, Size, TextStyle, View},
 };
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 
-struct Counting(Rc<Cell<usize>>);
+struct Counting(Rc<Cell<usize>>, RefCell<Option<Arc<Theme>>>);
+
+#[test]
+fn theme_uniforms_keep_clock_metrics_and_live_feedback() {
+    let mut h = Host::new(false);
+    h.update("status", "42", Transition::Fade);
+    let mut theme = island_core::theme::Theme {
+        animated: true,
+        shader: Some(vec![1].into()),
+        uniforms: vec![[0.; 4]].into(),
+        ..Default::default()
+    };
+    h.input(Input::Theme(Some(theme.clone().into())));
+    h.settle();
+    h.tick(20);
+    let time = h.stage.theme_inputs().0;
+    let measured = h.measured.get();
+    theme.uniforms = vec![[1.; 4]].into();
+    h.input(Input::Theme(Some(theme.into())));
+    assert_eq!(time, h.stage.theme_inputs().0);
+    assert!(h.tick(20));
+    assert_eq!(h.measured.get(), measured);
+    let id = h.stage.frame().blobs[0].id;
+    h.input(Input::Down(h.dock_center(), Gesture::Left));
+    assert!(h.stage.theme_motion(id).pressed);
+    h.input(Input::CaptureLost);
+    assert!(!h.stage.theme_motion(id).pressed);
+}
+
+#[test]
+fn theme_motion_speed_scales_phase_after_frame_clamping() {
+    let pressed_width = |speed, ticks| {
+        let mut h = Host::new(false);
+        h.update("scale", "42", Transition::Fade);
+        h.input(Input::Theme(Some(
+            island_core::theme::Theme {
+                motion_scale: Some(speed),
+                press_scale: Some(0.7),
+                ..Default::default()
+            }
+            .into(),
+        )));
+        h.settle();
+        h.input(Input::Down(h.dock_center(), Gesture::Left));
+        for _ in 0..ticks {
+            h.tick(10);
+        }
+        h.stage.frame().blobs[0].contour.blob.width
+    };
+    let normal = pressed_width(1., 8);
+    assert!((normal - pressed_width(8., 1)).abs() < 0.001);
+    assert!(normal < pressed_width(1., 5));
+}
+
+#[test]
+fn themed_expansion_retraces_content_and_migration_after_a_stalled_frame() {
+    let mut h = Host::new(false);
+    let mut theme = island_core::theme::Theme {
+        motion_scale: Some(2.),
+        ..Default::default()
+    };
+    theme.springs.morph_expand = island_core::SpringPreset {
+        response: 0.60,
+        damping_fraction: 1.,
+    };
+    theme.springs.morph_anchor = theme.springs.morph_expand;
+    theme.springs.content = island_core::SpringPreset::DRAG;
+    theme.transitions.expanded_delay_ms = 120.;
+    theme.transitions.expanded_scale = 0.72;
+    theme.transitions.collapse_speed = 2.;
+    h.input(Input::Theme(Some(theme.into())));
+    h.update("test", "42", Transition::Fade);
+    assert_eq!(h.stage.next_deadline(), Some(Duration::from_millis(30)));
+    h.settle();
+    let open = || Input::OpenActivity(ActivityId::new("sample", "test"), false);
+    let sample = |h: &Host| {
+        let card = h
+            .stage
+            .frame()
+            .blobs
+            .iter()
+            .find(|b| b.id == BlobId::Expanded(Anchor::Dock))
+            .unwrap();
+        let value = h.single_value();
+        let button = &h.samples("action")[0];
+        [
+            card.contour.blob.width,
+            card.contour.center.y,
+            value.rect.x,
+            value.rect.y,
+            value.font_size.unwrap(),
+            button.alpha,
+            button.scale,
+        ]
+    };
+    h.input(open());
+    assert_eq!(
+        h.stage.next_deadline(),
+        Some(Duration::from_millis(h.now + 60))
+    );
+    // 长帧只推进 50 × 2 ms，真实时间已越过入场期限，几何和正文仍必须同拍。
+    h.tick(95);
+    assert!(h.samples("action").is_empty());
+    h.tick(20);
+    let before = sample(&h);
+    near(before[6], 0.72 + 0.28 * critical_step(0.10, 0.02));
+    assert!(before[5] > 0. && before[5] < 0.30);
+    h.tick(20);
+    let after = sample(&h);
+    h.input(Input::OutsideDown);
+    h.tick(10);
+    for (actual, expected) in sample(&h).into_iter().zip(before) {
+        near(actual, expected);
+    }
+    h.input(open());
+    h.tick(20);
+    for (actual, expected) in sample(&h).into_iter().zip(after) {
+        near(actual, expected);
+    }
+    h.settle();
+    h.input(Input::OutsideDown);
+    for _ in 0..14 {
+        h.tick(10);
+    }
+    assert_eq!(h.stage.frame().blobs.len(), 2);
+    h.tick(10);
+    assert_eq!(h.stage.frame().blobs.len(), 1);
+    h.settle();
+    assert_eq!(h.stage.next_deadline(), None);
+    assert!(!h.tick(100));
+}
+
+#[test]
+fn slow_rewind_preserves_entry_delay_and_finishes_if_the_phase_cannot_decrease() {
+    let mut h = Host::new(false);
+    let mut theme = Theme::default();
+    theme.transitions.collapse_speed = 0.001;
+    h.input(Input::Theme(Some(theme.clone().into())));
+    h.update("test", "42", Transition::Fade);
+    h.settle();
+    let open = || Input::OpenActivity(ActivityId::new("sample", "test"), false);
+    let id = BlobId::Expanded(Anchor::Dock);
+    h.input(open());
+    h.tick(40);
+    h.input(Input::OutsideDown);
+    h.tick(10);
+    assert_eq!(h.stage.theme_motion(id).expansion_time, 0.04 - 0.01 * 0.001);
+    h.input(open());
+    h.tick(10);
+    assert!(h.samples("action").is_empty());
+    h.tick(10);
+    assert!(!h.samples("action").is_empty());
+    h.settle();
+
+    theme.transitions.collapse_speed = 1e-8;
+    h.input(Input::Theme(Some(theme.into())));
+    h.input(Input::OutsideDown);
+    h.tick(0);
+    assert!(h.stage.theme_motion(id).expansion_time > 0.);
+    h.settle();
+    assert_eq!(h.stage.frame().blobs.len(), 1);
+    assert_eq!(h.single_value().blob, BlobId::Anchor(Anchor::Dock));
+    assert_eq!(h.stage.next_deadline(), None);
+    assert!(!h.tick(100));
+}
+
+#[test]
+fn the_first_partial_frame_after_alert_handoff_cannot_finish_a_normal_rewind() {
+    let mut h = Host::new(false);
+    let mut theme = Theme::default();
+    // 40 ms 这一帧只有最后几纳秒可用于收起。
+    theme.transitions.blur_delay_ms = 40_f32.next_down();
+    h.input(Input::Theme(Some(theme.into())));
+    let mut alert =
+        AlertSnapshot::new(ActivityId::new("sample", "alert"), ActivityViews::default());
+    alert.views.expanded.center = Some(View::symbol("Clock").key("clock"));
+    alert.clickable = true;
+    h.input(Input::Command(HostCommand::Alert(Box::new(alert))));
+    h.settle();
+    let id = BlobId::Expanded(Anchor::Dock);
+    let p = h.samples("clock")[0].rect.midpoint();
+    h.input(Input::Down(p, Gesture::Left));
+    h.input(Input::Up(p));
+    assert!(h.stage.theme_motion(id).retiring);
+    let start = h.stage.theme_motion(id).expansion_time;
+    h.tick(40);
+    assert_eq!(h.stage.theme_motion(id).expansion_time, start);
+    h.tick(10);
+    assert_eq!(h.stage.theme_motion(id).expansion_time, start - 0.01);
+}
+
+#[test]
+fn unresolvable_spring_periods_and_speed_limits_release_the_frame_clock() {
+    for (response, speed) in [(1e12, 0.), (0.22, 1e-8)] {
+        let mut h = Host::new(false);
+        let mut theme = Theme::default();
+        theme.springs.micro.response = response;
+        theme.transitions.max_speed_normalized = speed;
+        theme.transitions.max_speed_dip = speed;
+        h.input(Input::Theme(Some(theme.into())));
+        h.update("test", "42", Transition::Fade);
+        h.settle();
+        h.input(Input::Move(h.dock_center()));
+        h.settle();
+        let dock = BlobId::Anchor(Anchor::Dock);
+        assert_eq!(h.stage.theme_motion(dock).outline, 1.);
+        assert_eq!(h.stage.next_deadline(), None);
+        assert!(!h.tick(100));
+    }
+}
+
+#[test]
+fn combined_slow_clock_and_low_limit_do_not_leave_hover_running() {
+    let mut h = Host::new(false);
+    h.update("test", "42", Transition::Fade);
+    h.settle();
+    let mut theme = Theme {
+        hover_scale: Some(1.01),
+        motion_scale: Some(1e-8),
+        ..Default::default()
+    };
+    theme.transitions.max_speed_normalized = 1e-8;
+    h.input(Input::Theme(Some(theme.into())));
+    h.input(Input::Move(h.dock_center()));
+    h.settle();
+    let motion = h.stage.theme_motion(BlobId::Anchor(Anchor::Dock));
+    assert_eq!((motion.scale, motion.outline), (1.01, 1.));
+    assert!(!h.tick(100));
+}
+
+#[test]
+fn expanded_entry_can_wake_after_the_geometry_sleeps_and_close_without_replaying_the_wait() {
+    for delay in [420, 2500] {
+        let mut h = Host::new(false);
+        let mut theme = Theme::default();
+        theme.transitions.expanded_delay_ms = delay as f32;
+        h.input(Input::Theme(Some(theme.into())));
+        h.update("test", "42", Transition::Fade);
+        h.settle();
+        h.input(Input::OpenActivity(
+            ActivityId::new("sample", "test"),
+            false,
+        ));
+        let deadline = h.now + delay;
+        assert_eq!(
+            h.stage.next_deadline(),
+            Some(Duration::from_millis(deadline))
+        );
+        if delay > 420 {
+            h.settle();
+            assert!(!h.tick(deadline - h.now - 1));
+        } else {
+            for _ in 0..41 {
+                h.tick(10);
+            }
+            h.tick(9);
+        }
+        assert!(h.samples("action").is_empty());
+        h.tick(21);
+        near(h.samples("action")[0].alpha, critical_step(0.28, 0.02));
+        h.settle();
+        near(h.samples("action")[0].alpha, 1.);
+        h.input(Input::OutsideDown);
+        h.tick(20);
+        let fading = h.samples("action")[0].alpha;
+        assert!(fading > 0. && fading < 1.);
+        for _ in 0..40 {
+            h.tick(10);
+        }
+        assert_eq!(h.stage.frame().blobs.len(), 1);
+        h.settle();
+        assert_eq!(h.stage.next_deadline(), None);
+        assert!(!h.tick(100));
+    }
+}
+
+#[test]
+fn late_entry_retimes_while_asleep_and_closing_cancels_the_wakeup() {
+    let mut h = Host::new(false);
+    let mut theme = Theme::default();
+    theme.transitions.expanded_delay_ms = 5000.;
+    h.input(Input::Theme(Some(theme.clone().into())));
+    h.update("test", "42", Transition::Fade);
+    h.settle();
+    h.input(Input::OpenActivity(
+        ActivityId::new("sample", "test"),
+        false,
+    ));
+    h.settle();
+    theme.motion_scale = Some(2.);
+    h.input(Input::Theme(Some(theme.into())));
+    assert_eq!(
+        h.stage.next_deadline(),
+        Some(Duration::from_millis(h.now + 1750))
+    );
+    h.input(Input::OutsideDown);
+    h.settle();
+    assert_eq!(h.stage.frame().blobs.len(), 1);
+    assert_eq!(h.stage.next_deadline(), None);
+    assert!(!h.tick(5000));
+}
+
+#[test]
+fn themed_speed_limits_are_independent_and_retrace_an_interrupted_expansion() {
+    for (dip, normalized) in [(1000., 4.), (0., 4.), (1000., 0.), (0., 0.)] {
+        let mut h = Host::new(false);
+        h.update("test", "42", Transition::Fade);
+        h.settle();
+        let mut theme = Theme::default();
+        theme.springs.content.response = 0.06;
+        theme.springs.morph_expand = theme.springs.content;
+        theme.transitions.max_speed_dip = dip;
+        theme.transitions.max_speed_normalized = normalized;
+        theme.transitions.expanded_delay_ms = 0.;
+        theme.transitions.expand_tail = 0.;
+        h.input(Input::Theme(Some(theme.into())));
+        h.input(Input::OpenActivity(
+            ActivityId::new("sample", "test"),
+            false,
+        ));
+        let id = BlobId::Expanded(Anchor::Dock);
+        let width = |h: &Host| {
+            h.stage
+                .frame()
+                .blobs
+                .iter()
+                .find(|b| b.id == id)
+                .unwrap()
+                .contour
+                .blob
+                .width
+        };
+        h.tick(10);
+        let first = width(&h);
+        let speed = h.stage.theme_motion(id).velocity[2];
+        let alpha = h.samples("action")[0].alpha;
+        if dip == 0. {
+            assert!(speed > 4000.);
+        } else {
+            near(speed, dip);
+        }
+        if normalized == 0. {
+            near(alpha, critical_step(0.06, 0.01));
+        } else {
+            assert!(alpha > 0. && alpha <= normalized * 0.01);
+        }
+        // 低限速时首轮形变超过固有周期，收起也须走回实际到达的相位。
+        let steps = if dip > 0. || normalized > 0. { 8 } else { 1 };
+        for _ in 0..steps {
+            h.tick(10);
+        }
+        h.input(Input::OutsideDown);
+        for _ in 0..steps {
+            h.tick(10);
+        }
+        near(width(&h), first);
+        near(h.samples("action")[0].alpha, alpha);
+        h.tick(10);
+        assert_eq!(h.stage.frame().blobs.len(), 1);
+        h.settle();
+        assert!(!h.tick(100));
+    }
+}
+
+#[test]
+fn themed_blur_reaches_draw_commands_beyond_the_builtin_radius() {
+    let mut h = Host::new(false);
+    let mut theme = Theme::default();
+    theme.transitions.activity_delay_ms = 0.;
+    theme.transitions.activity_blur = 12.;
+    theme.transitions.max_speed_normalized = 0.;
+    h.input(Input::Theme(Some(theme.into())));
+    h.update("test", "42", Transition::Fade);
+    h.tick(10);
+    let mut blur = None;
+    h.stage.draw_commands(|c| {
+        if matches!(c.paint, Paint::Symbol(_)) {
+            blur = Some(c.blur);
+        }
+    });
+    near(blur.unwrap(), 12. * (1. - critical_step(0.28, 0.01)));
+    h.settle();
+}
+
+#[test]
+fn pending_entry_retimes_on_theme_change_and_reduced_motion_skips_the_wait() {
+    let mut h = Host::new(false);
+    h.update("test", "42", Transition::Fade);
+    h.tick(20);
+    let mut theme = island_core::theme::Theme {
+        motion_scale: Some(2.),
+        ..Default::default()
+    };
+    theme.transitions.activity_delay_ms = 100.;
+    theme.springs.reduced_content.response = 0.20;
+    h.input(Input::Theme(Some(theme.into())));
+    assert_eq!(h.stage.next_deadline(), Some(Duration::from_millis(60)));
+    h.tick(30);
+    assert!(h.samples("value").is_empty());
+    h.input(Input::ReducedMotion(true));
+    assert_eq!(h.stage.next_deadline(), None);
+    h.tick(10);
+    near(h.single_value().alpha, critical_step(0.20, 0.02));
+    h.settle();
+    assert!(!h.tick(100));
+}
+
+#[test]
+fn theme_press_overshoot_pointer_resampling_and_slow_hide() {
+    let mut h = Host::new(false);
+    h.update("scale", "42", Transition::Fade);
+    let theme = island_core::theme::Theme {
+        pointer: true,
+        press_scale: Some(0.25),
+        press: Some(island_core::SpringPreset {
+            response: 0.5,
+            damping_fraction: 0.1,
+        }),
+        ..Default::default()
+    };
+    h.input(Input::Theme(Some(theme.into())));
+    h.settle();
+    let p = h.stage.frame().blobs[0].contour.center;
+    h.stage
+        .sample_pointer(Some(p), Duration::from_millis(h.now));
+    h.settle();
+    let q = Point::new(p.x + 1., p.y);
+    h.stage
+        .sample_pointer(Some(q), Duration::from_millis(h.now));
+    assert!(h.tick(10));
+    assert_eq!(h.stage.theme_inputs().1, Some(q));
+    h.input(Input::Down(p, Gesture::Left));
+    for _ in 0..30 {
+        h.tick(10);
+        let shape = h.stage.frame().blobs[0].contour.blob;
+        assert!(shape.width > 0. && shape.height > 0.);
+    }
+    h.input(Input::CaptureLost);
+    h.input(Input::Theme(Some(
+        island_core::theme::Theme {
+            motion_scale: Some(1e-10),
+            ..Default::default()
+        }
+        .into(),
+    )));
+    h.input(Input::Hidden(true));
+    h.settle();
+    assert!(h.stage.frame().blobs.is_empty());
+    assert!(!h.tick(10));
+}
+
+#[test]
+fn theme_clock_only_advances_while_visible_and_allowed() {
+    let mut h = Host::new(true);
+    h.update("clock", "42", Transition::Fade);
+    let theme = |ignore| {
+        Input::Theme(Some(
+            island_core::theme::Theme {
+                animated: true,
+                ignore_reduced_motion: ignore,
+                exponent: Some(1.5),
+                expanded_exponent: Some(24.),
+                ..Default::default()
+            }
+            .into(),
+        ))
+    };
+    h.input(theme(false));
+    h.settle();
+    assert!(!h.tick(20));
+    assert_eq!(h.stage.theme_inputs().0, 0.);
+    h.input(theme(true));
+    h.settle();
+    assert_eq!(h.stage.frame().blobs[0].contour.blob.exponent, 1.5);
+    let measured = h.measured.get();
+    let start = h.stage.theme_inputs().0;
+    assert!(h.tick(20));
+    assert!(h.stage.theme_inputs().0 > start);
+    assert!(h.stage.theme_inputs().2);
+    assert_eq!(measured, h.measured.get());
+    h.input(Input::Hidden(true));
+    h.settle();
+    let stopped = h.stage.theme_inputs().0;
+    assert!(!h.tick(1000));
+    assert_eq!(stopped, h.stage.theme_inputs().0);
+    h.input(Input::Hidden(false));
+    h.settle();
+    assert!(h.stage.theme_animated());
+    h.input(Input::Theme(None));
+    h.settle();
+    assert!(!h.tick(20));
+    assert_eq!(h.stage.frame().blobs[0].contour.blob.exponent, 2.);
+}
+
 impl TextMeasurer for Counting {
+    fn set_theme(&self, theme: Option<&Arc<Theme>>) {
+        self.1.replace(theme.cloned());
+    }
+
+    fn theme(&self) -> Option<Arc<Theme>> {
+        self.1.borrow().clone()
+    }
+
     fn measure(&self, t: &str, s: TextStyle, w: f32, l: u8) -> Size {
         self.0.set(self.0.get() + 1);
         Monospace.measure(t, s, w, l)
@@ -53,7 +560,7 @@ impl Host {
                     work: screen,
                 },
                 reduced,
-                Counting(measured.clone()),
+                Counting(measured.clone(), RefCell::default()),
             ),
             measured,
             now: 0,
@@ -111,9 +618,7 @@ impl Host {
                     alpha: c.opacity,
                     scale: c.scale,
                     font_size: match c.paint {
-                        Paint::Text(run) => {
-                            Some(c.font_size.unwrap_or(run.text.style.metrics().size) * c.scale)
-                        }
+                        Paint::Text(run) => Some(c.font_size.unwrap_or(run.metrics.size) * c.scale),
                         Paint::Symbol(_) => c.font_size.map(|size| size * c.scale),
                         _ => None,
                     },
@@ -594,6 +1099,42 @@ fn activity_and_expanded_delays_are_one_shot_and_do_not_measure_on_frames() {
     h.settle();
     assert!(!h.tick(600_000));
     assert_eq!(h.stage.next_deadline(), None);
+}
+
+#[test]
+fn themed_digit_roll_and_migration_use_resolved_line_height_and_size() {
+    let mut h = Host::new(false);
+    let mut theme = Theme {
+        font_scale: Some(1.25),
+        ..Default::default()
+    };
+    std::sync::Arc::make_mut(&mut theme.typography).insert(
+        TextStyle::Metric,
+        Typography {
+            font_size: Some(12.),
+            line_height: Some(16.),
+            ..Default::default()
+        },
+    );
+    h.input(Input::Theme(Some(theme.into())));
+    h.update("a", "8", Transition::Numeric);
+    h.settle();
+    near(h.single_value().font_size.unwrap(), 15.);
+    h.update("a", "9", Transition::Numeric);
+    h.tick(16);
+    let [a, b]: [Sample; 2] = h.samples("value").try_into().unwrap();
+    near((b.rect.y - a.rect.y).abs(), 20.);
+    near(a.alpha + b.alpha, 1.);
+    h.settle();
+
+    // 迁移首帧延续原字号，随后落到只继承全局倍率的 kpi 字号。
+    h.open();
+    near(h.single_value().font_size.unwrap(), 15.);
+    h.settle();
+    near(h.single_value().font_size.unwrap(), 30.);
+    h.input(Input::Theme(None));
+    h.settle();
+    near(h.single_value().font_size.unwrap(), 24.);
 }
 
 #[test]
@@ -1207,6 +1748,20 @@ fn spinner_sleeps_only_behind_fully_opaque_canvas_ink() {
     h.input(covered(clipped(20.)));
     h.settle();
     assert!(!h.tick(7));
+    h.input(Input::Theme(Some(
+        island_core::theme::Theme {
+            colors: std::sync::Arc::new([(Color::TEXT_PRIMARY, Color::rgba(0))].into()),
+            ..Default::default()
+        }
+        .into(),
+    )));
+    h.tick(7);
+    let before = spinner_phase(&h);
+    assert!(h.tick(7));
+    assert_ne!(spinner_phase(&h), before);
+    h.input(Input::Theme(None));
+    h.settle();
+    assert!(!h.tick(7));
     for input in [
         covered(clipped(10.)),
         covered(solid.clone().opacity(0.99)),
@@ -1233,6 +1788,25 @@ fn spinner_sleeps_only_behind_fully_opaque_canvas_ink() {
         assert!(h.tick(7));
         assert_ne!(spinner_phase(&h), before);
     }
+}
+
+#[test]
+fn changing_the_spinner_period_keeps_its_phase_without_starting_a_second_clock() {
+    let mut h = Host::new(true);
+    h.input(busy(View::spinner(None, None)));
+    h.settle();
+    h.input(Input::ReducedMotion(false));
+    h.tick(300);
+    near(spinner_phase(&h), 0.25);
+    let mut theme = island_core::theme::Theme::default();
+    theme.transitions.spinner_period_ms = 400.;
+    h.input(Input::Theme(Some(theme.into())));
+    near(spinner_phase(&h), 0.25);
+    h.tick(100);
+    near(spinner_phase(&h), 0.50);
+    h.input(Input::ReducedMotion(true));
+    h.settle();
+    assert!(!h.tick(1000));
 }
 
 #[test]

@@ -2,7 +2,6 @@ use super::*;
 
 // 每个簇都为锚点和正在交接的展开体各留一位。
 const MAX_ROWS: usize = scene::MAX_CLUSTER_BLOBS - 2;
-const ROW_STEP: f32 = MIN_COMPACT.height + 6.;
 
 #[derive(Default)]
 pub(super) struct Selector {
@@ -29,8 +28,9 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn more_ready(&self, id: BlobId) -> bool {
-        self.body(&id)
-            .is_some_and(|body| body.geom.height.value >= 32. && !self.content.more_moving(body))
+        self.body(&id).is_some_and(|body| {
+            crate::content::more_opacity(body) == 1. && !self.content.more_moving(body)
+        })
     }
 
     pub(super) fn toggle_more(&mut self, anchor: Anchor, point: Option<Point>) {
@@ -126,26 +126,31 @@ impl<M: TextMeasurer> Stage<M> {
         let left = edge == Some(DockEdge::Left);
         let viewport = self.anchor_viewport(parent);
         let work = viewport.work;
+        let c = self.metrics();
+        let gap = c.attachment_gap;
+        let height = c.compact_height.min((work.height - 16.).max(1.));
+        let row_step = height + gap;
         let cy = base.midpoint().y + entry.rect.midpoint().y;
         let count = choices.len().min(MAX_ROWS);
         let (bottom, room) = if side {
             // 首行向内，沿锚点钳制后的中心决定其余行伸向哪一侧。
-            let first = viewport.side_rect(base, cy, MIN_COMPACT, left, false);
+            let size = Size::new(c.minimum().width, height);
+            let first = viewport.side_rect(base, cy, size, left, false, gap);
             let above = first.y - work.y - crate::TOP_MARGIN;
             let below = work.bottom() - crate::TOP_MARGIN - first.bottom();
-            (above > below, ROW_STEP + above.max(below))
+            (above > below, row_step + above.max(below))
         } else {
-            let above = base.y.min(work.bottom() + 6.) - work.y - crate::TOP_MARGIN;
+            let above = base.y.min(work.bottom() + gap) - work.y - crate::TOP_MARGIN;
             let below = work.bottom() - crate::TOP_MARGIN - base.bottom();
             // 自由停放优先向下；放不下整列时选余量较大的一侧，避免列表越界。
             let up = match edge {
-                None => below < ROW_STEP * count as f32 && above > below,
+                None => below < row_step * count as f32 && above > below,
                 Some(_) if parent == Anchor::Dock => self.dock_position.bottom(),
                 _ => edge == Some(DockEdge::Bottom),
             };
             (up, if up { above } else { below })
         };
-        let visible = count.min((room / ROW_STEP) as usize);
+        let visible = count.min((room / row_step) as usize);
         if visible == 0 {
             return None;
         }
@@ -172,9 +177,9 @@ impl<M: TextMeasurer> Stage<M> {
         let origin = if side {
             Rect::new(
                 if left { base.right() - 1. } else { base.x },
-                cy - 13.,
+                cy - entry.rect.height * 0.5,
                 1.,
-                26.,
+                entry.rect.height,
             )
         } else {
             Rect::new(
@@ -185,7 +190,7 @@ impl<M: TextMeasurer> Stage<M> {
             )
         };
         let mut rows = Vec::with_capacity(visible);
-        let step = if bottom { -ROW_STEP } else { ROW_STEP };
+        let step = if bottom { -row_step } else { row_step };
         for i in 0..visible {
             let anchor = parent.row(i as u8);
             let (mut segments, size) = self.capsule(anchor, self.owners(anchor), None);
@@ -197,16 +202,18 @@ impl<M: TextMeasurer> Stage<M> {
                     Arc::make_mut(&mut segments[0].layout),
                     up,
                     down,
+                    c.compact_padding_x.unwrap_or(12.),
                     &self.measurer,
                 );
             }
             // 各行独立对齐三点。靠边时若按最宽行整体内移，窄行会离开入口、断开液桥。
             let mut rect = if side {
-                viewport.side_rect(base, cy, size, left, false)
+                viewport.side_rect(base, cy, size, left, false, gap)
             } else {
-                let mut rect = viewport.attached_rect(base, origin.midpoint().x, size, false);
+                let mut rect =
+                    viewport.attached_rect_with_gap(base, origin.midpoint().x, size, false, gap);
                 if bottom {
-                    rect.y = work.bottom().min(base.y - 6.) - size.height;
+                    rect.y = work.bottom().min(base.y - gap) - size.height;
                 }
                 rect
             };
@@ -216,7 +223,7 @@ impl<M: TextMeasurer> Stage<M> {
                 taskbar_slot: None,
                 segments,
                 rect,
-                radius: size.height * 0.5,
+                radius: rect.capsule_radius(),
                 origin: Some(origin),
                 absorbed: false,
                 anchor: false,

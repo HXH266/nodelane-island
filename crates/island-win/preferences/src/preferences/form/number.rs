@@ -637,6 +637,7 @@ mod tests {
             listens_to_settings: false,
             dynamic_preferences: false,
             preview: false,
+            theme: Default::default(),
             settings_revision: 0,
             log: String::new(),
         };

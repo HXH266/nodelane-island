@@ -67,7 +67,7 @@ impl Digits {
     }
     pub fn update(&mut self, old: &TextRun, new: &TextRun) {
         // 相邻字形始终相隔一行，避免大字号的笔画在滚动中交叠。
-        let line = new.text.style.metrics().line_height;
+        let line = new.metrics.line_height;
         let travel = line * direction(&old.text.content, &new.text.content);
         let mut incoming = new.text.content.chars().rev().zip(new.cells.iter().rev());
         let mut left_edge = new.cells.first().map_or(0., |cell| cell.0);
@@ -132,10 +132,10 @@ impl Digits {
             col.front = incoming_glyph;
         }
     }
-    pub fn advance(&mut self, dt: f32) {
+    pub fn advance(&mut self, dt: f32, preset: SpringPreset, dip: Limits) {
         for c in &mut self.columns {
             for g in [&mut c.front, &mut c.back].into_iter().flatten() {
-                g.offset.advance(dt, SpringPreset::DIGIT, Limits::DIP);
+                g.offset.advance_scaled(dt, preset, dip);
             }
             if c.back.is_some_and(|g| g.offset.is_settled()) {
                 c.back = None;

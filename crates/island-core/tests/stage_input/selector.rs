@@ -55,6 +55,55 @@ fn open(h: &mut Host) -> Rect {
 }
 
 #[test]
+fn more_rows_fade_hit_and_start_spinning_at_their_own_height() {
+    for height in [22., 24., 34.] {
+        let mut h = timers(2, false);
+        let mut theme = island_core::theme::Theme::default();
+        theme.layout.capsule.compact_height = height;
+        h.input(Input::Theme(Some(theme.into())));
+        let mut row = timer(2);
+        row.views.compact_trailing = Some(View::spinner(Some(10.), None));
+        h.upsert(row);
+        h.ticks(180);
+        h.click(entry(&h).midpoint());
+        let owner = Owner::Activity(id("T2"));
+        let mut first_phase = None;
+        let mut opacity = 0.;
+        for _ in 0..180 {
+            h.tick();
+            let r = h.blob(&FIRST).contour.rect();
+            opacity = 0.;
+            h.stage.draw_commands(|c| {
+                if *c.blob == FIRST && matches!(c.paint, Paint::Spinner(_)) {
+                    first_phase.get_or_insert(c.phase);
+                    opacity = c.opacity;
+                }
+            });
+            assert_eq!(opacity > 0., r.height > height * (22. / 34.));
+            let hit = h.stage.hit_test(r.midpoint()).unwrap();
+            assert_eq!(
+                hit.owner.as_ref() == Some(&owner),
+                r.height >= height * (32. / 34.)
+            );
+        }
+        near(h.blob(&FIRST).contour.rect().height, height);
+        // 整行尚不可见时，旋转指示器不能提前推进相位。
+        assert_eq!(first_phase, Some(0.));
+        assert_eq!(opacity, 1.);
+        assert_eq!(h.ticks(10), 10);
+        h.input(Input::OutsideDown);
+        // 收起改以三点为目标，行高不足时仍须收回墨迹。
+        assert!((0..180).any(|_| {
+            h.tick();
+            h.blob(&FIRST).contour.rect().height <= height * (22. / 34.)
+        }));
+        h.stage.draw_commands(|c| assert_ne!(*c.blob, FIRST));
+        h.ticks(180);
+        assert_eq!(h.ticks(10), 0);
+    }
+}
+
+#[test]
 fn shortcuts_keep_dock_and_detached_open_independently_without_reparking() {
     let mut h = timers(9, false);
     open(&mut h);

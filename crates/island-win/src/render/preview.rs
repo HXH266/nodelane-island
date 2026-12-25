@@ -55,7 +55,7 @@ impl PreviewRenderer {
         let [cluster] = frame.clusters.as_slice() else {
             return Err(E_UNEXPECTED.into());
         };
-        // blob.hlsl 的主阴影在 2σ 处归零，范围覆盖接触阴影；不带桌面交换链的分桶空白。
+        // island.hlsl 的主阴影在 2σ 处归零，范围覆盖接触阴影；不带桌面交换链的分桶空白。
         let bounds = frame
             .blobs
             .iter()
@@ -101,7 +101,7 @@ impl PreviewRenderer {
                 .cast::<ID3D11Texture2D>()?;
             let output =
                 created(|out| gpu.device.CreateRenderTargetView(&texture, None, Some(out)))?;
-            gpu.composite(size, &output, Some(&layers), &constants);
+            gpu.composite(size, &output, Some(&layers), &constants, None);
             gpu.context.OMSetRenderTargets(None, None);
             texture
         };

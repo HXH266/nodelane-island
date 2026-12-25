@@ -1015,6 +1015,88 @@ fn installed_window_tracks_sessions_previews_and_shared_writes() -> Result<()> {
 }
 
 #[test]
+fn theme_window_persists_the_choice_and_last_slider_value() -> Result<()> {
+    use island_core::prefs::window::{ThemeChoice, ThemeStatus};
+
+    isolated_window(|controls, dir| {
+        let file = dir.join("config.toml");
+        fs::write(&file, "# 保留\nexpand_on_hover = true\n")?;
+        fs::write(
+            dir.join("plugins/vesper-tide.lua"),
+            include_str!("../../../../../examples/themes/vesper-tide.lua"),
+        )?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runtime = Arc::new(start_runtime(move |input| match input {
+            Input::Theme(Some(t)) => tx.send(t).is_ok(),
+            _ => true,
+        })?);
+        let mut window = Window::connect(controls, runtime.clone())?;
+        let first = rx.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(first.uniforms[0][0], 0.18);
+        window.dispatch(Command::Select(Some("vesper-tide".into())))?;
+        let shown = until(&mut window, |s| {
+            s.plugins
+                .first()
+                .is_some_and(|p| p.listens_to_settings && p.theme == ThemeStatus::Active)
+        });
+        assert_eq!(shown.environment.theme, ThemeChoice::Auto);
+        assert!(shown.plugins[0].activities.is_empty());
+        // 连续拖动允许合并中间值；偏好窗口、插件和配置文件必须收敛到同一终值。
+        for n in 0..=32 {
+            window.dispatch(Command::Setting {
+                plugin: "vesper-tide".into(),
+                key: "transparency".into(),
+                value: Some(SettingValue::Integer(n)),
+            })?;
+        }
+        loop {
+            let t = rx.recv_timeout(Duration::from_secs(5))?;
+            assert!(first.same_program(&t));
+            if t.uniforms[0][0] == 0.32 {
+                break;
+            }
+        }
+        assert_eq!(
+            window.snapshot().plugins[0].settings["transparency"],
+            SettingValue::Integer(32)
+        );
+        let pinned = ThemeChoice::Plugin("vesper-tide".into());
+        for (choice, status, value) in [
+            (ThemeChoice::Builtin, ThemeStatus::Candidate, "builtin"),
+            (pinned.clone(), ThemeStatus::Active, "plugin:vesper-tide"),
+        ] {
+            window.dispatch(Command::Theme(choice.clone()))?;
+            until(&mut window, |s| {
+                s.environment.theme == choice && s.plugins[0].theme == status
+            });
+            runtime.writers.config.flush()?;
+            assert_eq!(island_script::discover(&dir)?.theme, choice);
+            let saved = fs::read_to_string(&file)?.parse::<toml::Table>()?;
+            assert_eq!(saved["theme"].as_str(), Some(value));
+            assert_eq!(
+                saved["plugins"]["vesper-tide"]["settings"]["transparency"].as_integer(),
+                Some(32)
+            );
+        }
+        window.dispatch(Command::Enable("vesper-tide".into(), false))?;
+        let offline = until(&mut window, |s| {
+            s.plugins[0].theme == ThemeStatus::Unavailable
+        });
+        assert_eq!(offline.environment.theme, pinned);
+        assert!(window.dispatch(Command::Theme(pinned)).is_err());
+        window.dispatch(Command::Theme(ThemeChoice::Auto))?;
+        until(&mut window, |s| s.environment.theme == ThemeChoice::Auto);
+        runtime.writers.config.flush()?;
+        let saved = fs::read_to_string(&file)?;
+        assert!(saved.contains("# 保留\nexpand_on_hover = true"));
+        assert!(!saved.parse::<toml::Table>()?.contains_key("theme"));
+        drop(window);
+        Arc::into_inner(runtime).unwrap().supervisor.shutdown()?;
+        Ok(())
+    })
+}
+
+#[test]
 fn implicit_activity_accepts_the_same_priority_as_a_declared_channel() -> Result<()> {
     isolated_window(|controls, dir| {
         fs::write(

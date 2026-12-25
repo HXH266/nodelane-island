@@ -427,15 +427,12 @@ impl PluginRouter {
     pub(crate) fn presentations(
         &self,
         plugin: &str,
-    ) -> (
-        Option<Arc<GenerationState>>,
-        HashMap<Arc<str>, Presentation>,
-    ) {
+    ) -> (Option<Sender>, HashMap<Arc<str>, Presentation>) {
         self.routes
             .read()
             .expect("plugin routes")
             .get(plugin)
-            .map(|r| (r.sender.as_ref().map(Sender::state), r.visible.clone()))
+            .map(|r| (r.sender.clone(), r.visible.clone()))
             .unwrap_or_default()
     }
     /// Run the injected schema/writeback operation on the plugin thread. None resets

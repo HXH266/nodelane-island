@@ -54,6 +54,96 @@ fn click(app: &mut App, point: Point, now: Duration) {
 }
 
 #[test]
+fn retiring_transient_follows_theme_and_motion_without_reopening() -> Result<(), Error> {
+    use island_core::theme::Theme;
+
+    with_app(|app| {
+        let mut now = Duration::ZERO;
+        app.stage.handle(Input::ReducedMotion(false), now);
+        app.stage.handle(Input::Theme(Some(Arc::default())), now);
+        center_cursor(app);
+        publish(app, "panel", now)?;
+        draw(app, &mut now)?;
+        assert!(window(app).stage.theme().is_some());
+
+        // 撤销和关闭同批到达；随后换代和降动效仍须传给正在淡出的绘制窗。
+        app.stage.dismiss_transient(now);
+        app.stage.handle(Input::Theme(None), now);
+        app.sync_hook(now)?;
+        assert!(window(app).stage.theme().is_none());
+        let next = Arc::new(Theme::default());
+        app.stage.handle(Input::Theme(Some(next.clone())), now);
+        app.stage.handle(Input::ReducedMotion(true), now);
+        app.sync_hook(now)?;
+        let w = &mut app.transient.as_mut().unwrap().window;
+        assert!(Arc::ptr_eq(w.stage.theme().unwrap(), &next));
+        assert!(w.stage.theme_inputs().2);
+        assert!(w.stage.arbiter().decision().dock.is_empty());
+        // SAFETY: 只查询私有桌面上由本线程持有的输入窗。
+        assert!(!unsafe { IsWindowVisible(w.input_window.0) }.as_bool());
+        settle(&mut w.stage, &mut now);
+        app.sync_hook(now)?;
+        assert!(app.transient.is_none());
+        let ended = StageEvent::TransientEnded(ActivityId::new("region", "panel"));
+        assert!(app.stage.drain_events().eq([ended]));
+        Ok(())
+    })
+}
+
+#[test]
+fn rebuilding_renderers_restores_shared_device_and_backdrop() -> Result<(), Error> {
+    use island_core::theme::Theme;
+    use windows::{Win32::Graphics::Direct3D11::ID3D11Device, core::Interface};
+
+    fn device(w: &App) -> windows::core::Result<ID3D11Device> {
+        let (chain, _) = w.renderer.as_ref().unwrap().submitted()?.unwrap();
+        // SAFETY: submitted 返回本线程渲染器持有的 IDXGISwapChain1 地址，借用期间不换帧。
+        unsafe {
+            IDXGISwapChain1::from_raw_borrowed(&(chain as *mut _))
+                .unwrap()
+                .GetDevice()
+        }
+    }
+
+    with_app(|app| {
+        let mut now = Duration::ZERO;
+        let theme = Theme {
+            backdrop: true,
+            shader: Some(
+                include_bytes!(concat!(env!("OUT_DIR"), "/blob.ps.cso"))
+                    .as_slice()
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        app.stage.handle(Input::Theme(Some(theme.into())), now);
+        center_cursor(app);
+        publish(app, "glass", now)?;
+        assert!(app.renderer.is_some());
+        settle(&mut app.stage, &mut now);
+        app.draw(false, now)?;
+        draw(app, &mut now)?;
+        assert_eq!(device(app)?, device(window(app))?);
+
+        // 模拟旧设备上的合成失败；新设备沿用同一份有效字节码，不再投递主题。
+        app.stage.set_theme_shader_active(false);
+        app.set_backdrop(false);
+        app.discard_renderer();
+        let mut retry = DeviceRetry::default();
+        app.present(false, false, now, &mut retry)?;
+        let w = &mut app.transient.as_mut().unwrap().window;
+        w.present(false, false, now, &mut retry)?;
+        assert!(retry.deadline.is_none());
+        assert!(
+            app.surfaces()
+                .all(|w| w.backdrop && w.renderer.as_ref().unwrap().has_theme_shader())
+        );
+        assert_eq!(device(app)?, device(window(app))?);
+        Ok(())
+    })
+}
+
+#[test]
 fn direct_transient_uses_the_source_screen_without_activating_or_resampling() -> Result<(), Error> {
     with_app(|app| {
         let mut now = Duration::ZERO;
@@ -436,6 +526,8 @@ fn transient_pins_dock_across_attached_displays_and_recovers_after_unplug() -> R
                 let w = &mut app.transient.as_mut().unwrap().window;
                 w.discard_renderer();
                 assert!(w.needs_clock());
+                app.present(false, false, now, &mut DeviceRetry::default())?;
+                let w = &mut app.transient.as_mut().unwrap().window;
                 w.present(false, false, now, &mut DeviceRetry::default())?;
                 assert!(!w.needs_clock() && w.renderer.is_some());
                 eprintln!(

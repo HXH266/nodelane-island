@@ -280,6 +280,8 @@ pub struct ScrollStyle {
     pub font: Option<Arc<str>>,
     pub size: f32,
     pub multiline: bool,
+    /// 主题切换时旧正文仍可能在退场，换行、命中和绘制必须沿用同一份度量。
+    pub metrics: Option<TextMetrics>,
 }
 
 impl From<TextStyle> for ScrollStyle {
@@ -287,6 +289,7 @@ impl From<TextStyle> for ScrollStyle {
         Self {
             role,
             font: None,
+            metrics: None,
             size: role.metrics().size,
             multiline: true,
         }
@@ -294,9 +297,22 @@ impl From<TextStyle> for ScrollStyle {
 }
 
 impl ScrollStyle {
+    pub fn metrics(&self) -> TextMetrics {
+        self.metrics
+            .unwrap_or_else(|| self.role.resolve(None, self.size))
+    }
+
     pub fn line_height(&self) -> f32 {
-        let m = self.role.metrics();
-        m.line_height * (self.size / m.size)
+        self.metrics().line_height
+    }
+
+    pub fn apply_theme(&mut self, theme: &crate::theme::Theme) {
+        let metrics = self.role.resolve(Some(theme), self.size);
+        self.size = metrics.size;
+        self.metrics = Some(metrics);
+        if let Some(font) = self.role.font(theme) {
+            self.font = Some(font.clone());
+        }
     }
 }
 
@@ -519,6 +535,40 @@ pub struct TextMetrics {
 }
 
 impl TextStyle {
+    pub fn font(self, theme: &crate::theme::Theme) -> Option<&Arc<str>> {
+        theme
+            .typography
+            .get(&self)
+            .and_then(|t| t.font.as_ref())
+            .or(theme.font.as_ref())
+    }
+
+    pub fn themed(self, theme: Option<&crate::theme::Theme>) -> TextMetrics {
+        self.resolve(theme, self.metrics().size)
+    }
+
+    // 编辑框可自带基准字号。角色倍率相对基准，指定字号则直接替换；最后统一缩放一次。
+    fn resolve(self, theme: Option<&crate::theme::Theme>, base: f32) -> TextMetrics {
+        let mut m = self.metrics();
+        let role = theme.and_then(|t| t.typography.get(&self));
+        let global = theme.and_then(|t| t.font_scale).unwrap_or(1.);
+        let size = role
+            .and_then(|r| r.font_size)
+            .unwrap_or(base * role.and_then(|r| r.font_scale).unwrap_or(1.));
+        m.line_height = role
+            .and_then(|r| r.line_height)
+            .unwrap_or(m.line_height * (size / m.size))
+            * global;
+        m.size = size * global;
+        m.optical_size = m.size;
+        m.weight = role
+            .and_then(|r| r.font_weight)
+            .or_else(|| theme.and_then(|t| t.font_weight))
+            .unwrap_or(m.weight);
+        m.tracking = role.and_then(|r| r.tracking).unwrap_or(m.tracking);
+        m
+    }
+
     pub fn color(self, color: Option<Color>) -> Color {
         color.unwrap_or(match self {
             Self::Subtitle => Color::TEXT_SECONDARY,
@@ -728,9 +778,6 @@ pub struct ProgressBar {
     pub track: Color,
     pub indeterminate: bool,
 }
-
-/// 色标数量有界，宿主创建画刷时可在栈上转换。
-pub const MAX_GRADIENT_STOPS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum GradientKind {

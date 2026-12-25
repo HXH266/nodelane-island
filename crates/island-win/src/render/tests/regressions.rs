@@ -286,6 +286,92 @@ fn normal_expanded_button_and_shadow() -> Result<()> {
 }
 
 #[test]
+fn short_plain_text_clips_the_themed_line_to_its_frame() -> Result<()> {
+    use island_core::theme::{Theme, Typography};
+    let mut d = Desktop::new(2., false)?;
+    let mut theme = Theme::default();
+    Arc::make_mut(&mut theme.typography).insert(
+        TextStyle::Label,
+        Typography {
+            font_size: Some(40.),
+            line_height: Some(52.),
+            ..Default::default()
+        },
+    );
+    d.input(Input::Theme(Some(theme.into())));
+    d.activity(
+        "short",
+        1,
+        ActivityViews {
+            compact_leading: Some(
+                View::text_with("国", TextStyle::Label, Some(Color::rgb(0x00ff00)), None)
+                    .frame(Some(52.), Some(8.)),
+            ),
+            ..Default::default()
+        },
+    );
+    d.settle();
+    let frame = d.capture(None)?;
+    let mut rows = frame
+        .bgra
+        .as_chunks::<4>()
+        .0
+        .chunks_exact(frame.width as usize)
+        .enumerate()
+        .filter_map(|(i, row)| {
+            row.iter()
+                .any(|&[_, g, r, _]| g > r.saturating_add(20))
+                .then_some(i)
+        });
+    let first = rows.next().expect("框内仍有字形");
+    assert!(rows.next_back().unwrap() - first < 16);
+    Ok(())
+}
+
+#[test]
+fn default_button_maps_each_state_by_its_original_rgba_once() -> Result<()> {
+    let mut d = Desktop::new(1., false)?;
+    let red = Color::rgb(0xff0000);
+    d.input(Input::Theme(Some(
+        island_core::theme::Theme {
+            colors: Arc::new(
+                [
+                    (Color::SURFACE_SUBTLE, red),
+                    (red, Color::rgb(0x00ff00)),
+                    (Color::TEXT_PRIMARY, Color::rgb(0x0000ff)),
+                ]
+                .into(),
+            ),
+            ..Default::default()
+        }
+        .into(),
+    )));
+    d.activity(
+        "button",
+        1,
+        ActivityViews {
+            compact_leading: Some(View::button(View::canvas(24., 16., vec![]))),
+            ..Default::default()
+        },
+    );
+    d.settle();
+    let mut center = None;
+    d.stage.draw_commands(|c| {
+        if matches!(c.paint, Paint::Button(_)) {
+            center = Some(c.rect.midpoint());
+        }
+    });
+    let p = center.unwrap();
+    let idle = d.capture(None)?;
+    assert_eq!(d.pixel(&idle, p), bgra(red));
+    d.input(Input::Move(p));
+    d.settle();
+    let hover = d.capture(None)?;
+    assert_eq!(d.pixel(&hover, p), [41, 41, 41, 255]);
+    Ok(())
+}
+
+#[test]
 fn identically_keyed_buttons_in_neighboring_segments_receive_independent_feedback() -> Result<()> {
     let mut d = Desktop::new(1., false)?;
     let dock = BlobId::Anchor(Anchor::Dock);

@@ -7,7 +7,7 @@ pub(crate) use desktop::{Desktop, Projection};
 use island_core::{
     IslandScale,
     geometry::{Point, Viewport},
-    view::Rect,
+    view::{Color, Rect},
 };
 use std::{marker::PhantomData, mem::size_of};
 use windows::{
@@ -81,17 +81,29 @@ impl Drop for Apartment {
     }
 }
 
+// EDIT 只接受实色。屏幕与离屏绘制都将文字预混到底色，x64 父窗用户数据高低两半各存一份 COLORREF。
+pub(crate) fn editor_colors(text: Color, bg: Color) -> isize {
+    let a = u32::from(text.a);
+    let blend = |v, b| (u32::from(v) * a + u32::from(b) * (255 - a) + 127) / 255;
+    let ink = blend(text.r, bg.r) | blend(text.g, bg.g) << 8 | blend(text.b, bg.b) << 16;
+    let paper = u32::from_le_bytes([bg.r, bg.g, bg.b, 0]);
+    (u64::from(ink) | (u64::from(paper) << 32)) as isize
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // SAFETY: USER32 supplies this live HWND and the message parameters. No borrowed
     // pointers escape a synchronous message, including WM_DPICHANGED's suggested RECT.
     unsafe {
         match msg {
             WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
-                // 只读 EDIT 改发 WM_CTLCOLORSTATIC；父窗只保存预混黑底的 COLORREF。
+                // 只读 EDIT 改发 WM_CTLCOLORSTATIC。复用系统画刷，重绘时无需分配 GDI 资源。
                 let dc = HDC(w.0 as _);
-                SetTextColor(dc, COLORREF(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u32));
-                SetBkColor(dc, COLORREF(0));
-                LRESULT(GetStockObject(BLACK_BRUSH).0 as isize)
+                let colors = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u64;
+                let background = COLORREF((colors >> 32) as u32);
+                SetTextColor(dc, COLORREF(colors as u32));
+                SetBkColor(dc, background);
+                SetDCBrushColor(dc, background);
+                LRESULT(GetStockObject(DC_BRUSH).0 as isize)
             }
             WM_COMMAND if w.0 >> 16 == EN_CHANGE as usize => {
                 // 系统菜单粘贴、撤销和输入法也会同步通知；回到消息泵再取最终文本与选区。
@@ -384,7 +396,7 @@ impl Display {
         self
     }
 
-    // 底部任务栏候选区。占位请求和 UIA 快照须匹配同一段物理像素。
+    // UIA 快照须与工作区下方的物理像素范围一致。
     pub(crate) fn taskbar_bounds(self) -> RECT {
         RECT {
             top: self.work.bottom,
