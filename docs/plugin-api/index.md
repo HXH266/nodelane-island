@@ -8,7 +8,7 @@ Windows 11 / Windows 10 22H2 x64 · LuaJIT 2.1（Lua 5.1 语义）· 内核 API 
 
 - [写一个可运行的插件](header.md) — Header、Settings、Channel 和[提醒声音](header.md#提醒声音)。
 - [快捷命令](commands.md) — 自动切换 Activity 的入口、声明自定义操作、查询快捷键和请求展开。
-- [加载与事件](runtime.md) — 开发目录、热重载、计时器、[时钟快照与进度绑定](views/progress.md#时钟快照与进度绑定)、诊断和恢复。
+- [加载与事件](runtime.md) — 开发目录、热重载、计时器、[一次性等待与持续等待](runtime.md#等待-win32-句柄)、[时钟快照与进度绑定](views/progress.md#时钟快照与进度绑定)、诊断和恢复。
 - [HTTP 请求](http.md) — 同步请求、异步回调和取消。
 - [Windows 系统通知](notifications.md) — 订阅指定或所有应用、专属适配优先、替换与撤回。
 - [常驻胶囊临时定位](positioning.md) — 按屏幕和交互状态协调 Dock 与多个 Detached Blob。

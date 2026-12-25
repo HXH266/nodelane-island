@@ -1057,10 +1057,19 @@ function island.after(ms, fn) end
 ---@return IslandSubscription
 function island.every(ms, fn) end
 
+---Persistent until canceled. A handle that stays signaled causes a busy loop.
+---Use wait_once for process or thread exit.
 ---@param handle IslandHandle # Waitable Win32 handle.
 ---@param fn fun()
 ---@return IslandSubscription
 function island.wait(handle, fn) end
+
+---Unsubscribes before the first callback, even if the callback fails.
+---Cancel the subscription to stop waiting early. The caller owns the original handle.
+---@param handle IslandHandle # Waitable Win32 handle.
+---@param fn fun()
+---@return IslandSubscription
+function island.wait_once(handle, fn) end
 
 ---@overload fun(event: "settings", fn: fun(settings: table)): IslandSubscription
 ---@overload fun(event: "unload", fn: fun()): IslandSubscription

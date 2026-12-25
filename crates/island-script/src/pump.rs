@@ -367,7 +367,7 @@ impl Pump<'_> {
             };
             if let Some(&id) = ids.get(index as usize) {
                 last_wait = Some(id);
-                if let Some(f) = self.subs.callback(id)
+                if let Some(f) = self.subs.fire_wait(id)
                     && self.worker.call(|| f.call(())).is_break()
                 {
                     break;

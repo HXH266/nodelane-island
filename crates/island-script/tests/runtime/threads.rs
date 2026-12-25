@@ -585,6 +585,39 @@ fn native_posts_and_a_registered_win32_event_wake_the_plugin_thread() {
 }
 
 #[test]
+fn wait_once_releases_the_slot_before_a_failing_callback_and_allows_rearming() {
+    let f = Fixture::new();
+    plugin(
+        &f,
+        r#"
+        local hot = ffi.C.CreateEventW(nil,1,1,nil)
+        assert(hot ~= nil)
+        local calls = 0
+        island.wait_once(hot, function() calls = calls + 100 end):cancel()
+        -- Leave exactly one slot free in the shared Win32 wait set.
+        for _ = 1, 61 do
+            local idle = ffi.C.CreateEventW(nil,0,0,nil)
+            assert(idle ~= nil)
+            island.wait(idle, function() error("unexpected signal") end)
+            assert(ffi.C.CloseHandle(idle) ~= 0)
+        end
+        island.wait_once(hot, function()
+            calls = calls + 1
+            island.wait_once(hot, function()
+                assert(ffi.C.CloseHandle(hot) ~= 0)
+                island.after(0, function() publish("recovered "..calls) end)
+            end)
+            error("wait callback failed once")
+        end)
+        "#,
+    );
+    let mut host = f.start();
+    assert!(matches!(next(&host), HostCommand::Alert(_)));
+    assert_eq!(text(&host), "recovered 1");
+    assert_eq!(host.unload("test"), UnloadResult::Exited);
+}
+
+#[test]
 fn a_signaled_manual_reset_wait_yields_to_another_handle_and_unload() {
     let second = Gate::new();
     let unloaded = Gate::new();

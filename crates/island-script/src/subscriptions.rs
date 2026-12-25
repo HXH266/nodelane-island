@@ -25,7 +25,10 @@ enum Source {
         at: Instant,
         period: Option<Duration>,
     },
-    Wait(OwnedHandle),
+    Wait {
+        handle: OwnedHandle,
+        once: bool,
+    },
 }
 
 pub(crate) struct Subscriptions {
@@ -148,41 +151,50 @@ impl Subscriptions {
             })?,
         )?;
         island.set("notifications", notifications)?;
-        let subs = subscriptions.clone();
-        island.set(
-            "wait",
-            lua.create_function(move |lua, (h, f): (Value, Function)| {
-                let count = subs
-                    .entries
-                    .borrow()
-                    .values()
-                    .filter(|(s, _)| matches!(s, Source::Wait(_)))
-                    .count();
-                // Win32 reserves a slot for the message queue and the pump owns the inbox slot.
-                if count >= MAXIMUM_WAIT_OBJECTS as usize - 2 {
-                    return Err(mlua::Error::runtime("Win32 wait set is full"));
-                }
-                let h = HANDLE(handle_value(lua, h)? as *mut _);
-                let mut duplicate = HANDLE::default();
-                // SAFETY: DuplicateHandle validates the process-local kernel handle. The pump owns
-                // the duplicate until cancellation, independent of the plugin's original handle.
-                let owned = unsafe {
-                    let process = GetCurrentProcess();
-                    DuplicateHandle(
-                        process,
-                        h,
-                        process,
-                        &mut duplicate,
-                        SYNCHRONIZATION_SYNCHRONIZE.0,
-                        false,
-                        DUPLICATE_HANDLE_OPTIONS::default(),
+        for (name, once) in [("wait", false), ("wait_once", true)] {
+            let subs = subscriptions.clone();
+            island.set(
+                name,
+                lua.create_function(move |lua, (h, f): (Value, Function)| {
+                    let count = subs
+                        .entries
+                        .borrow()
+                        .values()
+                        .filter(|(s, _)| matches!(s, Source::Wait { .. }))
+                        .count();
+                    // Win32 reserves a slot for the message queue and the pump owns the inbox slot.
+                    if count >= MAXIMUM_WAIT_OBJECTS as usize - 2 {
+                        return Err(mlua::Error::runtime("Win32 wait set is full"));
+                    }
+                    let h = HANDLE(handle_value(lua, h)? as *mut _);
+                    let mut duplicate = HANDLE::default();
+                    // SAFETY: DuplicateHandle validates the process-local kernel handle. The pump owns
+                    // the duplicate for the subscription's lifetime, independent of the original.
+                    let owned = unsafe {
+                        let process = GetCurrentProcess();
+                        DuplicateHandle(
+                            process,
+                            h,
+                            process,
+                            &mut duplicate,
+                            SYNCHRONIZATION_SYNCHRONIZE.0,
+                            false,
+                            DUPLICATE_HANDLE_OPTIONS::default(),
+                        )
+                        .map_err(mlua::Error::external)?;
+                        OwnedHandle::from_raw_handle(duplicate.0)
+                    };
+                    subs.add(
+                        lua,
+                        Source::Wait {
+                            handle: owned,
+                            once,
+                        },
+                        f,
                     )
-                    .map_err(mlua::Error::external)?;
-                    OwnedHandle::from_raw_handle(duplicate.0)
-                };
-                subs.add(lua, Source::Wait(owned), f)
-            })?,
-        )?;
+                })?,
+            )?;
+        }
         Ok(subscriptions)
     }
 
@@ -268,6 +280,16 @@ impl Subscriptions {
         self.entries.borrow().get(&id).map(|(_, f)| f.clone())
     }
 
+    pub fn fire_wait(&self, id: u64) -> Option<Function> {
+        let mut entries = self.entries.borrow_mut();
+        match entries.get(&id)? {
+            // Release the slot before Lua can rearm the wait or raise an error.
+            (Source::Wait { once: true, .. }, _) => entries.remove(&id).map(|(_, f)| f),
+            (Source::Wait { once: false, .. }, f) => Some(f.clone()),
+            _ => None,
+        }
+    }
+
     pub fn due(&self, now: Instant) -> Vec<u64> {
         self.entries
             .borrow()
@@ -300,8 +322,8 @@ impl Subscriptions {
         let mut deadline: Option<Instant> = None;
         for (&id, (s, _)) in self.entries.borrow().iter() {
             match s {
-                Source::Wait(h) => {
-                    handles.push(HANDLE(h.as_raw_handle()));
+                Source::Wait { handle, .. } => {
+                    handles.push(HANDLE(handle.as_raw_handle()));
                     ids.push(id);
                 }
                 Source::Timer { at, .. } => {

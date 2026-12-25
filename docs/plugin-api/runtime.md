@@ -43,9 +43,26 @@ island.on("unload", function() check:cancel() end)
 | `island.on(event, fn)` | 接收插件自带模块的[自定义事件](native.md) |
 | `island.after(ms, fn)` / `island.every(ms, fn)` | 延迟一次或周期执行。动效由宿主驱动 |
 | [`island.clock {position_ms, rate?}`](views/progress.md#时钟快照与进度绑定) | 0.4.7 起，创建不可变时钟快照；`clock:at(target_ms, fn)` 订阅一次时间节点 |
-| `island.wait(handle, fn)` | 在插件消息泵等待 Win32 内核句柄，如注册表变更事件 |
+| `island.wait_once(handle, fn)` | 首次触发后，在调用 `fn()` 前自动取消订阅。适合等待进程或线程退出 |
+| `island.wait(handle, fn)` | 持续等待，每次触发都调用 `fn()`，直到取消订阅或插件卸载 |
 | `island.notifications.watch(filter, fn)` | 订阅[指定或所有应用的 Windows 系统通知](notifications.md)，接收状态和合并后的变化 |
 | `island.log.debug/info/warn/error(...)` | 写带插件 ID 的宿主日志。`print` 等同 `info` |
+
+### 等待 Win32 句柄
+
+进程或线程退出后，其句柄会持续有信号。用 `wait` 等待这类句柄而不取消订阅，会让消息泵反复唤醒，形成忙循环。等待退出时用 `wait_once`，即使回调报错也不会再次触发。
+
+```lua
+-- process 是插件已获得的进程句柄（不是进程 ID）
+local ticket = island.wait_once(process, function()
+    island.log.info("子进程已退出")
+end)
+-- 如果提前放弃等待，在取消或超时路径调用 ticket:cancel()
+```
+
+两种等待都返回可取消的订阅。宿主注册时复制句柄，取消订阅只释放宿主的副本。插件负责关闭原句柄，关闭原句柄不会取消订阅。
+
+需要反复接收信号时可用 `island.wait`，例如监听自动重置事件。使用手动重置事件时，插件须按事件协议及时复位或取消订阅。仅从回调返回不会复位事件。
 
 ## 卸载与交接
 
