@@ -161,7 +161,6 @@ pub(crate) struct Track {
     scale: Spring,
     blur: Spring, // 保留内置 6 DIP 为归一化单位，主题可超过一个单位。
     font: Spring,
-    font_distance: f32,
     pub progress: Spring,
     // 正文用 progress 表示相对目标的偏移，避免长文上的绝对坐标弹簧因舍入不能停帧。
     pub scroll_y: f32,
@@ -409,7 +408,6 @@ impl Track {
             scale: Spring::with_velocity(scale, 1., 0.),
             blur: Spring::with_velocity(blur / 6., 0., 0.),
             font: Spring::new(font_size(&p.paint).unwrap_or_default()),
-            font_distance: 0.,
             progress: Spring::new(value(&p.paint)),
             scroll_y: 0.,
             scroll_phase: 0.,
@@ -523,38 +521,19 @@ impl Track {
             self.morph.preset(springs)
         };
         let morph_dt = motion.map_or(dt, |m| m.dt);
-        let rewind = motion.and_then(|m| m.rewind.as_ref());
-        if let Some(r) = rewind
-            && matches!(self.blob, BlobId::Anchor(_))
+        if self.migrating
+            && let Some((_, _, center)) = &mut self.return_route
+            && let Some(body) = bodies.iter().find(|b| b.id == self.blob)
         {
-            if self.migrating
-                && let Some((_, _, center)) = &mut self.return_route
-                && let Some(body) = bodies.iter().find(|b| b.id == self.blob)
-            {
-                r.migration[0].migrate(&mut self.geom.x, center.x, &body.geom.x);
-                r.migration[1].migrate(&mut self.geom.y, center.y, &body.geom.y);
-                r.horizontal
-                    .apply(&mut self.geom.width, self.geom.distance[2]);
-                r.shape.apply(&mut self.geom.height, self.geom.distance[3]);
-                r.shape.apply(&mut self.geom.radius, self.geom.distance[4]);
-                *center = body.geom.center();
-            } else {
-                self.geom.rewind(r, false);
-            }
-            r.shape.apply(&mut self.font, self.font_distance);
-        } else {
-            let expansion =
-                motion.filter(|_| self.migrating && matches!(self.blob, BlobId::Expanded(_)));
-            self.geom.advance(
-                morph_dt,
-                morph,
-                morph,
-                expansion.map(|m| m.migration).unwrap_or_default(),
-                style.dip,
-            );
-            self.font
-                .advance_phase(self.font.target, morph_dt, morph, style.dip);
+            *center = body.geom.center();
         }
+        let remaining = motion
+            .filter(|_| self.migrating)
+            .map(|m| m.migration)
+            .unwrap_or_default();
+        self.geom
+            .advance(morph_dt, morph, morph, remaining, style.dip);
+        self.font.advance_scaled(morph_dt, morph, style.dip);
         for sample in &mut self.samples {
             sample.advance_scaled(dt, springs.drag, style.normalized);
         }
@@ -597,25 +576,7 @@ impl Track {
         self.button_scale
             .advance_scaled(dt, micro, style.normalized);
         self.digits.advance(dt, springs.digit, style.dip);
-        if let Some(r) = rewind
-            && !self.live
-            && self.effect == Effect::Expanded
-        {
-            if let Some(curve) = &r.content {
-                // 只倒放入场；实时读数和按压仍向前推进。
-                self.scale.target = self.effect.values(true, style, &self.item.paint).0;
-                curve.apply(&mut self.alpha, self.item.opacity);
-                let distance = 1. - self.scale.target;
-                curve.apply(&mut self.scale, distance);
-                return;
-            }
-            // 周期外入场没有对应的倒放区间，随收起立即独立淡出，归位时一并回收。
-            if r.done {
-                self.alpha.snap(0.);
-                return;
-            }
-        }
-        let mut dt = if self.effect == Effect::Expanded && style.entry_in_period() {
+        let mut dt = if self.effect == Effect::Expanded && (!self.live || style.entry_in_period()) {
             morph_dt
         } else {
             dt
@@ -1634,8 +1595,7 @@ impl Content {
                             let size = font_size(&p.paint).unwrap_or_default();
                             if reduced || size == 0. || t.font.target == 0. {
                                 t.font.snap(size);
-                            } else if t.font.target != size {
-                                t.font_distance = (t.font.target - size).abs();
+                            } else {
                                 t.font.target = size;
                             }
                         }

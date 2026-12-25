@@ -420,14 +420,18 @@ impl<M: TextMeasurer> Stage<M> {
                 size.height = size.height.min(slot.height);
             }
             // 临时位置只在合成锚点时生效，不进入停放求解器，避免挤走其他分组或写回原位。
-            let temporary = park.map_or(self.positioning.temporary, |p| p.temporary);
-            let mut rect = match (park, taskbar, temporary) {
-                (None, _, _) if moving => self.dragged_dock(size),
-                (Some(_), Some((side, slot)), _) => side.in_slot(slot, size),
-                (_, None, Some(p)) => viewport.fit_rect(p.x, p.y, size),
-                (Some(p), _, _) => Rect::around(p.center, size),
-                (None, _, _) => self.dock_rect(size),
+            let mut rect = match (park, taskbar) {
+                (None, _) if moving => self.dragged_dock(size),
+                (Some(_), Some((side, slot))) => side.in_slot(slot, size),
+                (Some(p), _) => Rect::around(p.center, size),
+                (None, _) => self.dock_rect(size),
             };
+            if !moving
+                && taskbar.is_none()
+                && let Some(offset) = park.map_or(self.positioning.temporary, |p| p.temporary)
+            {
+                rect = viewport.fit_rect(rect.x + offset.x, rect.y + offset.y, size);
+            }
             if !moving && raised && taskbar.is_some() {
                 // 高任务栏或 Idle 的上留白可能超过液桥连接上限，展开期间将锚点靠向工作区。
                 rect.y = rect.y.min(viewport.work.bottom() + gap);
@@ -926,10 +930,6 @@ impl<M: TextMeasurer> Stage<M> {
                     b.shape = Morph::Collapse;
                 }
                 BlobId::Expanded(a) => {
-                    if new_exit && let Some(m) = self.expansions.iter_mut().find(|m| m.anchor == a)
-                    {
-                        m.begin_close(b, &style, self.content.blob_settled(&b.id, self.now));
-                    }
                     // 点击提醒后旧内容先淡出。沿用换主入场间隔，让同锚点的新内容直接接管轮廓。
                     if new_exit
                         && !self.reduced
@@ -1058,7 +1058,7 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     fn reconcile_expansions(&mut self, targets: &[Target]) {
-        // 收起只保留可沿原单元或首发位置倒放的展开。侧边读数、分组移除和降动效独立退场。
+        // 仅回到原单元或首发位置时同步收起。侧边读数、分组移除和降动效独立退场。
         self.expansions.retain(|m| {
             let id = BlobId::Expanded(m.anchor);
             if let Some(t) = targets.iter().find(|t| t.id == id) {
@@ -1094,8 +1094,7 @@ impl<M: TextMeasurer> Stage<M> {
             let motion = if let Some(m) = self.expansions.iter_mut().find(|m| m.anchor == anchor) {
                 m
             } else {
-                let narrow = source.is_some_and(|b| b.shape == Morph::Anchor);
-                self.expansions.push_mut(Expansion::new(anchor, narrow))
+                self.expansions.push_mut(Expansion::new(anchor))
             };
             if matches!(owner, Owner::Activity(_))
                 && source.is_some_and(|b| self.reduced || b.segments.len() > 1)
@@ -1286,7 +1285,7 @@ impl<M: TextMeasurer> Stage<M> {
                 .expansions
                 .iter()
                 .find(|m| {
-                    target.id == BlobId::Expanded(m.anchor) && (m.time == 0. || m.rewind.is_some())
+                    target.id == BlobId::Expanded(m.anchor) && (m.time == 0. || m.closing.is_some())
                 })
                 .map(|m| m.time);
             for p in &target.segments {

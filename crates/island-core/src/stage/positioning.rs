@@ -269,8 +269,9 @@ impl<M: TextMeasurer> Stage<M> {
             }
         }
         let mut changed = false;
-        for (id, moved, _) in proposed {
-            let next = moved.map(|p| Point::new(p.x, p.y));
+        for (id, moved, home) in proposed {
+            // API 接收左上角，内部只保留相对原位的位移，变宽时仍沿原停靠方向生长。
+            let next = moved.map(|p| Point::new(p.x - home.x, p.y - home.y));
             let slot = if id == 0 {
                 &mut self.positioning.temporary
             } else {

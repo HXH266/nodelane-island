@@ -59,6 +59,59 @@ fn temporary_dock_is_local_bounded_and_does_not_feed_back_or_persist() {
 }
 
 #[test]
+fn vertical_avoidance_keeps_the_dock_centered_through_collapse() {
+    for hz in [60, 144] {
+        let mut h = Host::new(false);
+        let mut main = snapshot("main", 7);
+        main.views.compact_leading =
+            Some(View::text("abcdefghijklmno", TextStyle::Label).key("mark"));
+        main.views.expanded.center = Some(View::text("a", TextStyle::Title).key("mark"));
+        h.upsert(main);
+        h.upsert(snapshot("other", 1));
+        h.ticks(180);
+        h.input(Input::PositionProvider(Some(("test".into(), 7))));
+        let (version, t) = context(&mut h);
+        let y = t.home.y + 46.;
+        h.input(place(7, version, t.home.x, y));
+        h.ticks(180);
+        let dock = |h: &Host| h.blob(&DOCK).contour.rect();
+        let full = dock(&h);
+        h.input(Input::OpenActivity(id("main"), false));
+        h.ticks(180);
+        assert!(!context(&mut h).1.movable);
+        let narrow = dock(&h);
+        assert!(narrow.width < full.width);
+        h.input(Input::OutsideDown);
+        let (version, t) = context(&mut h);
+        assert!(t.movable);
+        h.input(place(7, version, t.home.x, y));
+        // 纯纵向避让不应锁住左端。100 ms 内应已明显舒展，不能在尾段才突然放宽。
+        let step = Duration::from_secs_f64(1. / f64::from(hz));
+        let mut peak = 0f32;
+        let mut last = narrow;
+        let mut frames = 0;
+        for i in 1..=hz {
+            advance_by(&mut h, step);
+            let r = dock(&h);
+            near(r.midpoint().x, full.midpoint().x);
+            near(r.y, y);
+            near(last.x - r.x, r.right() - last.right());
+            peak = peak.max((r.x - last.x).abs());
+            if i == hz / 10 {
+                assert!(r.width > narrow.width + (full.width - narrow.width) * 0.4);
+            }
+            if !h.stage.is_settled() {
+                frames = i;
+            }
+            last = r;
+        }
+        eprintln!("{hz} Hz: {} 帧，单边峰值 {peak:.2} DIP/帧", frames + 1);
+        assert_eq!(dock(&h), full);
+        assert_eq!(h.ticks(60), 0);
+    }
+}
+
+#[test]
 fn same_size_monitor_change_and_manual_move_revoke_old_coordinates() {
     let mut h = Host::new(true);
     h.upsert(snapshot("main", 1));

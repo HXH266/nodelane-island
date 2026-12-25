@@ -1979,15 +1979,17 @@ impl<M: TextMeasurer> Stage<M> {
             &self.bodies,
             &self.expansions,
         );
-        self.expansions
-            .retain(|m| !m.rewind.as_ref().is_some_and(|r| r.done));
         scene::bridges(&mut self.bodies, frame_dt, &style);
         self.finish_flights();
         self.bodies.retain(|b| {
-            b.presence != Presence::Retiring
+            let keep = b.presence != Presence::Retiring
                 || !b.settled()
                 || b.opacity.value != 0.
-                || self.reduced && !self.content.blob_settled(&b.id, self.now)
+                || self.reduced && !self.content.blob_settled(&b.id, self.now);
+            if !keep && let BlobId::Expanded(anchor) = b.id {
+                self.expansions.retain(|m| m.anchor != anchor);
+            }
+            keep
         });
         if self.concealed() && self.bodies.iter().all(|b| b.hidden.is_settled()) {
             self.discard_expansion();

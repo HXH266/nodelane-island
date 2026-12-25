@@ -869,12 +869,18 @@ fn custom_expansion_keeps_the_bridge_during_speed_limited_travel() {
             assert!(gap * 2. < k, "{position:?} gap={gap} k={k} card={card:?}");
         };
         for frames in [15, 42] {
-            for input in [Input::OpenActivity(id("main"), false), Input::OutsideDown] {
-                h.input(input);
-                for _ in 0..frames {
-                    connected(&h);
-                    advance_by(&mut h, Duration::from_millis(10));
+            h.input(Input::OpenActivity(id("main"), false));
+            for _ in 0..frames {
+                connected(&h);
+                advance_by(&mut h, Duration::from_millis(10));
+            }
+            h.input(Input::OutsideDown);
+            for _ in 0..100 {
+                if h.stage.frame().blobs.len() == 1 {
+                    break;
                 }
+                connected(&h);
+                advance_by(&mut h, Duration::from_millis(10));
             }
             assert_eq!(h.stage.frame().blobs.len(), 1);
         }
@@ -899,7 +905,7 @@ fn custom_expansion_keeps_the_bridge_during_speed_limited_travel() {
 }
 
 #[test]
-fn collapse_retraces_expansion_even_when_interrupted() {
+fn collapse_and_reopen_preserve_the_current_frame_and_velocity() {
     for (sibling, duration, ms, custom) in [
         (false, 420, 10, false),
         (true, 420, 10, false),
@@ -954,27 +960,23 @@ fn collapse_retraces_expansion_even_when_interrupted() {
         };
         let step = Duration::from_millis(ms);
         let frames = (duration / ms) as usize;
-        let opening: Vec<_> = (0..frames)
-            .map(|_| {
-                advance_by(&mut h, step);
-                sample(&h)
-            })
-            .collect();
+        for _ in 0..frames {
+            advance_by(&mut h, step);
+        }
         if duration == 420 {
             h.ticks(180);
         }
-        let check = |h: &Host, frame: usize| {
-            let actual = sample(h);
-            for (i, (a, b)) in actual.into_iter().zip(opening[frame - 1]).enumerate() {
-                assert!(
-                    (a - b).abs() < if i >= 11 { 0.002 } else { 0.06 },
-                    "sibling={sibling} frame={frame} index={i}: {a} vs {b}"
-                );
+        let turn_at_frame = |h: &mut Host, input| {
+            let before = sample(h);
+            let velocity = h.stage.theme_motion(CARD).velocity;
+            h.input(input);
+            for (a, b) in sample(h).into_iter().zip(before) {
+                near(a, b);
             }
+            assert_eq!(h.stage.theme_motion(CARD).velocity, velocity);
         };
-        // 收起中段、内容已经隐去的末段各重开一次，再完整收回。
-        for turn in [11, 1, 0] {
-            // 同一胶囊来回切换单元，横向让行不应累加；仍与最初的展开逐帧对照。
+        // 起步和中途各打断一次，再换主验证新单元也能完整收回。
+        for turn in [1, 11, 0] {
             if sibling && duration == 420 && turn == 0 {
                 for name in ["second", "main"] {
                     h.input(Input::OpenActivity(id(name), false));
@@ -984,24 +986,22 @@ fn collapse_retraces_expansion_even_when_interrupted() {
                     h.ticks(180);
                 }
             }
-            h.input(Input::OutsideDown);
-            for frame in (turn + 1..=frames).rev() {
+            turn_at_frame(&mut h, Input::OutsideDown);
+            for _ in 0..turn {
                 assert!(!h.blob(&CARD).interactive);
-                check(&h, frame);
                 advance_by(&mut h, step);
+                sample(&h);
             }
             if turn > 0 {
-                h.input(Input::OpenActivity(id("main"), false));
-                check(&h, turn);
-                for frame in turn + 1..=frames {
+                turn_at_frame(&mut h, Input::OpenActivity(id("main"), false));
+                for _ in 0..frames {
                     advance_by(&mut h, step);
-                    check(&h, frame);
                 }
             }
         }
+        h.ticks(180);
         assert_eq!(h.stage.frame().blobs.len(), 1);
         assert_eq!(dock_rect(&h), compact);
-        h.ticks(180);
         assert_eq!(h.ticks(144), 0);
     }
 }

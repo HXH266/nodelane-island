@@ -102,7 +102,7 @@ D3D11 设备以 `D3D11_CREATE_DEVICE_BGRA_SUPPORT` 创建，使用 `DXGI_FORMAT_
 2. **SDF 外形与合成（D3D11，默认单 Pass）**。每簇绘制一个全屏三角形，解析评估至多 8 个 **Blob** 的胶囊、圆、超椭圆或自定义多边形。正宽耦合边以 `smooth-min` 融合，已连接的 Blob 在深重叠处以零宽边取精确并集。没有耦合边的分量按 Z 序叠放。内置主题使用双层环境阴影与物理 `1px` 内切描边。[主题插件](plugin-api/theme.md)可使用宿主融合场或直接合成正文和背景，按需开启[后处理和历史帧](plugin-api/theme-passes.md)与[桌面取样](plugin-api/theme-backdrop.md)。仅材质时间、指针或实时参数变化时复用内容纹理。动态材质随可见窗口的合成帧时钟推进。[ADR-0010](adr/0010-seamless-multi-segment-fusion.md)
 3. **提交**：渲染窗口带 `WS_EX_NOREDIRECTIONBITMAP`。每簇一条三缓冲 swapchain 挂在各自的 DirectComposition visual 上，尺寸为簇包围盒加出血区并按 64 物理像素分桶。[形变期间固定画布原点](adr/0010-seamless-multi-segment-fusion.md#渲染输入与持久化)，整簇平移只改 visual 的整像素偏移，静止的簇不提交。全屏三角形每帧覆盖整个后备缓冲，使用 `FLIP_DISCARD`，驱动明确拒绝此描述时回退到三缓冲 `FLIP_SEQUENTIAL`。
 
-全幅背景与胶囊主体背景在各自正文下方单独合成，按所属展开体或胶囊的实时 SDF 裁剪。收起时全幅背景停滚，随展开内容倒放入场效果；主体背景随胶囊可见性续帧或停滚。
+全幅背景与胶囊主体背景在各自正文下方单独合成，按所属展开体或胶囊的实时 SDF 裁剪。收起时全幅背景停滚，随展开内容淡出；主体背景随胶囊可见性续帧或停滚。
 
 GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重建，布局/弹簧状态来自 core，位图从 CPU 侧 `Arc<DecodedImage>` 重新上传，渲染层无独占状态。
 

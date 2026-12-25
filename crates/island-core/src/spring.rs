@@ -207,7 +207,7 @@ pub struct Limits {
     pub(crate) displacement: f32,
     pub(crate) speed: f32,
     pub(crate) max_speed: f32,
-    max_frame_dt: f32,
+    pub(crate) max_frame_dt: f32,
 }
 
 impl Limits {

@@ -770,11 +770,11 @@
 
 ---@class IslandThemeSprings
 ---@field morph_elastic? IslandThemeSpring
----@field morph_expand? IslandThemeSpring # Expansion, migration and their shared reverse path.
+---@field morph_expand? IslandThemeSpring # 展开与迁入展开体。
 ---@field morph_anchor? IslandThemeSpring
 ---@field morph_retarget? IslandThemeSpring
 ---@field morph_merge? IslandThemeSpring
----@field morph_collapse? IslandThemeSpring # Independent exits without a reverse path.
+---@field morph_collapse? IslandThemeSpring # 收起、迁回锚点和独立退场。
 ---@field digit? IslandThemeSpring
 ---@field content? IslandThemeSpring
 ---@field micro? IslandThemeSpring
@@ -784,7 +784,7 @@
 ---@field hidden_reveal? IslandThemeSpring
 ---@field blur_exit? IslandThemeSpring
 ---@field content_exit? IslandThemeSpring
----@field expand_fadeout? IslandThemeSpring
+---@field expand_fadeout? IslandThemeSpring # 展开独有内容淡出。
 ---@field press? IslandThemeSpring
 ---@field button_press? IslandThemeSpring
 ---@field idle_pulse? IslandThemeSpring
@@ -798,7 +798,7 @@
 ---@field max_speed_normalized? number # 归一化弹簧速度上限，默认 15/s；0 取消限速。
 ---@field expand_tail_start? number # 开始加速时已走过的展开周期比例，0..1。
 ---@field expand_tail? number # 非负二次加速系数；0 关闭加速。
----@field collapse_speed? number # 倒放速度倍率，正数。
+---@field collapse_speed? number # 收起速度倍率，正数。
 ---@field expanded_delay_ms? number # 非负，可等于或超过展开周期。
 ---@field activity_delay_ms? number # 非负。
 ---@field blur_delay_ms? number # 非负。

@@ -32,27 +32,32 @@ fn settled_card(child: &mut Host) -> Rect {
 }
 
 #[test]
-fn wide_transient_retraces_the_speed_limited_expansion() {
+fn wide_transient_closes_smoothly_from_the_speed_limited_expansion() {
     for frames in [42, 10] {
         let (mut h, mut child) = (Host::new(false), Host::new(false));
         let t = panel(TransientAnchor::work_area(1., 0.));
         h.input(Input::Command(HostCommand::Transient(t)));
         assert!(sync(&mut h, &mut child, Point::default()));
         let step = Duration::from_millis(10);
-        let opening: Vec<_> = (0..frames)
-            .map(|_| {
-                advance_by(&mut child, step);
-                let card = child.blob(&CARD);
-                (card.contour.rect().width, card.shadows.key.sigma)
-            })
-            .collect();
-        child.input(Input::OutsideDown);
-        for (width, shadow) in opening.into_iter().rev() {
-            let card = child.blob(&CARD);
-            near(card.contour.rect().width, width);
-            near(card.shadows.key.sigma, shadow);
+        for _ in 0..frames {
             advance_by(&mut child, step);
         }
+        let mut width = child.blob(&CARD).contour.rect().width;
+        let shadow = child.blob(&CARD).shadows.key.sigma;
+        child.input(Input::OutsideDown);
+        near(child.blob(&CARD).shadows.key.sigma, shadow);
+        for _ in 0..100 {
+            if child.stage.frame().blobs.is_empty() {
+                break;
+            }
+            let card = child.blob(&CARD);
+            let next = card.contour.rect().width;
+            assert!((next - width).abs() <= 40.01);
+            assert_eq!(card.opacity, 1.);
+            width = next;
+            advance_by(&mut child, step);
+        }
+        assert!(width < 100.);
         assert!(child.stage.frame().blobs.is_empty());
     }
 }

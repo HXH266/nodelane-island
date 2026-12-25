@@ -71,7 +71,7 @@ fn theme_motion_speed_scales_phase_after_frame_clamping() {
 }
 
 #[test]
-fn themed_expansion_retraces_content_and_migration_after_a_stalled_frame() {
+fn themed_collapse_keeps_content_and_migration_continuous_after_a_stalled_frame() {
     let mut h = Host::new(false);
     let mut theme = island_core::theme::Theme {
         motion_scale: Some(2.),
@@ -126,30 +126,28 @@ fn themed_expansion_retraces_content_and_migration_after_a_stalled_frame() {
     h.tick(20);
     let after = sample(&h);
     h.input(Input::OutsideDown);
+    assert_eq!(sample(&h), after);
     h.tick(10);
-    for (actual, expected) in sample(&h).into_iter().zip(before) {
-        near(actual, expected);
-    }
+    let closing = sample(&h);
+    assert!(closing[5] < after[5]);
     h.input(open());
-    h.tick(20);
-    for (actual, expected) in sample(&h).into_iter().zip(after) {
-        near(actual, expected);
-    }
+    assert_eq!(sample(&h), closing);
     h.settle();
+    let start = sample(&h);
     h.input(Input::OutsideDown);
-    for _ in 0..14 {
-        h.tick(10);
-    }
-    assert_eq!(h.stage.frame().blobs.len(), 2);
     h.tick(10);
-    assert_eq!(h.stage.frame().blobs.len(), 1);
+    // 10 ms × 主题速度 2 × 收起速度 2，正文直接按退场弹簧淡出。
+    let first = sample(&h);
+    assert!(first[0] < start[0] && first[1] < start[1]);
+    near(first[5], 1. - critical_step(0.16, 0.04));
     h.settle();
+    assert_eq!(h.stage.frame().blobs.len(), 1);
     assert_eq!(h.stage.next_deadline(), None);
     assert!(!h.tick(100));
 }
 
 #[test]
-fn slow_rewind_preserves_entry_delay_and_finishes_if_the_phase_cannot_decrease() {
+fn slow_collapse_preserves_entry_delay_and_finishes_if_the_phase_cannot_decrease() {
     let mut h = Host::new(false);
     let mut theme = Theme::default();
     theme.transitions.collapse_speed = 0.001;
@@ -183,7 +181,34 @@ fn slow_rewind_preserves_entry_delay_and_finishes_if_the_phase_cannot_decrease()
 }
 
 #[test]
-fn the_first_partial_frame_after_alert_handoff_cannot_finish_a_normal_rewind() {
+fn collapse_speed_handles_short_frames_and_combined_overflow() {
+    for (speed, scale) in [(1e-6, 1.), (f32::MAX, 1000.)] {
+        let mut h = Host::new(false);
+        h.update("test", "42", Transition::Fade);
+        h.settle();
+        h.open();
+        h.settle();
+        let mut theme = Theme {
+            motion_scale: Some(scale),
+            ..Default::default()
+        };
+        theme.transitions.collapse_speed = speed;
+        h.input(Input::Theme(Some(theme.into())));
+        h.input(Input::OutsideDown);
+        h.tick(7);
+        let motion = h.stage.theme_motion(BlobId::Expanded(Anchor::Dock));
+        if speed < 1. {
+            assert!(motion.retiring && motion.velocity[2].abs() < 0.01);
+        } else {
+            h.settle();
+            assert_eq!(h.stage.frame().blobs.len(), 1);
+            assert!(!h.tick(100));
+        }
+    }
+}
+
+#[test]
+fn the_first_partial_frame_after_alert_handoff_cannot_finish_a_normal_collapse() {
     let mut h = Host::new(false);
     let mut theme = Theme::default();
     // 40 ms 这一帧只有最后几纳秒可用于收起。
@@ -319,7 +344,7 @@ fn late_entry_retimes_while_asleep_and_closing_cancels_the_wakeup() {
 }
 
 #[test]
-fn themed_speed_limits_are_independent_and_retrace_an_interrupted_expansion() {
+fn themed_speed_limits_are_independent_during_interrupted_expansion() {
     for (dip, normalized) in [(1000., 4.), (0., 4.), (1000., 0.), (0., 0.)] {
         let mut h = Host::new(false);
         h.update("test", "42", Transition::Fade);
@@ -349,7 +374,6 @@ fn themed_speed_limits_are_independent_and_retrace_an_interrupted_expansion() {
                 .width
         };
         h.tick(10);
-        let first = width(&h);
         let speed = h.stage.theme_motion(id).velocity[2];
         let alpha = h.samples("action")[0].alpha;
         if dip == 0. {
@@ -362,20 +386,25 @@ fn themed_speed_limits_are_independent_and_retrace_an_interrupted_expansion() {
         } else {
             assert!(alpha > 0. && alpha <= normalized * 0.01);
         }
-        // 低限速时首轮形变超过固有周期，收起也须走回实际到达的相位。
+        // 低限速时首轮形变超过固有周期，折返仍从当前速度续接并遵守两类限速。
         let steps = if dip > 0. || normalized > 0. { 8 } else { 1 };
         for _ in 0..steps {
             h.tick(10);
         }
+        let before = width(&h);
+        let opacity = h.samples("action")[0].alpha;
+        let velocity = h.stage.theme_motion(id).velocity;
         h.input(Input::OutsideDown);
-        for _ in 0..steps {
-            h.tick(10);
-        }
-        near(width(&h), first);
-        near(h.samples("action")[0].alpha, alpha);
+        assert_eq!(h.stage.theme_motion(id).velocity, velocity);
         h.tick(10);
-        assert_eq!(h.stage.frame().blobs.len(), 1);
+        if dip > 0. {
+            assert!((width(&h) - before).abs() <= dip * 0.01 + 0.001);
+        }
+        if normalized > 0. {
+            assert!((h.samples("action")[0].alpha - opacity).abs() <= normalized * 0.01 + 0.001);
+        }
         h.settle();
+        assert_eq!(h.stage.frame().blobs.len(), 1);
         assert!(!h.tick(100));
     }
 }
@@ -1005,21 +1034,26 @@ fn the_new_title_waits_for_the_migrating_mark_to_clear_its_slot() {
         h.input(snapshot("a", 0, None, views));
         h.settle();
         h.open();
-        let mut opening = Vec::new();
         for _ in 0..42 {
             h.tick(10);
             let mark = h.samples("mark")[0].rect;
-            opening.push(h.samples("title").first().map_or(0., |s| s.alpha));
             if let Some(title) = h.samples("title").first() {
                 assert!(title.rect.x >= mark.right() + 4., "t={}", h.now);
             }
         }
         assert!(h.samples("title")[0].alpha > 0.99);
         h.input(Input::OutsideDown);
-        for expected in opening.into_iter().rev() {
-            near(h.samples("title").first().map_or(0., |s| s.alpha), expected);
+        let mut previous = 1.;
+        for _ in 0..42 {
             h.tick(10);
+            let title = h.samples("title");
+            if let Some(title) = title.first() {
+                assert!(title.rect.x >= h.samples("mark")[0].rect.right() + 4.);
+                assert!(title.alpha <= previous);
+                previous = title.alpha;
+            }
         }
+        assert!(h.samples("title").is_empty());
     }
 }
 

@@ -57,7 +57,7 @@ assert(island.theme.apply {
         digit = { response = 0.22, damping = 1 },
     },
     transitions = {
-        -- 240 ms 时轮廓已走完约 95% 的行程，整条轨道按原宽淡入，倒放时在碰到边缘前淡出。
+        -- 240 ms 时轮廓已走完约 95% 的行程，整条轨道按原宽淡入，收起时立即淡出。
         expanded_delay_ms = 240, expanded_scale = 1, collapse_speed = 1.4,
         expand_tail_start = 0.75, expand_tail = 32,
         activity_blur = 0, activity_exit_blur = 0, blur = 0,
@@ -88,7 +88,7 @@ assert(island.theme.apply {
                 float warm = saturate(0.5 + 0.42*x - 0.38*facing + 0.35*press);
                 float3 light = lerp(float3(0.35, 0.96, 0.90), float3(1, 0.62, 0.46), warm);
 
-                // 展开秒数随收起倒放，光带在两端完全移出；宽高变化只加亮内沿。
+                // 展开秒数随收起递减，光带在两端完全移出；宽高变化只加亮内沿。
                 float pos = 3 * saturate((time - 0.02) / 0.36) - 1.5;
                 float crest = 1 - smoothstep(0, 0.5, abs(x - pos));
                 float2 speed = abs(theme_velocity[card].zw);

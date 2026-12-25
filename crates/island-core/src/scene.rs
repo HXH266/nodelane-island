@@ -539,7 +539,6 @@ impl Body {
         let reduced = style.reduced;
         let springs = style.springs;
         let expanded = matches!(self.id, BlobId::Expanded(_));
-        let rewind = motion.and_then(|m| m.rewind.as_ref());
         let morph_dt = motion.map_or(dt, |m| m.dt);
         let shape = if reduced {
             springs.reduced_morph
@@ -554,7 +553,12 @@ impl Body {
         // 轮廓等待交接或仍在遮盖旧内容时，同步暂停退场淡出。
         let mut retire_dt = 0.;
         if self.wait_shape.is_none_or(|at| at <= now) {
-            let shape_dt = self.shape_dt(morph_dt, now, style.speed);
+            // 共用时间轴已扣过交接等待，不能再截短主题加速后的首帧。
+            let shape_dt = if expanded && motion.is_some() {
+                morph_dt
+            } else {
+                self.shape_dt(morph_dt, now, style.speed)
+            };
             self.wait_shape = None;
             retire_dt = shape_dt;
             let source = fading_ink.map(|ink| {
@@ -565,25 +569,15 @@ impl Body {
                     self.contour(true).ink_distance(ink),
                 )
             });
-            if let Some(r) = rewind {
-                self.geom.rewind(r, expanded);
-                let distance = r.exponent - self.exponent.target;
-                r.normalized.apply(&mut self.exponent, distance);
+            let remaining = if expanded {
+                self.geom.remaining()
             } else {
-                let remaining = if expanded {
-                    self.geom.remaining()
-                } else {
-                    Size::default()
-                };
-                self.geom
-                    .advance(shape_dt, shape, position, remaining, style.dip);
-                self.exponent.advance_phase(
-                    self.exponent.target,
-                    shape_dt,
-                    shape,
-                    style.normalized,
-                );
-            }
+                Size::default()
+            };
+            self.geom
+                .advance(shape_dt, shape, position, remaining, style.dip);
+            self.exponent
+                .advance_scaled(shape_dt, shape, style.normalized);
             if let Some((ink, geom, exponent, previous)) = source
                 && self.contour(true).ink_distance(ink) > previous.max(0.)
             {
@@ -611,12 +605,8 @@ impl Body {
             if !s.geom.settled() || !s.feedback.is_settled() || !s.scale.is_settled() {
                 self.content_revision = self.content_revision.wrapping_add(1);
                 // 单元坐标相对胶囊中心，须与外框同拍，才能抵消单侧收放时的中心位移。
-                if let Some(r) = rewind {
-                    s.geom.rewind(r, false);
-                } else {
-                    s.geom
-                        .advance(morph_dt, shape, shape, Size::default(), style.dip);
-                }
+                s.geom
+                    .advance(morph_dt, shape, shape, Size::default(), style.dip);
                 s.feedback.advance_scaled(dt, preset, style.normalized);
                 // 多单元按压只缩放本单元，两轴都能铺满胶囊后无需继续放大。
                 if s.scale.target > 1. {
@@ -674,25 +664,19 @@ impl Body {
                 self.nudge.target = 0.;
             }
         }
-        if let Some(r) = rewind {
-            let distance = 2. - self.shadow.target;
-            r.normalized.apply(&mut self.shadow, distance);
-            if expanded {
-                // 展开体从实色槽位生成，回到首帧才交还给胶囊，不叠加透明度动画。
-                if r.done {
-                    self.opacity.snap(0.);
-                }
-            } else {
-                r.normalized.apply(&mut self.opacity, 1.);
+        let shadow = if self.bridge_motion == BridgeMotion::Stretching {
+            micro
+        } else {
+            shape
+        };
+        self.shadow
+            .advance_scaled(morph_dt, shadow, style.normalized);
+        if expanded && motion.is_some_and(|m| m.closing.is_some()) {
+            // 轮廓回到单元后一次交还，途中保持实色，避免液桥先淡出。
+            if self.wait_shape.is_none() && self.geom.settled() {
+                self.opacity.snap(0.);
             }
         } else {
-            let shadow = if self.bridge_motion == BridgeMotion::Stretching {
-                micro
-            } else {
-                shape
-            };
-            self.shadow
-                .advance_phase(self.shadow.target, morph_dt, shadow, style.normalized);
             let retiring = self.presence == Presence::Retiring;
             let fade = if !reduced && retiring && self.id.detached() {
                 springs.content

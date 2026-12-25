@@ -169,7 +169,7 @@ impl DesktopProbe for Probe {
                 s.release(center)?;
                 Opening
             }
-            // 在相近的正放与倒放相位取样，检查半透明进度条两端。
+            // 在相近的主题时间取样，对照进度条入场和收起时的轮廓。
             Opening if expanded && (motion.expansion_time >= 0.295 || settled) => {
                 self.frames.push(("tide-opening", s.capture()?));
                 s.outside()?;

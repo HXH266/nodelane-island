@@ -115,7 +115,7 @@ impl<'a> Motion<'a> {
         // 将内置的 250 ms 原速段和二次加速尾段按新周期等比伸缩。
         let period = f64::from(self.period());
         let t = f64::from(time);
-        // 限速使行程超过一个周期时，超出部分按原速推进，倒放也沿用这段相位。
+        // 限速使行程超过一个周期时，超出部分按原速推进。
         let tail = (t.min(period) - period * f64::from(self.transitions.expand_tail_start)).max(0.);
         t + f64::from(self.transitions.expand_tail) * tail * tail * 0.42 / period
     }
@@ -126,35 +126,29 @@ fn may_limit(length: f32, preset: SpringPreset, dip: Limits) -> bool {
     length * std::f32::consts::TAU > dip.max_speed * preset.response as f32
 }
 
-/// 展开和收起共用一条时间轴。记录实际走过的时间和迁移让行，反向不保存帧或旧视图。
+/// 同一锚点的轮廓与迁移共用步长。收起从实帧续接，主题仍能读取递减的展开时间。
 pub(crate) struct Expansion {
     pub anchor: Anchor,
     pub departing: Option<AxisTransform>,
-    narrow: bool,
     pub dt: f32,
     pub entry_dt: Option<f32>,
-    pub rewind: Option<Rewind>,
+    pub closing: Option<f32>,
     pub time: f32,
     held: f32,
     pub migration: Size,
-    expanded_width: f32,
-    exponent: f32,
 }
 
 impl Expansion {
-    pub fn new(anchor: Anchor, narrow: bool) -> Self {
+    pub fn new(anchor: Anchor) -> Self {
         Self {
             anchor,
             departing: None,
-            narrow,
             dt: 0.,
             entry_dt: None,
-            rewind: None,
+            closing: None,
             time: 0.,
             held: 0.,
             migration: Size::default(),
-            expanded_width: 0.,
-            exponent: 2.,
         }
     }
 
@@ -169,89 +163,37 @@ impl Expansion {
         card.geom.settled() && card.exponent.is_settled() && card.shadow.is_settled()
     }
 
-    pub fn begin_close(&mut self, card: &Body, style: &Motion<'_>, settled: bool) {
-        self.expanded_width = card.geom.width.target;
-        self.exponent = card.exponent.target;
-        // 轮廓和正文都可能提前静止。此时从完整周期倒放，不为补时唤醒宿主。
-        if settled && Self::shape_settled(card) {
-            self.time = self.time.max(style.period());
-        }
-    }
-
     pub fn advance(&mut self, dt: f32, card: &Body, style: &Motion<'_>) {
         let geom = &card.geom;
+        self.migration = geom.remaining();
+        if card.presence == Presence::Retiring {
+            // 直接向槽位积分，不重播展开尾段的静止、回弹和横向让行。
+            let speed = style.transitions.collapse_speed;
+            // 按完整帧判断极慢倍率，避免高刷或交接短帧误回退。双重加速也须给弹簧有限步长。
+            let step = if style.period() - style.dip.max_frame_dt * speed == style.period() {
+                dt
+            } else {
+                (dt * speed).min(f32::MAX)
+            };
+            self.time = (self.time - step).max(0.);
+            // 与展开共用尾段加速，从收起首帧独立计时，半途折返也不跳过起步段。
+            let start = self.closing.unwrap_or_default();
+            let end = (start + step).min(f32::MAX);
+            self.dt = step
+                .max((style.phase(end) - style.phase(start)) as f32)
+                .min(f32::MAX);
+            self.closing = Some(end.min(style.period()));
+            self.held = 0.;
+            self.entry_dt = None;
+            return;
+        }
+        self.closing = None;
         let start = style.phase(self.time);
         let preset = style.springs.morph_expand;
         let delay = style
             .entry_in_period()
             .then(|| style.phase(style.transitions.expanded_delay_ms / 1000.));
         let speed = f64::from(style.dip.max_speed);
-        if card.presence == Presence::Retiring {
-            let next = self.time - dt * style.transitions.collapse_speed;
-            // 正步长若被舍入吞掉，直接走末帧交还槽位。交接期限刚过时可能只剩几纳秒，
-            // 等下一帧再判断停滞，零步长仍暂停。
-            let stalled = next == self.time && card.wait_shape.is_none();
-            self.time = if dt > 0. && (next < 1e-6 || stalled) {
-                0.
-            } else {
-                next
-            };
-            let end = style.phase(self.time);
-            let held = f64::from(self.held);
-            let shape = ReturnCurve::new(preset, start, end, style.dip);
-            let horizontal = if self.held == 0. {
-                shape
-            } else {
-                ReturnCurve::new(preset, start - held, end - held, style.dip)
-            };
-            // 以整段行程换算限速，途中收起仍沿原路。中心与同轴尺寸共享较慢的进度。
-            let mut card = [shape.travel; 4];
-            for (center, extent) in [(0, 2), (1, 3)] {
-                card[extent] = shape.for_distance(geom.distance[extent]);
-                card[center] = if geom.distance[center] > geom.distance[extent] {
-                    shape.for_distance(geom.distance[center])
-                } else {
-                    card[extent]
-                };
-            }
-            let migration_x = if self.held == 0. {
-                card[0]
-            } else {
-                horizontal.for_distance(self.expanded_width)
-            };
-            self.dt = dt;
-            self.rewind = Some(Rewind {
-                card,
-                shape,
-                horizontal,
-                migration: [migration_x, card[1]],
-                anchor: if self.narrow {
-                    ReturnCurve::new(
-                        style.springs.morph_anchor,
-                        start - held,
-                        end - held,
-                        style.dip,
-                    )
-                } else {
-                    horizontal
-                },
-                content: delay.map(|delay| {
-                    ReturnCurve::new(
-                        style.springs.content,
-                        start - delay,
-                        end - delay,
-                        style.normalized,
-                    )
-                }),
-                exponent: self.exponent,
-                normalized: ReturnCurve::new(preset, start, end, style.normalized),
-                done: self.time == 0.,
-            });
-            // 倒回让行区后再展开，只续走尚未经过的等待时间。
-            self.held = self.held.min(end as f32);
-            return;
-        }
-        self.rewind = None;
         let elapsed = self.time + dt;
         // 只记录首轮形变实际走过的时间；静止后的指示器、重排等不能拖长回程。
         let moving =
@@ -267,8 +209,6 @@ impl Expansion {
         self.entry_dt = delay
             .filter(|&delay| end >= delay)
             .map(|delay| (end - start.max(delay)) as f32 + extra);
-        // 在推进轮廓之前取同一帧的剩余行程，迁移墨迹也要和轮廓同步限速。
-        self.migration = geom.remaining();
         if self.departing.is_some() {
             self.held = (self.held + self.dt).min(end as f32);
         } else if self.held > 0.
@@ -287,112 +227,7 @@ impl Expansion {
     // 同组换主沿用实帧轮廓，但新单元的横向让行和入场延迟独立计时。
     pub fn change_owner(&mut self) {
         self.held = 0.;
-        self.rewind = None;
-    }
-}
-
-pub(crate) struct Rewind {
-    card: [Travel; 4],
-    pub migration: [Travel; 2],
-    pub shape: ReturnCurve,
-    pub horizontal: ReturnCurve,
-    anchor: ReturnCurve,
-    pub content: Option<ReturnCurve>,
-    pub exponent: f32,
-    pub normalized: ReturnCurve,
-    pub done: bool,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct ReturnCurve {
-    preset: SpringPreset,
-    start: f64,
-    end: f64,
-    speed: f64,
-    travel: Travel,
-    unit: Travel,
-}
-
-impl ReturnCurve {
-    fn new(preset: SpringPreset, start: f64, end: f64, limits: Limits) -> Self {
-        let travel = Travel::new(preset, start, end, f64::INFINITY);
-        let speed = f64::from(limits.max_speed);
-        Self {
-            preset,
-            start,
-            end,
-            speed,
-            travel,
-            // 通常所有图元都是 0 ↔ 1 的完整淡入，只需求解一次限速点。
-            unit: if std::f64::consts::TAU > speed * preset.response {
-                Travel::new(preset, start, end, speed)
-            } else {
-                travel
-            },
-        }
-    }
-
-    fn for_distance(&self, distance: f32) -> Travel {
-        // 几何、透明度与缩放可能分别触发限速，按各自完整行程复用正向速度上限。
-        let speed = self.speed;
-        let distance = f64::from(distance.abs());
-        if distance == 1. {
-            self.unit
-        } else if distance * std::f64::consts::TAU > speed * self.preset.response {
-            Travel::new(self.preset, self.start, self.end, speed / distance)
-        } else {
-            self.travel
-        }
-    }
-
-    pub fn apply(&self, spring: &mut Spring, distance: f32) {
-        self.for_distance(distance).apply(spring);
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Travel {
-    ratio: f32,
-    rate: f32,
-}
-
-impl Travel {
-    fn new(preset: SpringPreset, start: f64, end: f64, speed: f64) -> Self {
-        // 倒回入场延迟内时已到起点，不再对零行程求比值。
-        if end <= 1e-6 {
-            return Self::default();
-        }
-        // 用正向求解器采样相邻相位，按行程比例从实帧返回最新目标。
-        let previous = 1. + preset.step(-1., 0., start, speed).0;
-        // 极低限速或极长周期下，采样位移可能仍舍入为零。
-        if previous == 0. {
-            return Self::default();
-        }
-        let (x, v) = preset.step(-1., 0., end, speed);
-        Self {
-            ratio: ((1. + x) / previous) as f32,
-            // 保存对正向相位的导数，重新展开时从这一帧直接向前积分。
-            rate: (v / previous) as f32,
-        }
-    }
-
-    pub fn apply(self, spring: &mut Spring) {
-        let delta = spring.value - spring.target;
-        *spring = Spring::with_velocity(
-            spring.target + delta * self.ratio,
-            spring.target,
-            delta * self.rate,
-        );
-    }
-
-    // 回程墨迹已挂回锚点，但展开时横向让行发生在屏幕坐标系里。
-    pub fn migrate(self, s: &mut Spring, before: f32, after: &Spring) {
-        let delta = (s.value - s.target) + (before - after.target);
-        *s = Spring::with_velocity(
-            s.target + (after.target - after.value) + delta * self.ratio,
-            s.target,
-            delta * self.rate - after.velocity(),
-        );
+        self.closing = None;
     }
 }
 
@@ -440,8 +275,6 @@ pub(crate) struct BoxMotion {
     pub width: Spring,
     pub height: Spring,
     pub radius: Spring,
-    // 中途收起时实帧只走过部分路程，倒放需要两端目标之间的完整距离。
-    pub distance: [f32; 5],
     // The normal target stays live while departing ink clears the anchor band.
     held_x: Option<(f32, f32)>,
 }
@@ -458,7 +291,6 @@ impl BoxMotion {
             width: Spring::new(rect.width),
             height: Spring::new(rect.height),
             radius: Spring::new(radius),
-            distance: [0.; 5],
             held_x: None,
         }
     }
@@ -467,18 +299,11 @@ impl BoxMotion {
     }
     pub fn target_at(&mut self, rect: Rect, radius: f32, pivot: Option<Point>) {
         let center = pivot.unwrap_or_else(|| rect.midpoint());
-        for (distance, (spring, target)) in self.distance.iter_mut().zip([
-            (&mut self.x, center.x),
-            (&mut self.y, center.y),
-            (&mut self.width, rect.width),
-            (&mut self.height, rect.height),
-            (&mut self.radius, radius),
-        ]) {
-            if spring.target != target {
-                *distance = (spring.target - target).abs();
-                spring.target = target;
-            }
-        }
+        self.x.target = center.x;
+        self.y.target = center.y;
+        self.width.target = rect.width;
+        self.height.target = rect.height;
+        self.radius.target = radius;
     }
     pub fn center(self) -> Point {
         Point::new(self.x.value, self.y.value)
@@ -539,23 +364,6 @@ impl BoxMotion {
         for s in [&mut self.height, &mut self.radius] {
             s.advance_phase(s.target, dt, shape, dip);
         }
-    }
-    pub fn rewind(&mut self, r: &Rewind, expanded: bool) {
-        let [x, y, width, height] = if expanded {
-            r.card
-        } else {
-            [
-                r.anchor.for_distance(self.distance[0]),
-                r.shape.for_distance(self.distance[1]),
-                r.anchor.for_distance(self.distance[2]),
-                r.shape.for_distance(self.distance[3]),
-            ]
-        };
-        x.apply(&mut self.x);
-        y.apply(&mut self.y);
-        width.apply(&mut self.width);
-        height.apply(&mut self.height);
-        r.shape.apply(&mut self.radius, self.distance[4]);
     }
     pub fn settled(&self) -> bool {
         [&self.x, &self.y, &self.width, &self.height, &self.radius]
