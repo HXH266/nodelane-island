@@ -11,7 +11,9 @@ use gpui::{
 use gpui_component::{Disableable, WindowExt, button::ButtonVariants, input::InputState};
 use island_core::prefs::window::{Command, Snapshot};
 use island_core::prefs::{
-    ActionId, PrefsActionEvent, SettingValue, store::Action, window::ChannelEdit,
+    ActionId, PrefsActionEvent, SettingValue,
+    store::{Action, Sort},
+    window::ChannelEdit,
 };
 use std::{
     os::windows::io::BorrowedHandle,
@@ -157,7 +159,7 @@ fn store_receipt(prefs: &Preferences) {
 fn searches(rx: &mpsc::Receiver<Command>) -> Vec<(String, Option<String>)> {
     rx.try_iter()
         .filter_map(|command| match command {
-            Command::Store(Action::Discover(q, url)) => Some((q, url)),
+            Command::Store(Action::Discover(q, url, _)) => Some((q, url)),
             _ => None,
         })
         .collect()
@@ -606,7 +608,7 @@ fn plugins() {
     // 在途时再次点击商店入口，不能排队重发同一查询。
     click(&prefs, 155., 290.);
     assert!(matches!(rx.recv_timeout(Duration::from_secs(2)),
-        Ok(Command::Store(Action::Discover(q, None))) if q.is_empty()));
+        Ok(Command::Store(Action::Discover(q, None, Sort::Recent))) if q.is_empty()));
     drop(hold);
     store_receipt(&prefs);
     shot(&prefs, "plugins-default");
@@ -690,6 +692,15 @@ fn plugins() {
     assert_eq!(drive(&prefs, |p, _, _| p.market.shot), 1);
     keypress(&prefs, "left");
     assert_eq!(drive(&prefs, |p, _, _| p.market.shot), 0);
+    // 切到历史才请求；切回本次更新时方向键不应同时切换截图。
+    assert!(drive(&prefs, |p, _, _| !p.market.history
+        && p.snapshot.store.detail.as_ref().unwrap().history.is_empty()));
+    click(&prefs, 1010., 595.);
+    store_receipt(&prefs);
+    assert!(drive(&prefs, |p, _, _| p.market.history
+        && p.snapshot.store.detail.as_ref().unwrap().history.len() == 1));
+    keypress(&prefs, "left");
+    assert!(drive(&prefs, |p, _, _| !p.market.history && p.market.shot == 0));
     drive(&prefs, |p, w, cx| {
         w.resize(gpui::size(px(680.), px(480.)));
         p.colors = Colors::new(true, None);
@@ -999,6 +1010,24 @@ fn discover_open() {
         .is_some_and(|d| &*d.id == "calendar")));
     keypress(&prefs, "escape");
     assert_eq!(drive(&prefs, |p, _, _| p.scroll.offset()), offset);
+    // 从列表底部上滚 1 DIP 就能操作顶栏，改变排序后才回到第一页。
+    mouse(
+        &prefs,
+        [PlatformInput::Scroll(gpui::ScrollEvent {
+            position: point(px(500.), px(340.)),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(1.))),
+            ..Default::default()
+        })],
+    );
+    assert_eq!(
+        drive(&prefs, |p, _, _| p.scroll.offset().y),
+        offset.y + px(1.)
+    );
+    click(&prefs, 315., 80.);
+    keypress(&prefs, "down");
+    keypress(&prefs, "enter");
+    store_receipt(&prefs);
+    assert_eq!(drive(&prefs, |p, _, _| p.scroll.offset().y), px(0.));
     drive(&prefs, |_, w, _| w.resize(layout::DEFAULT));
     settle(&prefs);
     click(&prefs, 308., 102.);
@@ -1009,6 +1038,9 @@ fn discover_open() {
     type_input(&prefs, "正在播放");
     keypress(&prefs, "enter");
     store_receipt(&prefs);
+    assert!(rx.try_iter().any(|c| matches!(c,
+        Command::Store(Action::Discover(q, Some(_), Sort::Relevance)) if q == "正在播放"
+    )));
     click(&prefs, 450., 344.);
     assert!(drive(&prefs, |p, _, _| p
         .detail

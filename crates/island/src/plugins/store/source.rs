@@ -2,14 +2,19 @@ use super::release::Candidate;
 use crate::config_writer::{ConfigEdit, ConfigWriter};
 use anyhow::{Context, Result, ensure};
 use island::feed::{self, Feed};
-use island_core::prefs::store::{DEFAULT_AUTO_UPDATE, Source};
+use island_core::prefs::store::{DEFAULT_AUTO_UPDATE, Sort, Source};
 use island_script::package::{self, version};
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
-use toml::Value;
+use toml::{
+    Value,
+    value::{Datetime, Offset},
+};
 
 const INDEX: &str = "https://island.nodelane.net/v3/index.json";
 const SOURCES: &str = "plugin_sources";
@@ -134,6 +139,23 @@ struct Cached {
     published: Option<String>,
 }
 
+// 缓存里的发布时间可能带不同时区和小数位；离线排序按 UTC 比较，缺失或无效时间排末尾。
+fn published_key(value: &str) -> Option<(i64, u8, u32)> {
+    let stamp = value.parse::<Datetime>().ok()?;
+    let (date, time) = (stamp.date?, stamp.time?);
+    let offset = match stamp.offset? {
+        Offset::Z => 0,
+        Offset::Custom { minutes } => i64::from(minutes),
+    };
+    // 以三月为年首，闰日放到年末；只需相对日序，不必换算 Unix 纪元。
+    let year = i64::from(date.year) - i64::from(date.month <= 2);
+    let month = (i64::from(date.month) + 9) % 12;
+    let leaps = year.div_euclid(4) - year.div_euclid(100) + year.div_euclid(400);
+    let days = year * 365 + leaps + (153 * month + 2) / 5 + i64::from(date.day);
+    let minutes = (days * 24 + i64::from(time.hour)) * 60 + i64::from(time.minute) - offset;
+    Some((minutes, time.second, time.nanosecond))
+}
+
 impl Origin {
     pub fn new(cache: &Path, source: &Source) -> Self {
         let mut origin = Self {
@@ -184,16 +206,19 @@ impl Origin {
         Ok(self.feed.as_ref().expect("已连接插件源"))
     }
 
-    pub fn discover(&mut self, source: &Source, query: &str, keep: impl Fn() -> bool) {
+    pub fn discover(&mut self, source: &Source, query: &str, sort: Sort, keep: impl Fn() -> bool) {
         let skip = self.search.skip;
         let q = if query.is_empty() { "island" } else { query };
-        let page = match self.connect(source).and_then(|f| f.search(q, skip, PAGE)) {
+        let page = match self
+            .connect(source)
+            .and_then(|f| f.search(q, skip, PAGE, sort))
+        {
             Ok(page) => page,
             Err(e) => {
                 self.search.error = Some(format!("搜索「{}」失败：{e:#}", source.name));
                 // 首页失败显示缓存；翻页失败保留原列表和页码，仍可重试。
                 if skip == 0 {
-                    self.cached_search(&query.to_lowercase());
+                    self.cached_search(&query.to_lowercase(), sort);
                 }
                 return;
             }
@@ -218,7 +243,7 @@ impl Origin {
         }
     }
 
-    fn cached_search(&mut self, query: &str) {
+    fn cached_search(&mut self, query: &str, sort: Sort) {
         for (id, candidates) in &self.items {
             let Some(c) = candidates.first() else {
                 continue;
@@ -233,6 +258,21 @@ impl Origin {
                 self.search.visible.insert(id.clone());
                 self.search.page.push(id.clone());
             }
+        }
+        // 缓存按 ID 遍历；离线没有相关度分数，沿用原有顺序。
+        match sort {
+            Sort::Recent => self.search.page.sort_by_cached_key(|id| {
+                let candidate = self.items[id]
+                    .iter()
+                    .find(|c| c.incompatible.is_none())
+                    .unwrap_or(&self.items[id][0]);
+                Reverse(candidate.published.as_deref().and_then(published_key))
+            }),
+            Sort::Downloads => self
+                .search
+                .page
+                .sort_by_key(|id| Reverse(self.items[id][0].downloads)),
+            Sort::Name | Sort::Relevance => {}
         }
     }
 
@@ -408,6 +448,13 @@ impl Origin {
     }
 }
 
+// 候选和历史更新都要核对签名正文与注册页请求的身份。
+pub(super) fn verified(xml: &[u8], id: &str, version: &str) -> Option<package::Verified> {
+    package::verify_manifest(xml)
+        .ok()
+        .filter(|p| p.release.id == id && p.release.version == version)
+}
+
 fn candidates(
     feed: &Feed,
     source: &Source,
@@ -426,11 +473,13 @@ fn candidates(
                     .into_iter()
                     .filter_map(|r| Some((version(&r.version).ok()?, r))),
             );
-            listed.sort_unstable_by_key(|v| v.0);
+            listed.sort_unstable_by_key(|v| Reverse(v.0));
+            listed.dedup_by_key(|v| v.0);
             Vec::<Candidate>::new()
         }));
-        versions.push(listed);
+        versions.push(Arc::<[_]>::from(listed));
     }
+    let mut remaining: Vec<_> = versions.iter().map(|v| v.iter()).collect();
     // 每轮每个 ID 最多查一个版本；只有验签不通过或不兼容才回退，避免预取全部历史清单。
     loop {
         ensure!(keep(), "检查已中断");
@@ -439,7 +488,7 @@ fn candidates(
             let Ok(found) = result else { continue };
             let (id, downloads) = &batch[i];
             while found.last().is_none_or(|c| c.incompatible.is_some()) {
-                let Some((_, release)) = versions[i].pop() else {
+                let Some((_, release)) = remaining[i].next() else {
                     break;
                 };
                 // NuShelf 版本不可覆盖，只有注册页仍列出的版本才可复用验签结果。
@@ -454,7 +503,8 @@ fn candidates(
                 };
                 found.push(Candidate {
                     downloads: *downloads,
-                    published: release.published,
+                    published: release.published.clone(),
+                    versions: versions[i].clone(),
                     ..c.clone()
                 });
             }
@@ -465,21 +515,18 @@ fn candidates(
         let requests = pending
             .iter()
             .map(|(i, r)| (batch[*i].0.as_str(), r.version.as_str()));
-        let manifests = feed.manifests_batch(requests)?;
+        let manifests = feed.manifests_batch(requests, None)?;
         for ((i, release), xml) in pending.into_iter().zip(manifests) {
             let (id, downloads) = &batch[i];
             let candidate = xml.and_then(|xml| {
-                let Ok(p) = package::verify_manifest(&xml) else {
-                    return Ok(None);
-                };
-                if p.release.id != *id || p.release.version != release.version {
-                    return Ok(None);
-                }
-                Candidate::new(p, source.clone(), *downloads).map(Some)
+                verified(&xml, id, &release.version)
+                    .map(|p| Candidate::new(p, source.clone(), *downloads))
+                    .transpose()
             });
             match candidate {
                 Ok(Some(mut c)) => {
-                    c.published = release.published;
+                    c.published = release.published.clone();
+                    c.versions = versions[i].clone();
                     results[i].as_mut().expect("已读取注册页").push(c);
                 }
                 Ok(None) => {}

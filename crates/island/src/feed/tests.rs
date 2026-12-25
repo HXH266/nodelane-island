@@ -1,4 +1,4 @@
-use crate::feed::{Feed, Portal, normalize, screenshot};
+use crate::feed::{Feed, Portal, Sort, normalize, screenshot};
 use anyhow::Result;
 use std::{io::Read, net::TcpListener, sync::mpsc, thread, time::Duration};
 #[path = "test_server.rs"]
@@ -173,7 +173,7 @@ fn root_and_named_feeds_use_the_same_scoped_protocol() -> Result<()> {
         });
         let feed = Feed::connect(&format!("{origin}{prefix}/v3/index.json"))?;
         feed.publish(b"PK\0\xff", "publisher")?;
-        let page = feed.clone().search("岛 +&", 1, 2)?;
+        let page = feed.clone().search("岛 +&", 1, 2, Sort::Name)?;
         assert_eq!(page.total, 5);
         assert_eq!(page.items.len(), 2);
         let hit = &page.items[0];
@@ -202,7 +202,10 @@ fn root_and_named_feeds_use_the_same_scoped_protocol() -> Result<()> {
         for (method, path) in [
             ("GET", "/v3/index.json"),
             ("PUT", "/api/v2/package"),
-            ("GET", "/v3/search?q=%E5%B2%9B%20%2B%26&skip=1&take=2"),
+            (
+                "GET",
+                "/v3/search?q=%E5%B2%9B%20%2B%26&skip=1&take=2&sort=name",
+            ),
             ("GET", "/v3/registration/timer/index.json"),
             ("GET", "/v3/registration/missing/index.json"),
             ("GET", "/v3/flatcontainer/timer/1.2.0/timer.nuspec"),
@@ -338,7 +341,7 @@ fn rejects_oversized_truncated_and_redirected_responses() -> Result<()> {
         ]
         });
     let feed = Feed::connect(&origin)?;
-    assert!(feed.search("island", 0, 0).is_err());
+    assert!(feed.search("island", 0, 0, Sort::Relevance).is_err());
     assert!(feed.download("timer", "1.0.0").is_err());
     assert!(feed.manifest("timer", "1.0.0").is_err());
     assert!(feed.download("timer", "1.0.0").is_err());

@@ -106,6 +106,11 @@ fn directory_metadata_assets_and_native_modules_round_trip() {
     fs::remove_file(dir.join("backup.bin")).unwrap();
     fs::create_dir(&sidecar).unwrap();
     fs::write(sidecar.join("README.md"), "# 简介\r\n").unwrap();
+    fs::write(
+        sidecar.join("release-notes.md"),
+        "\u{feff}- A & B\n- 修复 <列表>\r\n",
+    )
+    .unwrap();
     fs::write(sidecar.join("icon.png"), png(5)).unwrap();
     fs::write(
         sidecar.join("screenshots.json"),
@@ -137,6 +142,7 @@ fn directory_metadata_assets_and_native_modules_round_trip() {
     );
     assert!(xml.contains("<icon>store/icon.png</icon>"));
     assert!(xml.contains("<readme>store/README.md</readme>"));
+    assert!(xml.contains("<releaseNotes>- A &amp; B\n- 修复 &lt;列表&gt;</releaseNotes>"));
     let v = verify_package(&bytes).unwrap();
     assert_eq!(v, verify_manifest(xml.as_bytes()).unwrap());
     let r = &v.release;
@@ -149,6 +155,10 @@ fn directory_metadata_assets_and_native_modules_round_trip() {
     assert_eq!(r.icon.as_deref(), Some("Timer"));
     assert_eq!(r.min_host.as_deref(), Some("0.1.0"));
     assert_eq!(r.sha256, sha256(&member(&bytes, PLUGIN)));
+    assert_eq!(
+        r.store.release_notes.as_deref(),
+        Some("- A & B\n- 修复 <列表>")
+    );
     assert_eq!(r.store.screenshots[0].url, calls[0]);
     assert_eq!(r.store.screenshots[0].alt, "第一张");
     assert_eq!(r.store.screenshots[1].sha256, sha256(&png(2)));
@@ -469,6 +479,7 @@ fn valid_signature_alone_does_not_authorize_invalid_claims_or_different_header()
         ("min_host", json!("1.0")),
         ("size", json!(u64::MAX)),
         ("sha256", json!("abc")),
+        ("store", json!({"release_notes":"x".repeat(16 * 1024 + 1)})),
         (
             "store",
             json!({"icon":{"path":"../icon.png","size":1,"sha256":sha256(&[0])}}),

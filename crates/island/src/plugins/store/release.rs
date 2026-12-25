@@ -1,5 +1,6 @@
 //! 所有入口共享同一份已验签发行信息。源提供取包位置、下载量和发布时间。
 use anyhow::{Result, ensure};
+use island::feed;
 use island_core::prefs::store::{Item, Source, Status};
 use island_script::{
     managed::{self, Mode, Record},
@@ -13,6 +14,8 @@ pub(super) struct Candidate {
     pub source: Source,
     pub downloads: Option<u64>,
     pub published: Option<String>,
+    /// 同源候选共用本轮注册页的版本索引，不随验签缓存落盘。
+    pub versions: Arc<[([u32; 3], feed::Release)]>,
     pub number: [u32; 3],
     pub incompatible: Option<String>,
     pub ticket: String,
@@ -29,6 +32,7 @@ impl Candidate {
             source,
             downloads,
             published: None,
+            versions: Arc::default(),
             ticket,
         })
     }
@@ -90,6 +94,11 @@ impl Candidate {
 
     pub fn can_update(&self, installed: &str) -> bool {
         self.incompatible.is_none() && version(installed).is_ok_and(|n| n < self.number)
+    }
+
+    pub fn older(&self) -> &[([u32; 3], feed::Release)] {
+        // 回退到兼容版时，更高的版本也不能当成该版的历史。
+        &self.versions[self.versions.partition_point(|(n, _)| *n >= self.number)..]
     }
 
     pub fn item(&self, record: Option<&Record>) -> Item {

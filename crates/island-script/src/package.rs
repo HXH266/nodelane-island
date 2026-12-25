@@ -114,6 +114,8 @@ pub struct Release {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Store {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_notes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<Asset>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub readme: Option<Asset>,

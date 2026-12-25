@@ -185,6 +185,9 @@ pub(super) fn add(files: &mut Files, release: Release, seed: &[u8; 32]) -> Resul
     if let Some(readme) = &r.store.readme {
         optional += &format!("<readme>{}</readme>", readme.path);
     }
+    if let Some(notes) = &r.store.release_notes {
+        optional += &format!("<releaseNotes>{}</releaseNotes>", escape(notes));
+    }
     let xml = format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <?island-release {token}?>

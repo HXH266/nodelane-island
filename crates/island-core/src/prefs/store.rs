@@ -23,6 +23,23 @@ pub enum Status {
     Busy,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sort {
+    #[default]
+    Recent,
+    Relevance,
+    Downloads,
+    Name,
+}
+
+#[derive(Clone)]
+pub struct HistoryEntry {
+    pub version: String,
+    pub published: Option<String>,
+    /// 旧版本可能从未填写说明，与下载或验签失败分开显示。
+    pub notes: Result<Option<String>, ()>,
+}
+
 /// 宿主只交付已验签的展示资源；离线候选没有 URL，本地导入只携带包内图标。
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct StoreImage {
@@ -83,6 +100,10 @@ pub struct Item {
     pub error: Option<String>,
     pub screenshots: Vec<Screenshot>,
     pub readme: Option<String>,
+    /// 只在详情中传递，关闭后释放已读取的历史。
+    pub release_notes: Option<String>,
+    pub history: Vec<HistoryEntry>,
+    pub more_history: bool,
     /// 安装时回传，避免用户看到的包被后到的刷新结果替换。
     pub ticket: String,
 }
@@ -145,7 +166,7 @@ impl Default for Catalog {
 #[derive(Clone)]
 pub enum Action {
     /// 搜索词与提交时的来源一起传递，避免排队期间单源筛选失效后扩大查询范围。
-    Discover(String, Option<String>),
+    Discover(String, Option<String>, Sort),
     More,
     Refresh,
     RefreshAll,
@@ -157,6 +178,7 @@ pub enum Action {
     EnableSource(String, bool),
     RemoveSource(String),
     Detail(String),
+    History(String),
     Choose {
         id: String,
         url: String,

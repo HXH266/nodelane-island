@@ -18,6 +18,7 @@ impl Panel {
             .flex_shrink_0()
             .child(self.store_summary(item))
             .children(self.store_gallery(item, cx))
+            .children(self.store_notes(item, cx))
             .when_some(item.readme.as_deref().and_then(present), |el, text| {
                 el.child(ui::section("介绍", introduction(c, text)))
             });
@@ -95,6 +96,73 @@ impl Panel {
             body,
             footer: Some(footer),
         }
+    }
+
+    fn store_notes(&self, item: &Item, cx: &Context<Self>) -> Option<Div> {
+        let c = self.colors;
+        let current = item.release_notes.as_deref();
+        if !item.more_history && item.history.is_empty() {
+            return current.map(|text| section("本次更新", introduction(c, text)));
+        }
+        let tabs = selector(
+            key(("release-notes", &item.ticket)),
+            vec!["本次更新".into(), "历史更新".into()],
+            usize::from(self.market.history),
+            cx.processor(|p, index: usize, _, cx| {
+                p.market.history = index == 1;
+                if p.market.history
+                    && let Some(item) = &p.snapshot.store.detail
+                    && item.history.is_empty()
+                {
+                    p.send(Command::Store(Action::History(item.ticket.clone())), cx);
+                }
+                cx.notify();
+            }),
+        );
+        let mut notes = column().flex_shrink_0().gap(space::MD).child(
+            row()
+                .justify_between()
+                .child(heading("更新日志"))
+                .child(div().w(control::COMBO).child(tabs)),
+        );
+        let missing = || caption(c, "此版本未提供更新说明");
+        if !self.market.history {
+            return Some(notes.child(current.map_or_else(missing, |text| introduction(c, text))));
+        }
+        for entry in &item.history {
+            let version = div()
+                .font_weight(typography::EMPHASIS)
+                .child(entry.version.clone());
+            let title = row()
+                .justify_between()
+                .child(version)
+                .when_some(plugin_updated(entry.published.as_deref()), |r, date| {
+                    r.child(caption(c, date))
+                });
+            let body = match &entry.notes {
+                Ok(Some(text)) => introduction(c, text),
+                Ok(None) => missing(),
+                Err(()) => caption(c, "无法读取或验证此版本的更新说明").text_color(c.danger),
+            };
+            notes = notes.child(column().gap(space::XS).child(title).child(body));
+        }
+        if matches!(self.store_request, Some((_, Action::History(_)))) {
+            notes = notes.child(
+                LiveRegion::new("loading-history", "正在读取历史更新…").text_color(c.secondary),
+            );
+        } else if item.more_history {
+            let load = Command::Store(Action::History(item.ticket.clone()));
+            let label = if item.history.is_empty() {
+                "加载历史更新"
+            } else {
+                "加载更多"
+            };
+            notes = notes.child(
+                self.action("more-history", label, load, cx)
+                    .disabled(self.store_busy()),
+            );
+        }
+        Some(notes)
     }
 
     fn store_summary(&self, item: &Item) -> Div {

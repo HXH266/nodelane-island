@@ -11,7 +11,7 @@ use gpui_component::{
 };
 use island_core::prefs::{
     PluginHealth,
-    store::{Action, Item, Source, Status},
+    store::{Action, Item, Sort, Source, Status},
     window::Plugin,
 };
 use std::sync::Arc;
@@ -19,6 +19,12 @@ use std::sync::Arc;
 pub(super) const INSTALLED: usize = 0;
 const DISCOVER: usize = 1;
 const UPDATES: usize = 2;
+const SORTS: [(Sort, &str); 4] = [
+    (Sort::Recent, "最近更新"),
+    (Sort::Relevance, "默认"),
+    (Sort::Downloads, "下载量"),
+    (Sort::Name, "名称"),
+];
 
 // 来源名称允许重复，筛选与冲突选择都必须能区分实际下载地址。
 pub(super) fn source_name(source: &Source, all: &[Source]) -> SharedString {
@@ -45,11 +51,16 @@ pub(super) struct Market {
     pub query: String,
     queued: Option<String>,
     category: usize,
+    sort: Sort,
+    last_scroll: Pixels,
+    bar_start: Pixels,
+    pinned: bool,
     // 上次自动翻页时的（分类、卡片数）。没有进展时不重复请求。
     last_auto: Option<(usize, usize)>,
     layer: Option<(Layer, DrawerState)>,
     pub sources: Sources,
     pub shot: usize,
+    pub history: bool,
 }
 
 impl Market {
@@ -89,10 +100,15 @@ impl Market {
             // 从设置或诊断直达后，等真正返回发现列表再发起首次查询。
             queued: Some(String::new()),
             category: 0,
+            sort: Sort::default(),
+            last_scroll: Pixels::ZERO,
+            bar_start: Pixels::ZERO,
+            pinned: false,
             last_auto: None,
             layer: None,
             sources: Sources::default(),
             shot: 0,
+            history: false,
         }
     }
 
@@ -100,8 +116,10 @@ impl Market {
         self.layer.is_some()
     }
 
-    pub fn searched(&mut self, query: &str) {
-        self.query = query.trim().to_lowercase();
+    pub fn searched(&mut self, query: &str, sort: Sort) {
+        // 搜索词和排序一起确认，配置同步失败时仍沿用上一页的查询。
+        self.query = query.trim().to_owned();
+        self.sort = sort;
         self.last_auto = None;
     }
 
@@ -213,7 +231,7 @@ impl Panel {
     fn discover(&mut self, query: String, cx: &mut Context<Self>) {
         // 上一轮查询未结束时，只保留最后一次明确提交的搜索。
         let pending =
-            matches!(&self.store_request, Some((_, Action::Discover(q, _))) if q == &query);
+            matches!(&self.store_request, Some((_, Action::Discover(q, ..))) if q == &query);
         self.market.queued = (!pending).then_some(query);
         self.run_search(cx);
     }
@@ -225,10 +243,14 @@ impl Panel {
             && self.market.tab == DISCOVER
             && let Some(query) = self.market.queued.take()
         {
-            self.scroll.set_offset(Default::default());
-            let filter = self.snapshot.store.filter.clone();
-            self.send(Command::Store(Action::Discover(query, filter)), cx);
+            self.search_store(query, self.market.sort, cx);
         }
+    }
+
+    fn search_store(&mut self, query: String, sort: Sort, cx: &mut Context<Self>) {
+        self.scroll.set_offset(Default::default());
+        let filter = self.snapshot.store.filter.clone();
+        self.send(Command::Store(Action::Discover(query, filter, sort)), cx);
     }
 
     fn browse(&mut self, tab: usize, cx: &mut Context<Self>) {
@@ -245,6 +267,7 @@ impl Panel {
         if self.post(Command::Store(action), cx).is_some() {
             self.market.layer = Some((Layer::Store, DrawerState::open(w, cx)));
             self.market.shot = 0;
+            self.market.history = false;
         }
     }
 
@@ -412,7 +435,7 @@ impl Panel {
         let failed = catalog.error.is_some() || !catalog.search_errors.is_empty();
         let (label, refresh) = if tab == DISCOVER {
             let label = if failed { "重试" } else { "刷新" };
-            let search = Action::Discover(query.clone(), catalog.filter.clone());
+            let search = Action::Discover(query.clone(), catalog.filter.clone(), self.market.sort);
             (label, Command::Store(search))
         } else {
             let check = if tab == INSTALLED {
@@ -507,7 +530,26 @@ impl Panel {
                 },
             );
             if tab == DISCOVER {
-                filters = filters.child(source).child(search);
+                let selected = match self.store_request {
+                    Some((_, Action::Discover(_, _, sort))) => sort,
+                    _ => self.market.sort,
+                };
+                let sort = combo(
+                    key("store-sort"),
+                    "插件排序",
+                    SORTS.iter().map(|&(_, label)| label.into()).collect(),
+                    SORTS
+                        .iter()
+                        .position(|&(s, _)| s == selected)
+                        .expect("商店排序选项"),
+                    refreshing || composing,
+                    cx.processor(|p, index: usize, _, cx| {
+                        // 排序只重查已提交的词，不能把尚未按回车的草稿发给源。
+                        p.search_store(p.market.query.clone(), SORTS[index].0, cx);
+                    }),
+                )
+                .w(layout::PLUGIN_TAB);
+                filters = filters.child(row().child(source).child(sort)).child(search);
             } else if compact {
                 filters = filters
                     .flex_wrap()
@@ -518,8 +560,8 @@ impl Panel {
         } else {
             filters = filters.child(search);
         }
+        let submitted = tab == DISCOVER && self.market.query == query.trim();
         let query = query.trim().to_lowercase();
-        let submitted = tab == DISCOVER && self.market.query == query;
         let contains = |text: &str| text.to_lowercase().contains(&query);
         let matches = |id: &str, name: &str, author: Option<&str>, description: Option<&str>| {
             query.is_empty()
@@ -627,7 +669,8 @@ impl Panel {
                 );
             filters = column().gap(space::MD).child(filters).child(tags);
         }
-        let mut body = column().gap(space::SECTION).child(header).child(filters);
+        let bar = column().gap(space::SECTION).child(header).child(filters);
+        let mut body = column().gap(space::SECTION);
         if !self.market.open()
             && let Some(e) = &catalog.error
         {
@@ -686,7 +729,50 @@ impl Panel {
         if more {
             body = body.child(self.discover_footer(shown, cx));
         }
-        body
+        let page = column().gap(space::SECTION);
+        if tab != DISCOVER {
+            return page.child(bar).child(body);
+        }
+        // 跟随实际滚动方向（含拖动滚动条），停下时保持状态，不靠定时器或复制控件。
+        let y = self.scroll.offset().y;
+        if y != self.market.last_scroll {
+            self.market.pinned = y > self.market.last_scroll && y < Pixels::ZERO;
+        }
+        let lift = if self.market.pinned {
+            -y - self.market.bar_start + space::INSET
+        } else {
+            Pixels::ZERO
+        };
+        let bar = div()
+            .on_prepaint(cx.processor(|p, bounds: Bounds<Pixels>, _, _| {
+                // 预绘制时 GPUI 已裁掉越界滚动量；原位需包含顶栏前方高度可变的页面提示。
+                p.market.last_scroll = p.scroll.offset().y;
+                p.market.bar_start = bounds.top() - p.scroll.bounds().top() - p.market.last_scroll;
+            }))
+            .child(bar.when(lift > Pixels::ZERO, |b| {
+                b.relative()
+                    .top(lift)
+                    .my(-space::INSET)
+                    .pt(space::INSET)
+                    .pb(space::INSET - stroke::LINE)
+                    .border_b(stroke::LINE)
+                    .border_color(c.line)
+                    .bg(c.bg)
+            }));
+        // 只裁掉顶栏覆盖的区域，不移动卡片或改变 Tab 顺序、滚动范围和图片可见性判断。
+        let clip = (lift + space::INSET - space::SECTION).max(Pixels::ZERO);
+        let results = div()
+            .mt(clip)
+            .overflow_hidden()
+            .child(body.mt(-clip))
+            .on_action(cx.listener(|p, _: &Reveal, _, cx| {
+                // 键盘定位卡片时让出顶栏，避免焦点落在覆盖区。
+                p.market.pinned = false;
+                p.market.last_scroll = Pixels::ZERO;
+                cx.notify();
+                cx.propagate();
+            }));
+        page.child(bar).child(results)
     }
 
     fn discover_footer(&self, shown: usize, cx: &Context<Self>) -> Div {

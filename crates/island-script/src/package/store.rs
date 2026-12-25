@@ -12,6 +12,8 @@ use std::{
 use url::{Host, Url};
 
 const MAX_SCREENSHOTS: usize = 16;
+// 更新说明同时写入签名正文和 XML，给同一清单中的截图等资料留出空间。
+const MAX_NOTES: usize = 16 * 1024;
 
 fn screenshot(url: &str, alt: &str) -> Result<(), Error> {
     if alt.trim().is_empty() || alt.chars().any(char::is_control) {
@@ -77,6 +79,11 @@ fn image(bytes: &[u8], icon: bool) -> Result<(), Error> {
 
 impl Store {
     pub(super) fn validate(&self) -> Result<(), Error> {
+        if let Some(notes) = &self.release_notes
+            && notes.len() > MAX_NOTES
+        {
+            return Err(Error::Invalid("更新说明超过 16 KiB"));
+        }
         for (path, asset) in [(ICON, &self.icon), (README, &self.readme)] {
             if let Some(asset) = asset {
                 if asset.path != path {
@@ -132,6 +139,10 @@ pub(super) fn collect(
         Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(store),
         result => result?,
     };
+    if let Some(bytes) = optional(&dir.join("release-notes.md"), MAX_NOTES as u64)? {
+        let notes = text(&bytes)?.trim_start_matches('\u{feff}').trim();
+        store.release_notes = (!notes.is_empty()).then(|| notes.into());
+    }
     for (path, slot) in [(ICON, &mut store.icon), (README, &mut store.readme)] {
         let file = dir.join(path.trim_start_matches("store/"));
         if let Some(bytes) = optional(&file, MIB)? {

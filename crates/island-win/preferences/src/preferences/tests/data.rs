@@ -9,7 +9,7 @@ use island_core::{
         ActionId, ChannelMeta, Number, NumericConstraints, PluginHealth, PluginIcon, PrefsInput,
         PrefsNode, PrefsPage, PrefsTextStyle, PrefsTone, PreviewResponse, SettingSpec, SettingType,
         SettingValue, SettingsSchema, Subpage, Subview, SummaryMetric,
-        store::{Action, Item, Screenshot, Source, Status, StoreImage},
+        store::{Action, HistoryEntry, Item, Screenshot, Source, Status, StoreImage},
         window::{
             Activity, AppUpdate, ChannelEdit, Installer, MonitorInfo, Plugin, Session, Shortcut,
             UpdateStage,
@@ -471,6 +471,17 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
             let store = Arc::make_mut(&mut s.store);
             store.detail = store.items.iter().find(|i| i.id == *id).cloned();
         }
+        Command::Store(Action::History(ticket)) => {
+            let item = Arc::make_mut(&mut s.store).detail.as_mut().unwrap();
+            assert_eq!(&item.ticket, ticket);
+            assert!(item.history.is_empty());
+            item.history.push(HistoryEntry {
+                version: "1.1.0".into(),
+                published: None,
+                notes: Ok(Some("支持暂停计时".into())),
+            });
+            item.more_history = false;
+        }
         Command::Store(Action::Import(path)) => {
             let store = Arc::make_mut(&mut s.store);
             let mut item = store.items.last().unwrap().clone();
@@ -534,7 +545,7 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
                 item.status = Status::Install;
             }
         }
-        Command::Store(Action::Discover(query, _)) if !query.is_empty() => {
+        Command::Store(Action::Discover(query, ..)) if !query.is_empty() => {
             Arc::make_mut(&mut s.store)
                 .items
                 .retain(|i| i.name.contains(query) || i.tags.iter().any(|t| t.contains(query)));
@@ -761,7 +772,7 @@ pub fn catalog() -> Snapshot {
             downloads: Some(count),
             published: Some(
                 (jiff::Timestamp::now()
-                    - jiff::SignedDuration::from_hours([3, 48, 240, 0, 23, 72][i]))
+                    - jiff::SignedDuration::from_hours([0, 3, 23, 48, 72, 240][i]))
                 .to_string(),
             ),
             size: 254_112 * (i as u64 + 1),
@@ -876,6 +887,9 @@ pub fn catalog() -> Snapshot {
         .map(String::from)
         .to_vec();
     timer.readme = Some("在停靠区查看剩余时间。展开后可以暂停、继续或追加时间。".into());
+    timer.release_notes =
+        Some("• 支持快速追加 5 分钟\n• 修复暂停后剩余时间显示不准确的问题".into());
+    timer.more_history = true;
     let mut pixels = crate::native::PreviewRenderer::new()
         .unwrap()
         .pixels(&sample(), Presentation::Expanded, None, 2., 172.)

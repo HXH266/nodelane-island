@@ -7,7 +7,7 @@ use island_core::{
     clock::ProgressBinding,
     prefs::{
         store::Action as StoreAction,
-        store::{Catalog, Item, Screenshot, Source, Status, StoreImage},
+        store::{Catalog, HistoryEntry, Item, Screenshot, Sort, Source, Status, StoreImage},
         window::*,
         *,
     },
@@ -335,6 +335,8 @@ variants!(
 );
 
 record!(Source, name, url, enabled);
+variants!(Sort, Recent, Relevance, Downloads, Name);
+record!(HistoryEntry, version, published, notes);
 variants!(
     Status,
     Install,
@@ -369,6 +371,9 @@ record!(
     error,
     screenshots,
     readme,
+    release_notes,
+    history,
+    more_history,
     ticket
 );
 record!(
@@ -394,7 +399,7 @@ record!(
 );
 variants!(
     StoreAction,
-    Discover(query, filter),
+    Discover(query, filter, sort),
     More,
     Refresh,
     RefreshAll,
@@ -403,6 +408,7 @@ variants!(
     EnableSource(url, enabled),
     RemoveSource(url),
     Detail(id),
+    History(ticket),
     Choose { id, url },
     CloseDetail,
     Import(path),

@@ -10,7 +10,8 @@ use anyhow::{Context, Result, ensure};
 use island::feed::{self, Feed};
 use island_core::{
     prefs::store::{
-        Action, Catalog, DEFAULT_AUTO_UPDATE, Item, Screenshot, Source, Status, StoreImage,
+        Action, Catalog, DEFAULT_AUTO_UPDATE, HistoryEntry, Item, Screenshot, Sort, Source, Status,
+        StoreImage,
     },
     stage::Input,
 };
@@ -77,6 +78,7 @@ enum Check {
 struct Published {
     catalog: Arc<Catalog>,
     queued: usize,
+    history: Arc<island_http::Cancellation>,
     // 首帧回执可能晚于下一次刷新，只能记下启动提醒实际对应的版本。
     notice: Option<(PathBuf, String)>,
 }
@@ -245,6 +247,9 @@ impl Service {
             // 偏好服务确认的是转交序号。直到对应命令被消费，较早的快照都必须仍标为忙碌。
             published.queued += 1;
             Arc::make_mut(&mut published.catalog).busy = true;
+        } else {
+            // 关闭详情排在网络请求之后，入队即唤醒连接池，消费关闭命令时再换代。
+            published.history.cancel();
         }
         Ok(())
     }
@@ -275,6 +280,7 @@ impl Service {
 impl Drop for Service {
     fn drop(&mut self) {
         self.shared.stopping.store(true, Ordering::Release);
+        self.shared.lock().history.cancel();
         let _ = self.tx.try_send(Request::Stop);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -327,6 +333,7 @@ struct State {
     origins: BTreeMap<String, Origin>,
     records: BTreeMap<String, Record>,
     query: String,
+    sort: Sort,
     discovery_order: Vec<String>,
     filter: Option<String>,
     detail: Option<Detail>,
@@ -361,6 +368,7 @@ impl State {
             origins: BTreeMap::new(),
             records: BTreeMap::new(),
             query: String::new(),
+            sort: Sort::default(),
             discovery_order: vec![],
             filter: None,
             detail: None,
@@ -759,10 +767,11 @@ impl State {
                 }
             }
             let query = &self.query;
+            let sort = self.sort;
             each_source(&mut self.origins, &sources, |source, origin| {
                 let keep = || !shared.stopping.load(Ordering::Acquire);
                 if (!more || origin.search.more) && keep() {
-                    origin.discover(source, query, keep);
+                    origin.discover(source, query, sort, keep);
                 }
             });
             return false;
@@ -1007,6 +1016,8 @@ impl State {
             .and_then(|o| o.feed.as_ref());
         item.readme = assets::readme(&candidate, feed, local.as_deref());
         let store = &candidate.package.release.store;
+        item.release_notes = assets::release_notes(store);
+        item.more_history = item.status != Status::Conflict && !candidate.older().is_empty();
         // 从安装记录恢复详情时没有在线候选，仍可按摘要读取缓存。
         if item.image.is_none() {
             item.image = assets::icon(&candidate, None, local.as_deref());
@@ -1032,6 +1043,48 @@ impl State {
             local,
             item,
         });
+    }
+
+    fn history(&mut self, ticket: &str) -> Result<()> {
+        let Some(detail) = self
+            .detail
+            .as_mut()
+            .filter(|d| d.item.ticket == ticket && d.item.more_history)
+        else {
+            return Ok(());
+        };
+        let feed = self
+            .origins
+            .get(&detail.selected.source.url)
+            .and_then(|o| o.feed.as_ref())
+            .context("插件源离线，请刷新")?;
+        let item = &mut detail.item;
+        let remaining = &detail.selected.older()[item.history.len()..];
+        let page = &remaining[..remaining.len().min(5)];
+        let cancel = self.shared.lock().history.clone();
+        let manifests = feed.manifests_batch(
+            page.iter()
+                .map(|(_, v)| (item.id.as_str(), v.version.as_str())),
+            Some(&cancel),
+        );
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        // 旧清单仅用于展示，不参与选版或授予安装资格。
+        for ((_, release), xml) in page.iter().zip(manifests?) {
+            let notes = xml
+                .ok()
+                .and_then(|bytes| source::verified(&bytes, &item.id, &release.version))
+                .map(|p| assets::release_notes(&p.release.store))
+                .ok_or(());
+            item.history.push(HistoryEntry {
+                version: release.version.clone(),
+                published: release.published.clone(),
+                notes,
+            });
+        }
+        item.more_history = remaining.len() > page.len();
+        Ok(())
     }
 
     fn handle(&mut self, action: Action) -> Result<()> {
@@ -1076,10 +1129,11 @@ impl State {
                     .enabled = enabled;
                 Ok(())
             })?,
-            Action::Discover(query, filter) => {
+            Action::Discover(query, filter, sort) => {
                 self.sync()?;
                 ensure!(filter == self.filter, "插件源已变化，请重新搜索");
                 self.query = query.trim().to_owned();
+                self.sort = sort;
                 self.check(Check::Discover { more: false });
             }
             Action::Refresh | Action::RefreshAll => {
@@ -1102,8 +1156,12 @@ impl State {
                 self.check(Check::Discover { more: true });
             }
             Action::Detail(id) => self.details(id, None)?,
+            Action::History(ticket) => self.history(&ticket)?,
             Action::Choose { id, url } => self.details(id, Some(url))?,
-            Action::CloseDetail => self.detail = None,
+            Action::CloseDetail => {
+                self.detail = None;
+                self.shared.lock().history = Arc::default();
+            }
             Action::Import(path) => {
                 self.detail = None;
                 let bytes = island_script::package::read_file(&path)?;

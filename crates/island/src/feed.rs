@@ -7,6 +7,7 @@ mod tests;
 mod transport;
 
 use anyhow::{Result, bail, ensure};
+use island_core::prefs::store::Sort;
 use serde::{Deserialize, de::DeserializeOwned};
 use url::Position;
 
@@ -175,13 +176,20 @@ impl Feed {
         })
     }
 
-    pub fn search(&self, query: &str, skip: usize, take: usize) -> Result<Page> {
+    pub fn search(&self, query: &str, skip: usize, take: usize, sort: Sort) -> Result<Page> {
         ensure!(
             query.len() <= 256 && skip <= 100_000 && take <= 100,
             "超出 NuShelf 搜索参数限制"
         );
+        // 必须先在源内排序再分页；NuShelf 的 name 按包 ID 排列。
+        let sort = match sort {
+            Sort::Recent => "recent",
+            Sort::Relevance => "relevance",
+            Sort::Downloads => "downloads",
+            Sort::Name => "name",
+        };
         let url = format!(
-            "{}{SEARCH}?q={}&skip={skip}&take={take}",
+            "{}{SEARCH}?q={}&skip={skip}&take={take}&sort={sort}",
             self.base,
             query_value(query)
         );
@@ -206,7 +214,7 @@ impl Feed {
             let url = format!("{}{REGISTRATION}/{id}/index.json", self.base);
             Ok(self.network.prepare(&url, JSON_LIMIT)?)
         });
-        Ok(island_http::batch(requests)?
+        Ok(island_http::batch(requests, None)?
             .into_iter()
             .map(|response| response.and_then(Self::releases)))
     }
@@ -237,7 +245,7 @@ impl Feed {
     }
 
     pub fn manifest(&self, id: &str, version: &str) -> Result<Vec<u8>> {
-        self.manifests_batch([(id, version)])?
+        self.manifests_batch([(id, version)], None)?
             .pop()
             .expect("单份清单")
     }
@@ -245,13 +253,14 @@ impl Feed {
     pub fn manifests_batch<'a>(
         &self,
         releases: impl IntoIterator<Item = (&'a str, &'a str)>,
+        cancel: Option<&island_http::Cancellation>,
     ) -> Result<Vec<Result<Vec<u8>>>> {
         let requests = releases.into_iter().map(|(id, version)| -> Result<_> {
             let (id, version) = (segment(id)?, segment(version)?);
             let url = format!("{}{FLAT}/{id}/{version}/{id}.nuspec", self.base);
             Ok(self.network.prepare(&url, 256 * 1024)?)
         });
-        Ok(island_http::batch(requests)?
+        Ok(island_http::batch(requests, cancel)?
             .into_iter()
             .map(|response| Ok(response?.bytes()?))
             .collect())

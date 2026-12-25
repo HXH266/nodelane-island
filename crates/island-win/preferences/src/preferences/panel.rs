@@ -578,12 +578,13 @@ impl Panel {
                         self.source_saved();
                         Some("已保存插件源".into())
                     }
-                    Action::Discover(query, _) => {
-                        self.market.searched(&query);
+                    Action::Discover(query, _, sort) => {
+                        self.market.searched(&query, sort);
                         None
                     }
                     Action::Choose { .. } => {
                         self.market.shot = 0;
+                        self.market.history = false;
                         None
                     }
                     Action::RemoveSource(_) => Some("已移除插件源".into()),

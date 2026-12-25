@@ -163,20 +163,14 @@ if ($? -and $LASTEXITCODE -eq 0) { & "$target\island.exe" }
 
 对通过验收的最终 **EXE 安装包和同版正式 ZIP**，在 Windows 上用 Python 3.11+、`cryptography` 40+ 运行下列命令。`$key` 指向发布机上单独保管的应用 Ed25519 原始 32 字节种子文件，私钥不入库、不随产物发布。
 
+发布前核对[本版发布说明](release-notes.md)，只保留本次改动，每条一行。「关于」按纯文本展示。插件作者的[更新日志](design/plugin-publishing.md#打包与发布)随各自的插件包发布。
+
 ```powershell
-$notes = @'
-支持插件临时协调多条常驻胶囊的位置
-支持固定到指定显示器，适配第三方桌面顶栏
-优化灵动岛动画性能，移除「待阅」功能
-重新分组「岛与环境」设置项
-插件画布支持鼠标悬停交互
-修复 Snipaste 截图时误选整个工作区的问题
-修复 Windows 11 下偏好窗口中文显示异常
-修复编辑文字时首次点击插件按钮无效的问题
-'@
-python .\scripts\update-manifest.py --setup .\dist\Island-0.4.9-windows-x64-setup.exe --zip .\dist\Island-0.4.9-windows-x64.zip --key $key --notes $notes
+$notes = (Get-Content .\docs\release-notes.md -Raw -Encoding UTF8 -ErrorAction Stop).Trim()
+$version = python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])"
+python .\scripts\update-manifest.py --setup ".\dist\Island-$version-windows-x64-setup.exe" --zip ".\dist\Island-$version-windows-x64.zip" --key $key --notes $notes
 ```
 
-版本随 workspace 替换。脚本核对文件名、安装包 PE 的 `FileVersion` / `ProductVersion`、大小和[内置公钥](../crates/island/update-key.hex)。ZIP 须通过应用发行签名或 Windows 签名目录校验；脚本在临时目录复用 `switch-package.ps1` 核验版本和逐文件摘要。每份产物分别计算 SHA-256 并用 Ed25519 签名，生成安装包同目录的 `latest.json`。仅发布安装版时可省略 `--zip`，ZIP 客户端不会收到安装包。
+脚本核对文件名、安装包 PE 的 `FileVersion` / `ProductVersion`、大小和[内置公钥](../crates/island/update-key.hex)。ZIP 须通过应用发行签名或 Windows 签名目录校验；脚本在临时目录复用 `switch-package.ps1` 核验版本和逐文件摘要。每份产物分别计算 SHA-256 并用 Ed25519 签名，生成安装包同目录的 `latest.json`。仅发布安装版时可省略 `--zip`，ZIP 客户端不会收到安装包。
 
 先把清单包含的更新包按原名上传到 `https://island.nodelane.net/releases/<版本>/` 并逐一回读核对大小和摘要，再原子替换 `https://island.nodelane.net/updates/latest.json`。已发布的更新包不原地覆盖。用户操作见[应用升级](design/updates-and-store.md#应用升级)。

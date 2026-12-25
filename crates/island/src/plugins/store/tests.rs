@@ -333,7 +333,8 @@ fn discovery_batches_uncached_manifests_and_keeps_search_order() -> Result<()> {
     let (base, next) = gated_source(7)?;
     fs::write(dir.join("config.toml"), qa_source(&base))?;
     let rt = start_runtime(|_| true)?;
-    rt.store.send(Action::Discover(String::new(), None))?;
+    rt.store
+        .send(Action::Discover(String::new(), None, Sort::default()))?;
     next()?.1.write_all(&reply(200, &index(&base)))?;
     let hits =
         r#"{"totalHits":2,"data":[{"id":"b","version":"2.0.0"},{"id":"a","version":"2.0.0"}]}"#;
@@ -364,6 +365,95 @@ fn discovery_batches_uncached_manifests_and_keeps_search_order() -> Result<()> {
         .iter()
         .map(|i| (i.id.as_str(), i.version.as_str()));
     assert!(items.eq([("b", "1.0.0"), ("a", "2.0.0")]));
+    // 回退到旧版时，不能把未通过验签的新版列作历史。
+    let fallback = send(&rt.store, Action::Detail("b".into()))?;
+    assert!(!fallback.detail.as_ref().unwrap().more_history);
+    rt.supervisor.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn offline_sort_uses_instants_and_keeps_missing_stats_last() -> Result<()> {
+    let Some(dir) = isolated_installation()? else {
+        return Ok(());
+    };
+    let mut origin = Origin::default();
+    for (id, published, downloads) in [
+        ("a", "2024-03-01T00:01:00+08:00", Some(4)),
+        ("b", "2024-02-29T16:01:00.1Z", None),
+        ("c", "无效", Some(2)),
+    ] {
+        let mut c = Candidate::local(&package_at(&dir, id, "1.0.0", 1, "")?, "QA")?;
+        c.published = Some(published.into());
+        c.downloads = downloads;
+        origin.items.insert(id.into(), vec![c]);
+    }
+    for (sort, expected) in [
+        (Sort::Recent, ["b", "a", "c"]),
+        (Sort::Downloads, ["a", "c", "b"]),
+    ] {
+        origin.search = Default::default();
+        // 空地址直接走离线缓存。
+        origin.discover(&Source::default(), "", sort, || true);
+        assert_eq!(origin.search.page, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn history_verifies_each_version_and_cancels_on_close() -> Result<()> {
+    let Some(dir) = isolated_installation()? else {
+        return Ok(());
+    };
+    let (base, next) = gated_source(10)?;
+    fs::write(dir.join("config.toml"), qa_source(&base))?;
+    fs::create_dir(dir.join("probe.store"))?;
+    let xml = |version: &str| -> Result<_> {
+        let bytes = package_at(&dir, "probe", version, 1, "")?;
+        Ok(reply(200, &manifest(&package::verify_package(&bytes)?)))
+    };
+    let rt = start_runtime(|_| true)?;
+    rt.store
+        .send(Action::Discover(String::new(), None, Sort::Recent))?;
+    next()?.1.write_all(&reply(200, &index(&base)))?;
+    next()?.1.write_all(&reply(
+        200,
+        r#"{"totalHits":1,"data":[{"id":"probe","version":"1.0.11"}]}"#,
+    ))?;
+    let entries = [1, 2, 3, 4, 5, 6, 10, 11]
+        .map(|n| json!({"catalogEntry":{"version":format!("1.0.{n}"),"listed":n != 6}}));
+    next()?.1.write_all(&reply(
+        200,
+        &json!({"items":[{"items":entries}]}).to_string(),
+    ))?;
+    let notes = dir.join("probe.store/release-notes.md");
+    fs::write(&notes, "本次更新")?;
+    next()?.1.write_all(&xml("1.0.11")?)?;
+    let snapshot = send(&rt.store, Action::Detail("probe".into()))?;
+    let detail = snapshot.detail.as_ref().unwrap();
+    assert_eq!(detail.release_notes.as_deref(), Some("本次更新"));
+    assert!(detail.history.is_empty() && detail.more_history);
+    let load = Action::History(detail.ticket.clone());
+    rt.store.send(load.clone())?;
+    // 五份清单并发读取，单个身份不符不影响其他版本。
+    let requests = (0..5).map(|_| next()).collect::<Result<Vec<_>>>()?;
+    fs::write(&notes, "- 旧版")?;
+    for (path, mut stream) in requests.into_iter().rev() {
+        let version = path.split('/').nth(4).unwrap();
+        stream.write_all(&xml(if version == "1.0.5" { "1.0.9" } else { version })?)?;
+    }
+    let page = barrier(&rt.store)?;
+    let item = page.detail.as_ref().unwrap();
+    assert!(item.more_history && item.history.len() == 5);
+    assert_eq!(item.history[0].version, "1.0.10");
+    assert_eq!(item.history[0].notes, Ok(Some("• 旧版".into())));
+    assert!(item.history[1].notes.is_err());
+    // 第二页仅剩一版；源一直不回包时，关闭详情也必须及时释放请求槽。
+    rt.store.send(load)?;
+    let (path, _stalled) = next()?;
+    assert_eq!(path, "/v3/flatcontainer/probe/1.0.1/probe.nuspec");
+    let closed = send(&rt.store, Action::CloseDetail)?;
+    assert!(closed.detail.is_none() && closed.error.is_none() && !closed.busy);
     rt.supervisor.shutdown()?;
     Ok(())
 }
@@ -384,13 +474,13 @@ fn discovery_returns_before_startup_catalog_and_survives_its_completion() -> Res
     next()?.1.write_all(&service)?;
     let (path, mut stalled) = next()?;
     assert_eq!(path, "/v3/catalog/index.json");
-    store.send(Action::Discover(String::new(), None))?;
+    store.send(Action::Discover(String::new(), None, Sort::default()))?;
     let (mut path, mut search) = next()?;
     if path == "/v3/index.json" {
         search.write_all(&service)?;
         (path, search) = next()?;
     }
-    assert!(path.starts_with("/v3/search?q=island"));
+    assert_eq!(path, "/v3/search?q=island&skip=0&take=20&sort=recent");
     let hits = r#"{"totalHits":2,"data":[{"id":"probe","version":"0.1.0","totalDownloads":42}]}"#;
     search.write_all(&reply(200, hits))?;
     next()?.1.write_all(&registration("0.1.0"))?;
@@ -417,7 +507,7 @@ fn discovery_returns_before_startup_catalog_and_survives_its_completion() -> Res
     next()?.1.write_all(&catalog(&base, 1))?;
     let (path, mut old) = next()?;
     assert!(path.contains("/registration/"));
-    store.send(Action::Discover(String::new(), None))?;
+    store.send(Action::Discover(String::new(), None, Sort::default()))?;
     next()?.1.write_all(&reply(200, hits))?;
     next()?.1.write_all(&reply(404, ""))?;
     assert!(search_snapshot(&store).items.is_empty());
@@ -467,7 +557,7 @@ fn search_failure_cannot_hide_a_startup_conflict_and_authorize_another_source() 
     for _ in 0..3 {
         requests.recv_timeout(Duration::from_secs(5))?;
     }
-    store.send(Action::Discover(String::new(), None))?;
+    store.send(Action::Discover(String::new(), None, Sort::default()))?;
     next()?.1.write_all(&index)?;
     next()?.1.write_all(&reply(
         200,
@@ -527,9 +617,11 @@ fn search_and_paging_bypass_auto_download_and_manual_check() -> Result<()> {
     next()?.1.write_all(&registration("2.0.0"))?;
     let (path, mut download) = next()?;
     assert!(path.ends_with(".nupkg"));
-    store.send(Action::Discover(String::new(), None))?;
+    store.send(Action::Discover(String::new(), None, Sort::Downloads))?;
     let hits = r#"{"totalHits":2,"data":[{"id":"probe","version":"2.0.0"}]}"#;
-    next()?.1.write_all(&reply(200, hits))?;
+    let (path, mut first_page) = next()?;
+    assert!(path.ends_with("&sort=downloads"));
+    first_page.write_all(&reply(200, hits))?;
     next()?.1.write_all(&registration("2.0.0"))?;
     let first = search_snapshot(&store);
     assert!(first.more);
@@ -551,7 +643,7 @@ fn search_and_paging_bypass_auto_download_and_manual_check() -> Result<()> {
     assert_eq!(path, "/v3/catalog/index.json");
     store.send(Action::More)?;
     let (path, mut page) = next()?;
-    assert!(path.contains("skip=1"));
+    assert_eq!(path, "/v3/search?q=island&skip=1&take=20&sort=downloads");
     page.write_all(&reply(200, r#"{"totalHits":1,"data":[]}"#))?;
     let more = search_snapshot(&store);
     assert!(!more.more && more.items.len() == 1);
@@ -580,6 +672,7 @@ fn cold_import_is_offline_and_clears_invalid_preview() -> Result<()> {
     let png = include_bytes!("../../../update.png");
     fs::create_dir(dir.join("probe.store"))?;
     fs::write(dir.join("probe.store/icon.png"), png)?;
+    fs::write(dir.join("probe.store/release-notes.md"), "支持**离线**查看")?;
     fs::write(
         dir.join("probe.store/screenshots.json"),
         r#"[{"url":"https://example.org/a.png","alt":"a"}]"#,
@@ -595,6 +688,8 @@ fn cold_import_is_offline_and_clears_invalid_preview() -> Result<()> {
     let view = send(&store, Action::Import(path.clone()))?;
     let item = view.detail.as_ref().unwrap();
     assert_eq!(item.status, Status::Update);
+    assert_eq!(item.release_notes.as_deref(), Some("支持离线查看"));
+    assert!(!item.more_history);
     let icon = item.image.as_ref().unwrap();
     assert!(item.screenshots.is_empty() && icon.url.is_none());
     assert_eq!(icon.local.as_deref(), Some(png.as_slice()));
@@ -742,7 +837,10 @@ fn catalog_only_rechecks_changed_or_failed_ids_and_never_installs_or_alerts() ->
     let (store, alerts) = start()?;
     // 此夹具按顺序回放启动检查和下一次搜索；并行场景单独用受控响应验证。
     barrier(&store)?;
-    let before = send(&store, Action::Discover("用户搜索".into(), None))?;
+    let before = send(
+        &store,
+        Action::Discover("用户搜索".into(), None, Sort::Relevance),
+    )?;
     assert!(before.more && before.auto_update && before.updates.is_empty());
     assert_eq!(before.total_hits, Some(3));
     assert_eq!(requests.try_iter().count(), 7);
@@ -887,7 +985,10 @@ fn selected_installs_reject_swapped_packages_continue_and_retry_only_the_failed_
     // Catalog 缺失只是更新检查失败，不阻断搜索和手动安装。
     let check = send(&rt.store, Action::Refresh)?;
     assert!(check.source_errors[&check.sources[0].url].starts_with("无法检查插件更新"));
-    let view = send(&rt.store, Action::Discover(String::new(), None))?;
+    let view = send(
+        &rt.store,
+        Action::Discover(String::new(), None, Sort::default()),
+    )?;
     let [a, b, c, update] = view.items.as_slice() else {
         panic!("发现结果不全")
     };
@@ -1277,7 +1378,7 @@ fn a_failed_download_reports_the_selected_source_without_retrying_a_mirror() -> 
     // 已安装页的全源检查不得向 B 重放 A 的搜索，也不能清除搜索失败提示。
     let filter = Some(feed::normalize(&a)?);
     send(&rt.store, Action::Filter(filter.clone()))?;
-    let search = Action::Discover("private".into(), filter);
+    let search = Action::Discover("private".into(), filter, Sort::Recent);
     let invalid = send(&rt.store, search.clone())?;
     assert_eq!(invalid.search_errors.len(), 1);
     assert!(first.try_recv()?.0.starts_with("GET /v3/search?q=private"));

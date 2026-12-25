@@ -18,7 +18,7 @@ use url::{Host, Url};
 
 pub const MAX_CONNECTIONS: usize = 8;
 
-/// 单次请求的取消信号。只唤醒连接池，句柄仍由发起请求的线程回收。
+/// 同一连接池内请求的取消信号。只唤醒连接池，句柄仍由发起请求的线程回收。
 #[derive(Default)]
 pub struct Cancellation {
     stopped: AtomicBool,
@@ -26,6 +26,10 @@ pub struct Cancellation {
 }
 
 impl Cancellation {
+    pub fn is_cancelled(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
     pub fn cancel(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         if let Some(wake) = self.wake.get() {
@@ -116,8 +120,9 @@ thread_local! {
 // 保留调用方在生成请求和报告下载进度时的原始错误。
 pub fn batch<E: From<Error>>(
     requests: impl IntoIterator<Item = Result<Request, E>>,
+    cancel: Option<&Cancellation>,
 ) -> Result<Vec<Result<Response, E>>, E> {
-    run(requests, None, None)
+    run(requests, None, cancel)
 }
 
 fn run<E: From<Error>>(
@@ -170,7 +175,7 @@ fn run<E: From<Error>>(
         };
         let mut status = Ok(());
         while (!pending.is_empty() || !active.is_empty()) && Instant::now() < wake {
-            if stop.is_some_and(|s| s.stopped.load(Ordering::SeqCst)) {
+            if stop.is_some_and(Cancellation::is_cancelled) {
                 status = Err(Error::Cancelled.into());
                 break;
             }

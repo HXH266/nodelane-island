@@ -37,11 +37,14 @@ pub(super) fn readme(
     } else {
         feed?.readme(&r.id, &r.version).ok()??
     };
-    let text = plain_text(&html);
-    (!text.is_empty()).then_some(text)
+    plain_text(&html)
 }
 
-fn plain_text(html: &str) -> String {
+pub(super) fn release_notes(store: &package::Store) -> Option<String> {
+    plain_text(&markdown::to_html(store.release_notes.as_deref()?))
+}
+
+fn plain_text(html: &str) -> Option<String> {
     // 只取静态正文，不执行 HTML、不打开内嵌链接或另发图片请求。
     fn append(node: &Handle, out: &mut String, depth: usize, mut prefix: &str) {
         if depth > 64 {
@@ -105,11 +108,13 @@ fn plain_text(html: &str) -> String {
     let dom = parse_document(RcDom::default(), Default::default()).one(html);
     let mut text = String::new();
     append(&dom.document, &mut text, 0, "");
-    text.lines()
+    let text = text
+        .lines()
         .map(str::trim_end)
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    (!text.is_empty()).then_some(text)
 }
 
 #[test]
@@ -117,7 +122,7 @@ fn description_is_static_and_preserves_lists() {
     assert_eq!(
         plain_text(
             "<h1>介绍</h1><script>bad()</script><img src='x'><h4>列表</h4><ul><li>A &amp; B</li><li><b>二</b></li></ul><blockquote><p>引用</p></blockquote><pre><code>a\n  b</code></pre>"
-        ),
-        "# 介绍\n### 列表\n• A & B\n• 二\n│ 引用\n    a\n      b"
+        ).as_deref(),
+        Some("# 介绍\n### 列表\n• A & B\n• 二\n│ 引用\n    a\n      b")
     );
 }

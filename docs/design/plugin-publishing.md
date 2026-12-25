@@ -22,7 +22,8 @@ $pkg = 'D:\dev\quota-1.2.0.island'
 | 首次登录 | 7 天内通过邀请设密。[创建 Publish and read 令牌](https://island-dev.nodelane.net/account)，执行 `& $cli login` 时按提示输入 |
 | 检查 | `& $cli status`。同 ID 待审核、待确认上架或目标版已上架时停止 |
 | [截图](#图标与截图)（可选） | 建 `D:\dev\quota.store`，执行 `& $cli screenshot D:\dev\expanded.png "剩余配额" --output D:\dev\quota.store\new.json`。成功后用 `new.json` 替换同目录的 `screenshots.json` |
-| 独立源码 | `& $cli pack D:\dev\quota --output $pkg`。已有签名包跳过截图和打包 |
+| 更新日志（可选） | 打包前在 `D:\dev\quota.store\release-notes.md` 中只写本版改动。每次发版替换内容，无需手动汇总历史 |
+| 独立源码 | `& $cli pack D:\dev\quota --output $pkg`。已有签名包可直接验签 |
 | 验签 | `& $cli verify $pkg`，核对输出的 ID、版本。只打包到此为止 |
 
 提审原包：[网页上传](https://island-dev.nodelane.net/publish)或执行下方命令。可附源码 ZIP，放在插件目录外，与原包合计 ≤ 64 MiB，仅投稿人和审核员可登录下载，只有原包上架。
@@ -86,16 +87,18 @@ CLI 从 [Header](../plugin-api/header.md) 生成 [`.nuspec`](https://learn.micro
 | `@license` | `license type="expression"` | 可选，SPDX 许可表达式 |
 | `@source` | `repository` | 可选，HTTPS 仓库链接 |
 | `quota.store/README.md`、`quota.store/icon.png` | `readme`、`icon` | 分别指向包内 `store/README.md`、`store/icon.png` |
+| `quota.store/release-notes.md` | `releaseNotes` | UTF-8 Markdown，最多 16 KiB。打包时同时写入签名清单可选字段 `store.release_notes`，不另附文件。缺省或空白表示本版未提供说明 |
 
 包类型 `IslandPlugin`。XML 声明后仅一份 `<?island-release 签名串?>`：[JWS Compact](https://www.rfc-editor.org/rfc/rfc7515#section-3.1)，EdDSA / Ed25519，受保护头 `jwk` 携带公钥。
 
-清单 `schema: 1`、`role: "plugin"`。顶层 `size`、`sha256` 对应插件 ZIP；`store` 中对应各原件。展示字段可选；仅安装或验签规则改变时升级 `schema`。
+清单 `schema: 1`、`role: "plugin"`。顶层 `size`、`sha256` 对应插件 ZIP；`store` 中的 `size`、`sha256` 对应各资源原件。展示字段可选；仅安装或验签规则改变时升级 `schema`。
 
 ## 图标与截图
 
 先确定输入名。`quota.lua` 或 `quota/` 旁建 `quota.store/`，改名时同步改名。可放：
 
 - `README.md`：UTF-8。在线从源前缀下 `/api/packages/{id}/{version}/assets` 读取 `readmeHtml`，转静态文本展示。
+- `release-notes.md`：只写本次改动，例如 `- 修复暂停后剩余时间显示不准的问题`。[历史更新](updates-and-store.md#插件商店)取自每个旧版本自己的签名清单。
 - `icon.png`：打包为 `store/icon.png`，在线取同版本的[图标接口](https://github.com/MCKanpolat/NuShelf/blob/v0.2.0/docs/package-pages.md) `/api/packages/{id}/{version}/icon`。顶层 `icon` 仍用 Header 的 `@icon`。
 - `screenshots.json`：按展示顺序列出 `url`、`alt`，首图作封面。打包时读取原图，签入链接、说明、大小和摘要，不内嵌原图。
 
@@ -110,7 +113,7 @@ CLI 从 [Header](../plugin-api/header.md) 生成 [`.nuspec`](https://learn.micro
 | 服务索引资源 | 用途 |
 |---|---|
 | `Catalog/3.0.0` | 仅更新检测使用 `/v3/catalog/index.json` 的 ETag 和[提交时间](https://github.com/MCKanpolat/NuShelf/blob/v0.2.0/docs/catalog.md)，不含上游缓存填充 |
-| `SearchQueryService` | 分页搜索，`totalDownloads` 为该源该插件全版本累计下载量 |
+| `SearchQueryService` | 按 [NuShelf 排序](updates-and-store.md#插件商店)分页搜索，`totalDownloads` 为该源该插件全版本累计下载量 |
 | `RegistrationsBaseUrl` | 读取各版本及其 `listed` 状态 |
 | `PackageBaseAddress` | 读取 `quota/1.2.0/quota.nuspec`；安装时取 `quota/1.2.0/quota.1.2.0.nupkg` |
 | `PackagePublish` | 在选定源发布或下架版本 |
