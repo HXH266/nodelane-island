@@ -1219,6 +1219,15 @@ impl<M: TextMeasurer> Stage<M> {
         let owner = Owner::Activity(id.clone());
         let expanded = self.arbiter.decision().expanded(anchor) == Some(&owner);
         if expanded && !toggle {
+            // 显式展开也可从列表切到编辑页。只授权当前文档，不重置已有的编辑或接管其他岛。
+            if self.editor.is_none()
+                && self.menu.is_none()
+                && self.focus_anchor().is_none_or(|a| a == anchor)
+                && let Some(hit) = self.autofocus(anchor)
+            {
+                self.pending_editor = Some(hit);
+                self.dirty = true;
+            }
             return;
         }
         // 快捷键只交接目标岛上的菜单、编辑或导航，其他岛仍按原焦点阅读。

@@ -40,6 +40,8 @@ act:set { pct = 19 }
 
 声明 `@min_host 0.4.13`，保留 `@api 1`。在岛上控件操作、提醒 `on_click` 或快捷命令的同步回调中调用 `island.expand(act)`，原地展开本插件正在发布的 Activity，已展开时保持展开。先给出可读的首帧，网络回调只更新内容。
 
+从列表进入编辑页时，在按钮回调中先调用 `act:set(state)` 发布编辑页，再调用 `island.expand(act)`。已展开的活动也可以让当前页声明 `autofocus = true` 的编辑框获得一次焦点。普通刷新不会借用焦点，已有编辑也不会重置。
+
 ```lua
 local function read()
   act:set { page = "detail" }

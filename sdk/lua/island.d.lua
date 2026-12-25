@@ -1020,6 +1020,7 @@ function island.activity(spec) end
 
 ---0.4.13 起，在岛上控件、提醒 on_click 或快捷命令的同步回调中展开本插件正在发布的活动。
 ---与 ctx:expand 和直达临时岛共用一次展开机会，已展开时不会收起。
+---从列表进入编辑页可先 set 再展开，让当前页的 autofocus 编辑框借用焦点。
 ---@param activity IslandActivity
 function island.expand(activity) end
 
