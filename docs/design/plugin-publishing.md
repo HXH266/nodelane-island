@@ -69,7 +69,7 @@ quota-1.2.0.island                # 省略 NuGet 封装文件
     └── icon.png
 ```
 
-默认文件名 `<id>-<版本>.island`；NuGet 下载名 `<id>.<版本>.nupkg`，字节相同。ID、版本以签名清单为准。[宿主](updates-and-store.md)只安装 `content/plugin.zip`。
+默认文件名 `<id>-<版本>.island`；NuGet 下载名 `<id>.<版本>.nupkg`，字节相同。ID、版本以签名清单为准。[宿主](updates-and-store.md)只安装 `content/plugin.zip`。若 Header 的 `@icon` 指向 `<id>.store/icon.png`、ZIP 未携带该文件且包内提供已验签的 `store/icon.png`，安装时用商店图标补入插件目录，使插件内资源与商店图标一致；插件自带同名文件优先，其他缺失资源不会被替换。
 
 ### Header 与清单
 

@@ -173,6 +173,90 @@ fn directory_metadata_assets_and_native_modules_round_trip() {
 }
 
 #[test]
+fn signed_store_icon_fills_the_conventional_in_plugin_logo_path() {
+    let f = Fixture::new();
+    let dir = f.dir.join("plugins/demo");
+    let sidecar = f.dir.join("plugins/demo.store");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir(&sidecar).unwrap();
+    let source = SOURCE.replace("@name 示例", "@name 示例\n@icon demo.store/icon.png");
+    fs::write(dir.join("init.lua"), source).unwrap();
+    fs::write(sidecar.join("icon.png"), png(7)).unwrap();
+
+    let bytes = pack(&dir, &SEED, no_fetch).unwrap();
+    let verified = verify_package(&bytes).unwrap();
+    assert_eq!(
+        verified.release.icon.as_deref(),
+        Some("demo.store/icon.png")
+    );
+    assert_eq!(member(&bytes, "store/icon.png"), png(7));
+
+    let dest = f.dir.join("dest");
+    fs::create_dir(&dest).unwrap();
+    extract(&bytes, &verified, &dest).unwrap();
+    assert_eq!(fs::read(dest.join("demo.store/icon.png")).unwrap(), png(7));
+}
+
+#[test]
+fn plugin_owned_logo_path_is_never_overwritten_by_the_store_icon() {
+    let f = Fixture::new();
+    let dir = f.dir.join("plugins/demo");
+    let sidecar = f.dir.join("plugins/demo.store");
+    fs::create_dir_all(dir.join("demo.store")).unwrap();
+    fs::create_dir(&sidecar).unwrap();
+    let source = SOURCE.replace("@name 示例", "@name 示例\n@icon demo.store/icon.png");
+    fs::write(dir.join("init.lua"), source).unwrap();
+    fs::write(dir.join("demo.store/icon.png"), png(9)).unwrap();
+    fs::write(sidecar.join("icon.png"), png(7)).unwrap();
+
+    let bytes = pack(&dir, &SEED, no_fetch).unwrap();
+    let verified = verify_package(&bytes).unwrap();
+    let dest = f.dir.join("dest");
+    fs::create_dir(&dest).unwrap();
+    extract(&bytes, &verified, &dest).unwrap();
+    assert_eq!(fs::read(dest.join("demo.store/icon.png")).unwrap(), png(9));
+}
+
+#[test]
+fn implicit_icon_directory_is_never_replaced_by_the_store_icon() {
+    let f = Fixture::new();
+    // 省略目录条目的 ZIP：`demo.store/icon.png/child` 隐式占用该目录名。
+    let source = SOURCE.replace("@name 示例", "@name 示例\n@icon demo.store/icon.png");
+    let inner = zip(&[
+        ("init.lua", source.as_bytes()),
+        ("demo.store/icon.png/child", b"x"),
+    ]);
+    let icon = png(7);
+    let mut payload = claims(&inner);
+    payload["icon"] = json!("demo.store/icon.png");
+    payload["store"] = json!({
+        "icon": { "path": "store/icon.png", "size": icon.len(), "sha256": sha256(&icon) }
+    });
+    let token = token("EdDSA", &payload);
+    let xml = format!(
+        r#"<?xml version="1.0"?>
+<?island-release {token}?>
+<package><metadata><id>demo</id><version>1.2.3</version>
+<packageTypes><packageType name="IslandPlugin" /></packageTypes>
+</metadata></package>"#
+    );
+    let bytes = zip(&[
+        ("demo.nuspec", xml.as_bytes()),
+        (PLUGIN, &inner),
+        ("store/icon.png", &icon),
+    ]);
+    let verified = verify_package(&bytes).unwrap();
+    let dest = f.dir.join("dest");
+    fs::create_dir(&dest).unwrap();
+    extract(&bytes, &verified, &dest).unwrap();
+    assert_eq!(
+        fs::read(dest.join("demo.store/icon.png/child")).unwrap(),
+        b"x"
+    );
+    assert!(!dest.join("demo.store/icon.png").is_file());
+}
+
+#[test]
 fn metadata_defaults_and_publication_rules_do_not_change_development_ids_or_versions() {
     let f = Fixture::new();
     let file = f.dir.join("plugins/demo.lua");
