@@ -171,12 +171,13 @@ impl Activity {
     }
 
     fn snapshot(&self, id: &ActivityId) -> Result<(HostCommand, Actions)> {
-        let (active, mut views, mut actions) = match &self.view {
+        let (active, prevent_auto_hide, mut views, mut actions) = match &self.view {
             Some(view) => {
                 let table = view.call(&self.state)?;
                 let active = ui::flag(&table, "active")?.unwrap_or(false);
+                let prevent_auto_hide = ui::flag(&table, "prevent_auto_hide")?.unwrap_or(false);
                 let (views, actions) = ui::views(table)?;
-                (active, views, actions)
+                (active, prevent_auto_hide, views, actions)
             }
             None => Default::default(),
         };
@@ -188,6 +189,7 @@ impl Activity {
             channel: self.channel.clone(),
             priority: self.priority,
             active,
+            prevent_auto_hide,
             accent: self.accent,
             views,
         };

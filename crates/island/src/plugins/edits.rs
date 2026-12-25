@@ -405,6 +405,10 @@ impl Runtime {
         self.submit(vec![edit(&[key], default, hide)])
     }
 
+    pub(super) fn keep_visible_during_activity(&self, enabled: bool) -> Result<()> {
+        self.submit(vec![edit(&["keep_visible_during_activity"], true, enabled)])
+    }
+
     pub(super) fn screenshot_hide(&self, hide: bool) -> Result<()> {
         self.submit(vec![edit(&["screenshot_hide"], false, hide)])
     }

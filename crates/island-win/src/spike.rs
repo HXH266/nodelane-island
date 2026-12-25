@@ -319,6 +319,7 @@ pub fn hit_test_spike() -> Result<(), Error> {
                 channel: "default".into(),
                 priority: 1,
                 active: false,
+                prevent_auto_hide: false,
                 accent: None,
                 views: ActivityViews::default(),
             }))),

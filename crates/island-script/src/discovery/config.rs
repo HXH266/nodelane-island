@@ -48,6 +48,7 @@ pub(super) struct Config {
     pub minimal_threshold: MinimalThreshold,
     #[serde(default, with = "MotionPolicy")]
     pub reduced_motion: ReducedMotionPolicy,
+    pub keep_visible_during_activity: Option<bool>,
     pub fullscreen_hide: Option<bool>,
     #[serde(default)]
     pub maximized_hide: bool,

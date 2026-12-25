@@ -79,6 +79,7 @@ pub fn settled<M: TextMeasurer>(
                 channel: DEFAULT_ACTIVITY_CHANNEL.into(),
                 priority: 50,
                 active: false,
+                prevent_auto_hide: false,
                 accent: response.accent,
                 views: response.views.clone(),
             })),

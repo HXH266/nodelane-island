@@ -415,6 +415,7 @@ pub enum Command {
     MinimalThreshold(MinimalThreshold),
     AutoHideDock(bool),
     AutoHideDelay(AutoHideDelay),
+    KeepVisibleDuringActivity(bool),
     ExpandOnHover(bool),
     Motion(ReducedMotionPolicy),
     WindowHide(WindowMode, bool),

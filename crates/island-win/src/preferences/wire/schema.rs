@@ -134,7 +134,8 @@ variants!(
     ImportSound(id, path),
     ListenLocal(key),
     RemoveSound(key),
-    Listen(id)
+    Listen(id),
+    KeepVisibleDuringActivity(value)
 );
 variants!(Open, Config, Logs, State, Source(path));
 variants!(
@@ -200,7 +201,8 @@ record!(
     maximized,
     screenshot,
     fullscreen_allowlist,
-    maximized_allowlist
+    maximized_allowlist,
+    keep_visible_during_activity
 );
 record!(Installer, version, size, sha256);
 variants!(

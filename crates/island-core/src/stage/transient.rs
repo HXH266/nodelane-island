@@ -232,6 +232,7 @@ impl<M: TextMeasurer> Stage<M> {
             channel: DEFAULT_ACTIVITY_CHANNEL.into(),
             priority: 50,
             active: false,
+            prevent_auto_hide: false,
             accent: snapshot.accent,
             views: std::mem::take(&mut snapshot.views),
         });

@@ -83,6 +83,7 @@ pub fn cluster_spike() -> Result<(), Error> {
                 channel: "default".into(),
                 priority: 1,
                 active: false,
+                prevent_auto_hide: false,
                 accent: None,
                 views: ActivityViews {
                     compact_leading: Some(View::text(

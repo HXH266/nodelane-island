@@ -455,6 +455,7 @@ fn plugin_activity(plugin: &str, name: &str, priority: u8) -> Input {
         channel: "default".into(),
         priority,
         active: false,
+        prevent_auto_hide: false,
         accent: None,
         views: ActivityViews {
             compact_leading: Some(View::text("A", TextStyle::Caption)),
@@ -1872,6 +1873,7 @@ fn canvas_hover_requests_one_frame_beat_without_extra_presents_then_sleeps() -> 
             channel: "default".into(),
             priority: 1,
             active: false,
+            prevent_auto_hide: false,
             accent: None,
             views: ActivityViews {
                 compact_leading: Some(chart),

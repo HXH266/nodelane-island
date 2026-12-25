@@ -50,6 +50,30 @@ end
 
 与 `ctx:expand`、直接展开临时岛共用一次机会。重复请求、传入失效句柄或在计时器、HTTP、`on_end` 等回调中调用会报错。回调报错、目标结束或被同 ID 替换、用户已执行其他操作时取消请求。显示仍遵守渠道、隐藏和强提醒规则。
 
+### 活动进行时保持显示
+
+Activity 的 `view(state)` 可返回布尔字段 `prevent_auto_hide`。下面的播控在收到播放状态事件后调用 `act:set { playing = playing }`。即使 `presentation` 为 `nil`，也要继续接收播放状态，才能从小黑条恢复。
+
+```lua
+local ui = island.ui
+local act = island.activity {
+  id = "playback",
+  state = { playing = false },
+  view = function(s)
+    local label = s.playing and "正在播放" or "已暂停"
+    return {
+      prevent_auto_hide = s.playing,
+      compact = { trailing = ui.text(label) },
+      expanded = { size = "s", center = ui.text(label) },
+    }
+  end,
+}
+```
+
+每次求值省略该字段等同于 `false`，类型错误会保留原快照。它和 `active` 相互独立，不会让按需项自动占位，也不会展开、调高优先级或唤出已关闭的渠道。旧宿主会忽略这个字段。
+
+开启「自动隐藏停靠区」及「活动进行时保持显示」后，普通布局中的 Compact、Minimal 单元可以让所在胶囊恢复并保持显示。只在「更多」中的项不生效。最后一项解除请求或退出后，若指针在外且没有其他交互，按用户设置重新计时。全屏隐藏、手动暂停和适用的最大化隐藏优先。
+
 ## Alert
 
 ```lua

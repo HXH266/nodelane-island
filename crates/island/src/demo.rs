@@ -74,6 +74,7 @@ fn snapshot(name: &str, priority: u8, views: ActivityViews, accent: Color) -> In
         channel: name.into(),
         priority,
         active: false,
+        prevent_auto_hide: false,
         accent: Some(accent),
         views,
     })))

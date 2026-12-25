@@ -10,6 +10,8 @@ pub enum WindowMode {
 pub struct HidePolicy {
     pub fullscreen: bool,
     pub maximized: bool,
+    /// 允许活动请求暂停所在胶囊的自动隐藏。
+    pub keep_visible_during_activity: bool,
     /// 开启后将岛的窗口排除在截图与屏幕捕获之外。
     pub screenshot: bool,
     pub fullscreen_allowlist: Arc<[String]>,
@@ -21,6 +23,7 @@ impl Default for HidePolicy {
         Self {
             fullscreen: true,
             maximized: false,
+            keep_visible_during_activity: true,
             screenshot: false,
             fullscreen_allowlist: Arc::default(),
             maximized_allowlist: Arc::default(),
@@ -143,8 +146,8 @@ impl<M: TextMeasurer> Stage<M> {
             } else {
                 AutoHide::Visible
             };
-        } else if !changed {
-            // 唤出期间还原窗口无需重排，但要撤销离开计时。
+        } else if !changed && !self.any_bar() {
+            // 只有黑条需要试排，配置热更新可能同时开放贴边分组的保持显示请求。
             self.update_auto_hide();
             return;
         }

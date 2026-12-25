@@ -1848,6 +1848,121 @@ fn reaching_the_drag_threshold_on_an_ineligible_target_cancels_the_click() {
 }
 
 #[test]
+fn activity_hold_wakes_a_bar_and_restarts_only_after_the_last_release() {
+    for reduced in [false, true] {
+        let mut h = Host::new(reduced);
+        let mut first = snapshot("one", 2);
+        h.upsert(first.clone());
+        h.input(Input::AutoHideDock(true));
+        h.ticks(700);
+        near(dock_rect(&h).height, 8.);
+        first.prevent_auto_hide = true;
+        h.upsert(first.clone());
+        let mut second = snapshot("two", 1);
+        second.prevent_auto_hide = true;
+        h.upsert(second.clone());
+        h.ticks(700);
+        assert!(h.stage.presentation(&id("one")).is_some());
+        assert_eq!(h.stage.next_deadline(), None);
+        assert_eq!(h.ticks(144), 0);
+        first.prevent_auto_hide = false;
+        h.upsert(first);
+        assert_eq!(h.stage.next_deadline(), None);
+        h.input(Input::Command(HostCommand::End(id("two"))));
+        let due = h.now + Duration::from_secs(3);
+        assert_eq!(h.stage.next_deadline(), Some(due));
+        h.ticks(100);
+        h.upsert(snapshot("one", 2));
+        assert_eq!(h.stage.next_deadline(), Some(due));
+        h.upsert(second);
+        h.ticks(180);
+        assert_eq!(h.stage.next_deadline(), None);
+        h.input(Input::Unload("test".into()));
+        h.ticks(700);
+        near(dock_rect(&h).height, 8.);
+    }
+}
+
+#[test]
+fn activity_hold_obeys_global_policy_immediate_hide_and_window_modes() {
+    let mut h = Host::new(true);
+    let mut a = snapshot("live", 1);
+    a.prevent_auto_hide = true;
+    h.upsert(a);
+    h.input(Input::AutoHideDelay(AutoHideDelay::from_secs(0).unwrap()));
+    h.input(Input::AutoHideDock(true));
+    let mut policy = HidePolicy {
+        maximized: true,
+        ..Default::default()
+    };
+    let shown = |h: &Host| h.stage.presentation(&id("live")).is_some();
+    for allowed in [false, true] {
+        policy.keep_visible_during_activity = allowed;
+        h.input(Input::HidePolicy(policy.clone(), None));
+        h.ticks(180);
+        assert_eq!(shown(&h), allowed);
+    }
+    for mode in [Foreground::Maximized, Foreground::Fullscreen] {
+        h.input(Input::Foreground(mode));
+        h.ticks(180);
+        assert!(!shown(&h));
+        h.input(Input::Foreground(Foreground::Normal));
+        h.ticks(180);
+        assert!(shown(&h));
+    }
+    h.input(Input::Hidden(true));
+    assert!(h.stage.concealed());
+    h.input(Input::Hidden(false));
+    h.ticks(180);
+    assert!(shown(&h));
+    h.upsert(snapshot("live", 1));
+    h.ticks(180);
+    assert!(!shown(&h));
+}
+
+#[test]
+fn activity_hold_follows_a_parked_member_back_to_dock() {
+    let mut h = Host::new(false);
+    h.input(restore(
+        id("parked"),
+        Placement {
+            edge: Some(island_core::DockEdge::Left),
+            ..Placement::clamped(0., 0.45)
+        },
+    ));
+    h.upsert(snapshot("dock", 1));
+    let mut a = snapshot("parked", 1);
+    h.upsert(a.clone());
+    h.input(Input::AutoHideDock(true));
+    h.ticks(800);
+    assert!(h.stage.presentation(&id("parked")).is_none());
+    h.input(Input::HidePolicy(
+        HidePolicy {
+            keep_visible_during_activity: false,
+            maximized: true,
+            ..Default::default()
+        },
+        Some(Foreground::Maximized),
+    ));
+    a.prevent_auto_hide = true;
+    h.upsert(a);
+    h.ticks(180);
+    assert!(h.stage.presentation(&id("parked")).is_none());
+    // 同次热更新还原最大化隐藏策略和活动开关，分组没有后续快照。
+    h.input(Input::HidePolicy(
+        HidePolicy::default(),
+        Some(Foreground::Maximized),
+    ));
+    h.ticks(800);
+    assert!(h.stage.presentation(&id("parked")).is_some());
+    assert!(h.stage.presentation(&id("dock")).is_none());
+    h.input(Input::ReturnMembers(vec![id("parked")]));
+    h.ticks(800);
+    assert!(h.stage.presentation(&id("dock")).is_some());
+    assert_eq!(h.stage.next_deadline(), None);
+}
+
+#[test]
 fn auto_hide_waits_for_continuous_leave_and_hover_and_keeps_detached_content() {
     let delay = |seconds| Input::AutoHideDelay(AutoHideDelay::from_secs(seconds).unwrap());
     for reduced in [false, true] {

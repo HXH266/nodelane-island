@@ -35,6 +35,7 @@ fn snapshot(id: &ActivityId, priority: u8) -> ActivitySnapshot {
         channel: "default".into(),
         priority,
         active: false,
+        prevent_auto_hide: false,
         accent: None,
         views: ActivityViews {
             compact_leading: Some(View::canvas(100., 16., vec![])),

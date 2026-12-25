@@ -1001,6 +1001,8 @@ impl<M: TextMeasurer> Stage<M> {
             Input::Foreground(next) => self.observe_foreground(next),
             Input::HidePolicy(policy, refreshed) => {
                 let previous = self.foreground_effect(self.foreground);
+                let activity_policy_changed = self.hide_policy.keep_visible_during_activity
+                    != policy.keep_visible_during_activity;
                 self.hide_policy = policy;
                 // 配置和匹配结果一起切换，避免按旧名单短暂隐藏、清空正在显示的提醒。
                 if let Some(next) = refreshed {
@@ -1008,6 +1010,8 @@ impl<M: TextMeasurer> Stage<M> {
                 }
                 if self.foreground_effect(self.foreground) != previous {
                     self.update_visibility();
+                } else if activity_policy_changed && self.auto_hide_dock {
+                    self.sync(None);
                 }
             }
             Input::AutoHideDock(enabled) => {

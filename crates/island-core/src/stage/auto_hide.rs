@@ -158,23 +158,62 @@ impl<M: TextMeasurer> Stage<M> {
             || anchor == Anchor::Dock && self.dragging_blob()
     }
 
+    fn allows_activity_hold(&self, anchor: Anchor) -> bool {
+        self.auto_hide_dock
+            && self.hide_policy.keep_visible_during_activity
+            && !self.arbiter.hidden()
+            && (anchor != Anchor::Dock
+                || self.foreground_effect(self.foreground) != Foreground::Maximized)
+    }
+
+    fn requests_hold(&self, owner: &Owner) -> bool {
+        matches!(owner, Owner::Activity(id)
+            if self.arbiter.activity(id).is_some_and(|a| a.prevent_auto_hide))
+    }
+
+    // 黑条没有可见单元。先按仲裁结果筛选，只有存在请求时才试排普通胶囊。
+    pub(super) fn may_reveal_for_activity(&self, anchor: Anchor) -> bool {
+        self.allows_activity_hold(anchor)
+            && self
+                .arbiter
+                .decision()
+                .members(anchor)
+                .iter()
+                .any(|o| self.requests_hold(o))
+    }
+
+    pub(super) fn segments_request_hold(&self, segments: &[SegmentPlan]) -> bool {
+        segments.iter().any(|s| self.requests_hold(&s.owner))
+    }
+
+    // 以目标布局为准，排除退场残影、更多行和折叠项。布局改变后同批复核。
+    fn activity_holds(&self, anchor: Anchor) -> bool {
+        self.allows_activity_hold(anchor)
+            && self
+                .last_targets
+                .iter()
+                .any(|t| t.id == BlobId::Anchor(anchor) && self.segments_request_hold(&t.segments))
+    }
+
     // 提醒和展开必须在生成布局目标前还原所属胶囊，避免先附到黑条再跳到正文。
     pub(super) fn update_auto_hide(&mut self) {
         let over = self.hover.as_ref().map(|h| h.blob.anchor().parent());
-        let dock = (self.can_hide_dock() && !self.holds_capsule(Anchor::Dock)).then_some(
-            if self.auto_hide_dock {
-                self.auto_hide_delay
-            } else {
-                AutoHideDelay::default()
-            },
-        );
+        let dock = (self.can_hide_dock()
+            && !self.holds_capsule(Anchor::Dock)
+            && !self.activity_holds(Anchor::Dock))
+        .then_some(if self.auto_hide_dock {
+            self.auto_hide_delay
+        } else {
+            AutoHideDelay::default()
+        });
         self.dock_hide
             .update(dock, self.now, self.cursor, over == Some(Anchor::Dock));
         for (id, group) in &self.placements {
             let anchor = Anchor::Detached(*id);
             let enabled = self.auto_hide_dock
                 && group.placement.edge.is_some()
-                && !self.holds_capsule(anchor);
+                && !self.holds_capsule(anchor)
+                && !self.activity_holds(anchor);
             if let Some(park) = self.parks.get_mut(id) {
                 let delay =
                     (enabled && park.flight == Flight::Parked).then_some(self.auto_hide_delay);

@@ -369,6 +369,7 @@
 ---@field color? IslandColor # 图文颜色，默认 p.color.secondary。
 
 ---@class IslandActivityViews: IslandViews
+---@field prevent_auto_hide? boolean # 请求暂停所在胶囊的自动隐藏，仅对可见单元生效。每次求值默认 false，受用户策略限制。
 ---@field active? boolean # 0.4.2 起，按需渠道中活跃的 Activity 自动参与 Dock 仲裁。每次求值默认 false。
 
 ---@class IslandActivitySpec

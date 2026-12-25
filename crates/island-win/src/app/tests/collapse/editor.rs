@@ -784,6 +784,7 @@ fn click_button_while_editing_commits_and_defers_focus_return() -> Result<(), Er
                 channel: "default".into(),
                 priority: 50,
                 active: true,
+                prevent_auto_hide: false,
                 accent: None,
                 views: ActivityViews {
                     compact_leading: Some(View::text("A", TextStyle::Caption)),

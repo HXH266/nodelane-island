@@ -316,6 +316,7 @@ fn selector_readback() -> TestResult {
                     channel: "default".into(),
                     priority: 1,
                     active: false,
+                    prevent_auto_hide: false,
                     views: ActivityViews {
                         compact_leading: Some(View::text(name, TextStyle::Label)),
                         minimal: Some(View::symbol("Clock")),

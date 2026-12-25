@@ -28,6 +28,7 @@ mod home_icon {
     pub const HOVER: &[u8] = outline!("M8 8l13 6-6 1-2 6ZM3 3l2 2m4-3v2M2 9h2m9-4 2-2");
     pub const MOTION: &[u8] = outline!("M8 6h13M4 12h14M2 18h12");
     pub const HIDE: &[u8] = outline!("M6 17a5 5 0 0 1 1-10h10a5 5 0 0 1 1 10M9 17h1m4 0h1");
+    pub const ACTIVITY: &[u8] = outline!("M2 12h5l3-8 4 16 3-8h5");
     pub const FULL: &[u8] = outline!("M3 9V4h5m8 0h5v5m0 6v5h-5m-8 0H3v-5");
     pub const MAX: &[u8] = outline!(
         "M8 9V5q0-2 2-2h10q2 0 2 2v8q0 2-2 2h-4M4 9h10q2 0 2 2v8q0 2-2 2H4q-2 0-2-2v-8q0-2 2-2Z"
@@ -973,6 +974,15 @@ impl Panel {
                 )),
             ))
             .child(setting_divider(c))
+            .when(env.auto_hide_dock, |group| {
+                group.child(switch(
+                    home_icon::ACTIVITY,
+                    "活动进行时保持显示",
+                    Some("允许插件在播放等活动进行期间让所在胶囊保持可见。仍遵循全屏和最大化隐藏设置。"),
+                    env.hide_policy.keep_visible_during_activity,
+                    Command::KeepVisibleDuringActivity,
+                )).child(setting_divider(c))
+            })
             .child(self.window_hide(WindowMode::Fullscreen, cx))
             .child(setting_divider(c))
             .child(self.window_hide(WindowMode::Maximized, cx))
