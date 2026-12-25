@@ -4,7 +4,7 @@
 
 ## 安装和选择
 
-需要支持 [`island.theme.apply`](theme.md)、`island.theme.update` 和 `theme_motion` 的宿主构建。示例的 `@min_host 0.4.13` 对应当前工作树版本；同版本的早期构建可能没有主题接口。正式发布时应将最低版本对齐到首个支持这些接口的发行版。
+示例使用 [`island.theme.apply`](theme.md)、`island.theme.update` 和 `theme_motion`，需要宿主 0.4.14 或更高版本。
 
 - **开发试用**：在仓库根目录用 Debug 或启用 `dev-tools` 的宿主运行 `.\target\debug\island.exe --dev-plugins .\examples\themes`。主题本身不发布 Activity，可搭配已有活动查看展开效果。
 - **本地安装**：用配套的 [CLI 打包并验签](../design/plugin-publishing.md#打包与发布)，再到「NodeLane Island 插件与偏好 → 已安装」导入生成的 `.island` 文件。

@@ -54,7 +54,7 @@ end
 
 ### 活动进行时保持显示
 
-Activity 的 `view(state)` 可返回布尔字段 `prevent_auto_hide`。下面的播控在收到播放状态事件后调用 `act:set { playing = playing }`。即使 `presentation` 为 `nil`，也要继续接收播放状态，才能从小黑条恢复。
+宿主 0.4.14 起，Activity 的 `view(state)` 可返回布尔字段 `prevent_auto_hide`。下面的播控在收到播放状态事件后调用 `act:set { playing = playing }`。即使 `presentation` 为 `nil`，也要继续接收播放状态，才能从小黑条恢复。
 
 ```lua
 local ui = island.ui

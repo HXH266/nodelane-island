@@ -1,4 +1,4 @@
-//! 商店串行处理变更；偏好进程按需加载已验签的展示图片。
+//! 插件包并行下载，商店线程串行复核并写入安装记录。
 mod assets;
 mod release;
 mod source;
@@ -37,6 +37,8 @@ use std::{
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const QUEUE_LIMIT: usize = 64;
+// 每个包最多 64 MiB，商店消费结果后才释放并发名额，避免积压整包内存。
+const DOWNLOAD_LIMIT: usize = 2;
 
 pub(super) fn bootstrap(config: &ConfigWriter) -> Result<()> {
     let exe = std::env::current_exe()?;
@@ -60,6 +62,7 @@ fn enable_new(config: &ConfigWriter, id: &str) -> Result<()> {
 
 enum Request {
     Action(Action),
+    Downloaded(String, Result<Vec<u8>>),
     Sync,
     CheckUpdates,
     Wake,
@@ -162,7 +165,7 @@ impl Service {
                     // 双击冷启动只读本机记录，不能让慢源把导入确认挡在网络请求后。
                     if normal_start {
                         state.checking = true;
-                        state.publish(false, None);
+                        state.publish(false);
                         state.check(Check::Refresh);
                     }
                     bootstrap?;
@@ -177,26 +180,42 @@ impl Service {
                     Ok(())
                 });
                 state.checking = false;
+                let mut announce = (result.is_ok() && !startup.is_empty()).then_some(send);
                 state.finish(result);
-                if !startup.is_empty()
-                    && let Err(error) = state.startup_notice(&startup, send)
-                {
-                    tracing::warn!(%error, "无法读取插件更新提醒记录");
-                }
-                while let Some(request) = state.receive(normal_start) {
+                let mut drains = Vec::<mpsc::Sender<()>>::new();
+                loop {
+                    // 只等启动自动更新，随后手动发起的下载不能拖住提醒。
+                    if announce.is_some()
+                        && !state.downloads.values().any(|d| d.automatic)
+                        && let Some(send) = announce.take()
+                        && let Err(error) = state.startup_notice(&startup, send)
+                    {
+                        tracing::warn!(%error, "无法读取插件更新提醒记录");
+                    }
+                    if state.downloads.is_empty() {
+                        for done in drains.drain(..) {
+                            let _ = done.send(());
+                        }
+                    }
+                    let Some(request) = state.receive(normal_start) else {
+                        break;
+                    };
                     if state.shared.stopping.load(Ordering::Acquire) {
                         break;
                     }
                     match request {
                         Request::Stop => break,
                         Request::Wake => continue,
-                        Request::Drained(done) => {
-                            let _ = done.send(());
+                        Request::Drained(done) => drains.push(done),
+                        Request::Downloaded(id, bytes) => {
+                            state.complete(&id, bytes);
+                            state.start_downloads();
+                            state.publish(false);
                         }
                         Request::CheckUpdates => {
                             if let Ok(local) = state.rescan() {
                                 if state.check(Check::Background) || local {
-                                    state.publish(false, None);
+                                    state.publish(false);
                                 }
                             } else {
                                 // 读取配置失败也要推迟下一次检查，避免到期后空转。
@@ -207,7 +226,7 @@ impl Service {
                             state.shared.syncing.store(false, Ordering::Release);
                             match state.rescan() {
                                 Ok(false) => continue,
-                                Ok(true) => state.publish(false, None),
+                                Ok(true) => state.publish(false),
                                 Err(e) if state.error.as_deref() != Some(&format!("{e:#}")) => {
                                     state.finish(Err(e))
                                 }
@@ -294,6 +313,30 @@ struct Detail {
     item: Item,
 }
 
+struct Download {
+    candidate: Candidate,
+    original: Option<Record>,
+    feed: Option<Feed>,
+    automatic: bool,
+    checked: bool,
+}
+
+impl Download {
+    fn fetch(&self) -> Result<Vec<u8>> {
+        let feed = self.feed.as_ref().context("插件源离线，请刷新")?;
+        let r = &self.candidate.package.release;
+        // 下架不会删除包文件。静默检查撤销在线确认后，取包前先复查上架状态。
+        if !self.checked {
+            ensure!(
+                feed.versions(&r.id)?.iter().any(|v| v.version == r.version),
+                "发行信息已变化，请刷新"
+            );
+        }
+        feed.download(&r.id, &r.version)
+            .with_context(|| format!("从「{}」下载失败", self.candidate.source.name))
+    }
+}
+
 // 单源直接复用当前线程的连接池，多源才并行分派。
 fn each_source(
     origins: &mut BTreeMap<String, Origin>,
@@ -339,8 +382,9 @@ struct State {
     detail: Option<Detail>,
     error: Option<String>,
     scan_error: Option<String>,
-    install_errors: BTreeMap<String, String>,
-    last_install: Option<(String, Result<(), String>)>,
+    downloads: BTreeMap<String, Arc<Download>>,
+    waiting: VecDeque<String>,
+    install_results: BTreeMap<String, Result<(), String>>,
 }
 
 impl State {
@@ -374,8 +418,9 @@ impl State {
             detail: None,
             error: None,
             scan_error: None,
-            install_errors: BTreeMap::new(),
-            last_install: None,
+            downloads: BTreeMap::new(),
+            waiting: VecDeque::new(),
+            install_results: BTreeMap::new(),
         })
     }
 
@@ -403,7 +448,7 @@ impl State {
 
     // 等待更新网络时，商店线程仍是快照、缓存和安装记录的唯一写入者。
     // 仅搜索和翻页能越过检查；其他命令（包括排空回执）保序且有界。
-    fn during_updates<T: Send>(&mut self, work: impl FnOnce() -> T + Send) -> T {
+    fn during_updates(&mut self, work: impl FnOnce() + Send) {
         let done = AtomicBool::new(false);
         let wake = self.tx.clone();
         thread::scope(|scope| {
@@ -428,57 +473,49 @@ impl State {
     }
 
     fn action(&mut self, action: Action) {
-        let install = match &action {
-            Action::Install(t) => Some(t.clone()),
-            _ => None,
-        };
         let refresh = matches!(action, Action::Refresh | Action::RefreshAll);
         if !action.quiet() {
             self.shared.lock().queued -= 1;
             self.error = None;
-            if let Some(ticket) = &install {
-                self.install_errors.remove(ticket);
+            // 重试时先清除旧回执，批次里失效的票据不能沿用上次的成功结果。
+            for ticket in action.install_tickets() {
+                self.install_results.remove(ticket);
             }
             self.checking |= refresh;
             if !refresh {
-                self.publish(true, install.as_deref());
+                self.publish(true);
             }
         }
         let result = self.handle(action);
         if refresh {
             self.checking = false;
         }
-        if let Some(ticket) = install {
-            let result = result.map_err(|e| format!("{e:#}"));
-            if let Err(error) = &result {
-                self.install_errors.insert(ticket.clone(), error.clone());
-            }
-            self.last_install = Some((ticket, result));
-            self.publish(false, None);
-        } else {
-            self.finish(result);
-        }
+        self.finish(result);
+    }
+
+    // 启动检查和下载结束后的提醒都按全部启用源选版，不受窗口中途切源影响。
+    fn startup_updates(&self) -> impl Iterator<Item = (&managed::Release, &Candidate, Item)> {
+        self.records.values().filter_map(|record| {
+            let old = record.current.as_ref()?;
+            let (candidate, item) = self.selected_from(&old.id, None, None)?;
+            (matches!(item.status, Status::Update | Status::Conflict)
+                && item
+                    .sources
+                    .iter()
+                    .any(|s| self.origins[&s.url].checked.contains(&old.id)))
+            .then_some((old, candidate, item))
+        })
     }
 
     fn startup_tickets(&self) -> (BTreeSet<String>, BTreeSet<String>) {
         let mut notice = BTreeSet::new();
         let mut automatic = BTreeSet::new();
         // 提醒可以包括冲突和换签。先冻结两份范围，搜索消除冲突也不能追加自动安装。
-        for old in self.records.values().filter_map(|r| r.current.as_ref()) {
-            let Some((candidate, item)) = self.selected(&old.id, None) else {
-                continue;
-            };
-            if matches!(item.status, Status::Update | Status::Conflict)
-                && item
-                    .sources
-                    .iter()
-                    .any(|s| self.origins[&s.url].checked.contains(&old.id))
-            {
-                if item.status == Status::Update && self.can_auto_update(old, candidate) {
-                    automatic.insert(item.ticket.clone());
-                }
-                notice.insert(item.ticket);
+        for (old, candidate, item) in self.startup_updates() {
+            if item.status == Status::Update && self.can_auto_update(old, candidate) {
+                automatic.insert(item.ticket.clone());
             }
+            notice.insert(item.ticket);
         }
         (notice, automatic)
     }
@@ -498,7 +535,7 @@ impl State {
         send: impl FnOnce(Input) -> bool,
     ) -> Result<()> {
         let catalog = self.shared.lock().catalog.clone();
-        if catalog.error.is_some() || catalog.updates.is_empty() {
+        if catalog.update_count == 0 {
             return Ok(());
         }
         let path = self.cache.join("notified.json");
@@ -507,12 +544,10 @@ impl State {
             .unwrap_or_default();
         // 启动提醒只数在线确认且高于已提醒记录的版本；角标仍含全部待处理项。
         let mut count = 0;
-        for item in catalog.updates.iter().filter(|i| {
-            startup.contains(&i.ticket)
-                && i.sources
-                    .iter()
-                    .any(|s| self.origins[&s.url].checked.contains(&i.id))
-        }) {
+        for (_, _, item) in self.startup_updates() {
+            if !startup.contains(&item.ticket) {
+                continue;
+            }
             let version = package::version(&item.version)?;
             if seen.get(&item.id).is_none_or(|old| *old < version) {
                 seen.insert(item.id.clone(), version);
@@ -605,19 +640,28 @@ impl State {
         self.sources = sources;
     }
 
-    fn filtered(&self) -> impl Iterator<Item = &Origin> {
+    fn filtered<'a>(&'a self, filter: Option<&'a str>) -> impl Iterator<Item = &'a Origin> {
         self.sources
             .iter()
-            .filter(|s| self.filter.as_ref().is_none_or(|url| url == &s.url))
+            .filter(move |s| filter.is_none_or(|url| url == s.url))
             .filter_map(|s| self.origins.get(&s.url))
     }
 
     fn selected(&self, id: &str, chosen: Option<&str>) -> Option<(&Candidate, Item)> {
+        self.selected_from(id, chosen, self.filter.as_deref())
+    }
+
+    fn selected_from<'a>(
+        &'a self,
+        id: &str,
+        chosen: Option<&str>,
+        filter: Option<&'a str>,
+    ) -> Option<(&'a Candidate, Item)> {
         let record = self.records.get(id);
         let installed = record.is_some_and(|r| r.current.is_some());
         // 已安装项可立即使用刚启用源的签名缓存；其他 ID 只允许当前搜索命中的源参与。
         let candidates = self
-            .filtered()
+            .filtered(filter)
             .filter(|o| installed || o.search.visible.contains(id))
             .filter_map(|o| o.items.get(id))
             .flatten();
@@ -640,7 +684,10 @@ impl State {
             }
         }
         // 按首次展示顺序去重，补查恢复的 ID 追加到末尾，缺少可用版本时不占位。
-        let mut visible: BTreeSet<_> = self.filtered().flat_map(|o| &o.search.visible).collect();
+        let mut visible: BTreeSet<_> = self
+            .filtered(self.filter.as_deref())
+            .flat_map(|o| &o.search.visible)
+            .collect();
         order.retain(|id| visible.remove(id));
         order.extend(visible.into_iter().cloned());
         let mut items = Vec::with_capacity(order.len());
@@ -655,16 +702,16 @@ impl State {
         items
     }
 
-    fn publish(&mut self, busy: bool, ticket: Option<&str>) {
+    fn publish(&mut self, busy: bool) {
         let items = self.discovery_items();
         let installed = self.records.values().filter_map(|r| r.current.as_ref());
         let managed: BTreeSet<_> = installed.clone().map(|r| r.id.clone()).collect();
-        let origins: Vec<_> = self.filtered().collect();
+        let origins: Vec<_> = self.filtered(self.filter.as_deref()).collect();
         let decorate = |mut item: Item| {
-            if let Some(message) = self.install_errors.get(&item.ticket) {
+            if let Some(Err(message)) = self.install_results.get(&item.ticket) {
                 item.error = Some(message.clone());
             }
-            if ticket == Some(&item.ticket) {
+            if self.downloads.contains_key(&item.id) {
                 item.status = Status::Busy;
             }
             item
@@ -727,7 +774,12 @@ impl State {
             auto_update: self.auto_update == Some(true),
             managed,
             detail: self.detail.as_ref().map(|d| decorate(d.item.clone())),
-            last_install: self.last_install.clone(),
+            installing: self
+                .downloads
+                .iter()
+                .map(|(id, d)| (id.clone(), d.candidate.ticket.clone()))
+                .collect(),
+            install_results: self.install_results.clone(),
             more: origins.iter().any(|o| o.search.more),
             checking: self.checking,
             busy,
@@ -744,7 +796,7 @@ impl State {
         if let Err(e) = result {
             self.error = Some(format!("{e:#}"));
         }
-        self.publish(false, None);
+        self.publish(false);
     }
 
     fn check(&mut self, check: Check) -> bool {
@@ -837,50 +889,80 @@ impl State {
         changed
     }
 
-    fn download(&mut self, candidate: &Candidate) -> Result<()> {
-        let r = &candidate.package.release;
-        // 一次安装只请求选定源，直接把该源的失败原因交给用户。
-        let origin = self
-            .origins
-            .get(&candidate.source.url)
-            .context("插件源已停用")?;
-        let feed = origin.feed.clone().context("插件源离线，请刷新")?;
-        // 下架不会删除包文件。静默检查发现未安装项变更后，在用户确认时才复查上架状态。
-        if !origin.checked.contains(&r.id) {
-            ensure!(
-                feed.versions(&r.id)?.iter().any(|v| v.version == r.version),
-                "发行信息已变化，请刷新"
-            );
-        }
-        let download = || {
-            feed.download(&r.id, &r.version)
-                .with_context(|| format!("从「{}」下载失败", candidate.source.name))
+    fn download(&mut self, candidate: Candidate) -> Result<()> {
+        let id = candidate.package.release.id.clone();
+        ensure!(!self.downloads.contains_key(&id), "该插件正在安装");
+        // 受理时固定来源、签名清单和原安装记录，手动安装不跟随之后的搜索和源编辑。
+        let origin = &self.origins[&candidate.source.url];
+        let download = Download {
+            original: self.records.get(&id).cloned(),
+            feed: origin.feed.clone(),
+            checked: origin.checked.contains(&id),
+            automatic: self.checking,
+            candidate,
         };
-        let bytes = if self.checking {
-            // 启动下载不占用搜索；期间搜索可能发现下架、换版或冲突，落盘前复核原票据。
-            let original = self.records[&r.id].clone();
-            let bytes = self.during_updates(download)?;
-            self.sync()?;
-            ensure!(
-                self.auto_update == Some(true)
-                    && self.records.get(&r.id) == Some(&original)
-                    && self.selected(&r.id, None).is_some_and(|(_, item)| {
-                        item.status == Status::Update && item.ticket == candidate.ticket
-                    })
-                    && self.origins[&candidate.source.url].checked.contains(&r.id),
-                "插件更新已变化，请重新检查"
-            );
-            bytes
-        } else {
-            download()?
-        };
-        ensure!(!self.shared.stopping.load(Ordering::Acquire), "商店已关闭");
-        self.apply_package(candidate, &bytes)
+        self.downloads.insert(id.clone(), Arc::new(download));
+        self.waiting.push_back(id);
+        self.start_downloads();
+        Ok(())
     }
 
-    fn apply_package(&self, c: &Candidate, bytes: &[u8]) -> Result<()> {
+    fn start_downloads(&mut self) {
+        while self.downloads.len() - self.waiting.len() < DOWNLOAD_LIMIT
+            && let Some(id) = self.waiting.pop_front()
+        {
+            let job = self.downloads[&id].clone();
+            let tx = self.tx.clone();
+            if let Err(error) = thread::Builder::new()
+                .name(format!("Island download {id}"))
+                .spawn(move || {
+                    let result = job.fetch();
+                    let _ = tx.send(Request::Downloaded(
+                        job.candidate.package.release.id.clone(),
+                        result,
+                    ));
+                })
+            {
+                self.complete(&id, Err(error.into()));
+            }
+        }
+    }
+
+    fn complete(&mut self, id: &str, bytes: Result<Vec<u8>>) {
+        let job = self.downloads.remove(id).expect("下载任务在回执前保留");
+        let candidate = &job.candidate;
+        let result = bytes.and_then(|bytes| {
+            if job.automatic {
+                // 只有启动自动更新需要重新确认全源选版、在线资格和自动更新开关。
+                self.sync()?;
+                ensure!(
+                    self.auto_update == Some(true)
+                        && self.records.get(id) == job.original.as_ref()
+                        && self.selected_from(id, None, None).is_some_and(|(_, item)| {
+                            item.status == Status::Update && item.ticket == candidate.ticket
+                        })
+                        && self.origins[&candidate.source.url].checked.contains(id),
+                    "插件更新已变化，请重新检查"
+                );
+            }
+            let current = job.original.as_ref().and_then(|r| r.current.as_ref());
+            self.apply_package(candidate, &bytes, current)
+        });
+        // 启用设置写入失败时安装记录也可能已经生效。
+        let result = self.records().and(result);
+        self.install_results.insert(
+            candidate.ticket.clone(),
+            result.map_err(|e| format!("{}：{e:#}", candidate.package.release.name)),
+        );
+    }
+
+    fn apply_package(
+        &self,
+        c: &Candidate,
+        bytes: &[u8],
+        current: Option<&managed::Release>,
+    ) -> Result<()> {
         let id = &c.package.release.id;
-        let current = self.records.get(id).and_then(|r| r.current.as_ref());
         if !c.install(
             &self.root,
             bytes,
@@ -911,13 +993,16 @@ impl State {
             let Some((candidate, item)) = self.selected(&id, None) else {
                 continue;
             };
-            if item.status != Status::Update || !tickets.remove(&item.ticket) {
+            if self.downloads.contains_key(&id)
+                || item.status != Status::Update
+                || !tickets.remove(&item.ticket)
+            {
                 continue;
             }
             if self.checking && !self.can_auto_update(old, candidate) {
                 continue;
             }
-            self.install_batch_item(candidate.clone())?;
+            self.download(candidate.clone())?;
         }
         ensure!(
             self.checking || tickets.is_empty(),
@@ -928,7 +1013,7 @@ impl State {
 
     fn install_selected(&mut self, tickets: Vec<String>) -> Result<()> {
         let mut pending = BTreeSet::from_iter(tickets);
-        // 只认发现列表里可新装的原票据。配置或记录可能在排队、下载期间变化，逐项重新选版。
+        // 只认发现列表里可新装的原票据，受理整批时逐项重新选版。
         let shown = self.shared.lock().catalog.clone();
         self.sync()?;
         for item in &shown.items {
@@ -936,32 +1021,22 @@ impl State {
                 break;
             }
             if item.status == Status::Install
+                && !self.downloads.contains_key(&item.id)
                 && pending.contains(&item.ticket)
                 && let Some((candidate, current)) = self.selected(&item.id, None)
                 && current.status == Status::Install
                 && current.ticket == item.ticket
             {
                 pending.remove(&item.ticket);
-                self.install_batch_item(candidate.clone())?;
+                self.download(candidate.clone())?;
             }
         }
         ensure!(pending.is_empty(), "部分插件已变化，请刷新后重试");
         Ok(())
     }
 
-    fn install_batch_item(&mut self, candidate: Candidate) -> Result<()> {
-        self.install_errors.remove(&candidate.ticket);
-        self.publish(!self.checking, Some(&candidate.ticket));
-        if let Err(e) = self.download(&candidate) {
-            self.install_errors
-                .insert(candidate.ticket, format!("{e:#}"));
-        }
-        self.sync()?;
-        Ok(())
-    }
-
     fn install(&mut self, ticket: &str) -> Result<()> {
-        let result = if self
+        if self
             .detail
             .as_ref()
             .is_some_and(|d| d.item.ticket == ticket && d.local.is_some())
@@ -969,14 +1044,24 @@ impl State {
             self.records()?;
             let detail = self.detail.as_ref().expect("已确认本地包详情");
             let c = &detail.selected;
+            let record = self.records.get(&detail.item.id);
             ensure!(
-                matches!(
-                    c.item(self.records.get(&detail.item.id)).status,
-                    Status::Install | Status::Update
-                ),
+                !self.downloads.contains_key(&detail.item.id),
+                "该插件正在安装"
+            );
+            ensure!(
+                matches!(c.item(record).status, Status::Install | Status::Update),
                 "此包无法安装"
             );
-            self.apply_package(c, detail.local.as_deref().expect("local import"))
+            let result = self.apply_package(
+                c,
+                detail.local.as_deref().expect("local import"),
+                record.and_then(|r| r.current.as_ref()),
+            );
+            self.records()?;
+            result?;
+            self.install_results.insert(ticket.to_owned(), Ok(()));
+            Ok(())
         } else {
             self.sync()?;
             let chosen = self
@@ -985,7 +1070,7 @@ impl State {
                 .filter(|d| d.item.ticket == ticket)
                 .and_then(|d| d.item.selected_url.as_deref());
             let id = self
-                .filtered()
+                .filtered(self.filter.as_deref())
                 .flat_map(|o| o.items.values().flatten())
                 .find(|c| c.ticket == ticket)
                 .map(|c| c.package.release.id.as_str())
@@ -997,10 +1082,8 @@ impl State {
                 item.ticket == ticket && matches!(item.status, Status::Install | Status::Update),
                 "请重新选择安装来源"
             );
-            self.download(&candidate.clone())
-        };
-        self.records()?;
-        result
+            self.download(candidate.clone())
+        }
     }
 
     fn edit_sources(&mut self, edit: impl FnOnce(&mut Vec<Source>) -> Result<()>) -> Result<()> {
@@ -1142,7 +1225,7 @@ impl State {
                     self.filter = None;
                 }
                 // 先发布本轮筛选，避免发现页在全源检查期间提交旧来源。
-                self.publish(false, None);
+                self.publish(false);
                 self.check(Check::Refresh);
             }
             Action::Filter(url) => {
@@ -1173,7 +1256,17 @@ impl State {
                 let item = candidate.item(self.records.get(&candidate.package.release.id));
                 self.open(candidate, item, Some(bytes));
             }
-            Action::Install(ticket) => self.install(&ticket)?,
+            Action::Install(ticket) => {
+                // 重复提交同一票据时，仍由原下载回执，不提前报错。
+                if let Err(e) = self.install(&ticket)
+                    && !self
+                        .downloads
+                        .values()
+                        .any(|d| d.candidate.ticket == ticket)
+                {
+                    self.install_results.insert(ticket, Err(format!("{e:#}")));
+                }
+            }
             Action::InstallSelected(tickets) => self.install_selected(tickets)?,
             Action::UpdateAll(tickets) => self.update_all(tickets.into_iter().collect())?,
             Action::AutoUpdate(enabled) => {
@@ -1186,6 +1279,7 @@ impl State {
                 self.auto_update = Some(enabled);
             }
             Action::Uninstall(id) => {
+                ensure!(!self.downloads.contains_key(&id), "该插件正在安装");
                 ensure!(
                     self.records.get(&id).is_some_and(|r| r.current.is_some()),
                     "插件未安装"

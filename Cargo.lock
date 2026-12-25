@@ -2570,7 +2570,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
 name = "island"
-version = "0.4.13"
+version = "0.4.14"
 dependencies = [
  "anyhow",
  "html5ever",
@@ -2591,11 +2591,11 @@ dependencies = [
 
 [[package]]
 name = "island-core"
-version = "0.4.13"
+version = "0.4.14"
 
 [[package]]
 name = "island-http"
-version = "0.4.13"
+version = "0.4.14"
 dependencies = [
  "curl",
  "ring",
@@ -2606,18 +2606,18 @@ dependencies = [
 
 [[package]]
 name = "island-native-dep"
-version = "0.4.13"
+version = "0.4.14"
 
 [[package]]
 name = "island-native-fixture"
-version = "0.4.13"
+version = "0.4.14"
 dependencies = [
  "windows 0.62.2",
 ]
 
 [[package]]
 name = "island-preferences"
-version = "0.4.13"
+version = "0.4.14"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -2638,7 +2638,7 @@ dependencies = [
 
 [[package]]
 name = "island-script"
-version = "0.4.13"
+version = "0.4.14"
 dependencies = [
  "base64 0.22.1",
  "image",
@@ -2664,7 +2664,7 @@ dependencies = [
 
 [[package]]
 name = "island-win"
-version = "0.4.13"
+version = "0.4.14"
 dependencies = [
  "island-core",
  "regex",

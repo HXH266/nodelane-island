@@ -801,9 +801,9 @@ fn plugins() {
     keypress(&prefs, "escape");
     shot(&prefs, "update-failed");
     assert!(drive(&prefs, |p, _, _| p
-        .install_error
-        .as_ref()
-        .is_some_and(|(t, _)| t == "clock:1.2.0")
+        .install_errors
+        .front()
+        .is_some_and(|t| t == "clock:1.2.0")
         && p.snapshot.store.updates[1].installed.as_deref()
             == Some("0.1.0")));
     // 另一票据成功后再重试原票据，不能遗漏原错误或误删其他服务的错误。
@@ -816,11 +816,11 @@ fn plugins() {
     shot(&prefs, "updated");
     assert!(drive(&prefs, |p, _, _| p.snapshot.store.updates.len() == 1
         && p.snapshot.store.items.iter().all(|i| i.id != "timer")
-        && p.install_error.is_none()
+        && p.install_errors.is_empty()
         && p.snapshot.store.updates[0].error.is_some()));
     click(&prefs, 452., 300.);
     store_receipt(&prefs);
-    assert!(drive(&prefs, |p, _, _| p.install_error.is_none()
+    assert!(drive(&prefs, |p, _, _| p.install_errors.is_empty()
         && p.snapshot.store.updates.is_empty()
         && p.snapshot.store.update_count == 0));
     shot(&prefs, "updates-empty");
@@ -1179,19 +1179,17 @@ fn welcome_install() {
     )));
     drive(&prefs, |_, w, _| w.resize(layout::MIN));
     shot(&prefs, "welcome-compact");
-    let hold = gate.lock().unwrap();
     click(&prefs, 595., 447.);
     click(&prefs, 595., 447.);
-    drive(&prefs, |p, _, cx| {
-        let store = Arc::make_mut(&mut Arc::make_mut(&mut p.snapshot).store);
-        store.busy = true;
-        store.items[0].status = island_core::prefs::store::Status::Busy;
-        cx.notify();
-    });
-    shot(&prefs, "welcome-installing");
-    drop(hold);
     store_receipt(&prefs);
+    shot(&prefs, "welcome-installing");
+    assert!(drive(&prefs, |p, _, _| !p.store_busy() && p.installing_selected()));
     drive(&prefs, |_, w, _| w.resize(layout::DEFAULT));
+    settle(&prefs);
+    // 前两项还在下载时可继续选择并提交第三项。
+    click(&prefs, 1015., 344.);
+    click(&prefs, 1010., 708.);
+    store_receipt(&prefs);
     shot(&prefs, "welcome-partial");
     // 商店安装回执先于运行时插件清单到达。
     drive(&prefs, |p, _, cx| {
@@ -1208,12 +1206,13 @@ fn welcome_install() {
     store_receipt(&prefs);
     shot(&prefs, "welcome-complete");
     assert!(drive(&prefs, |p, _, _| p.market.welcome.is_none()
-        && p.snapshot.store.managed.len() == 2));
+        && p.snapshot.store.managed.len() == 3));
     let mut batches = rx.try_iter().filter_map(|c| match c {
         Command::Store(Action::InstallSelected(t)) => Some(t),
         _ => None,
     });
     assert_eq!(batches.next().unwrap(), ["timer:1.2.0", "clock:1.2.0"]);
+    assert_eq!(batches.next().unwrap(), ["music:1.2.0"]);
     assert_eq!(batches.next().unwrap(), ["clock:1.2.0"]);
     assert!(batches.next().is_none());
     click(&prefs, 717., 700.);
@@ -1225,6 +1224,32 @@ fn welcome_install() {
         .session
         .as_ref()
         .is_some_and(|s| &*s.plugin == "clock")));
+    prefs.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "私有桌面检查首装跳过后搜索，已离开列表的失败项仍逐条提示"]
+fn welcome_download_errors() {
+    let (prefs, _rx) = window(Target::Welcome);
+    store_receipt(&prefs);
+    click(&prefs, 1040., 47.);
+    store_receipt(&prefs);
+    // 一项已换版，另两项已受理，不能因过期票据丢弃整批回执。
+    receipt(&prefs, |p, cx| {
+        let tickets = ["timer:1.2.0", "clock:1.2.0", "music:1.1.0"].map(String::from);
+        p.post(Command::Store(Action::InstallSelected(tickets.into())), cx)
+    });
+    assert!(drive(&prefs, |p, _, _| p.snapshot.store.error.is_some()));
+    click(&prefs, 910., 708.);
+    assert!(drive(&prefs, |p, _, _| p.market.welcome.is_none()
+        && p.installing_selected()));
+    click(&prefs, 946., 99.);
+    type_input(&prefs, "不存在");
+    keypress(&prefs, "enter");
+    store_receipt(&prefs);
+    assert!(drive(&prefs, |p, _, cx| p.snapshot.store.items.is_empty()
+        && p.install_errors == ["timer:1.2.0", "clock:1.2.0"]
+        && p.install_error_bar(cx).is_some()));
     prefs.shutdown().unwrap();
 }
 

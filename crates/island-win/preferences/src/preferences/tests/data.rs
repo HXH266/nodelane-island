@@ -561,9 +561,20 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
             }
         }
         Command::Store(Action::Discover(query, ..)) if !query.is_empty() => {
-            Arc::make_mut(&mut s.store)
+            let store = Arc::make_mut(&mut s.store);
+            store
                 .items
                 .retain(|i| i.name.contains(query) || i.tags.iter().any(|t| t.contains(query)));
+            // 搜索快照与离开列表的下载失败同时送达。
+            store.installing.retain(|id, ticket| {
+                if store.items.iter().any(|i| i.id == *id) {
+                    return true;
+                }
+                store
+                    .install_results
+                    .insert(ticket.clone(), Err(format!("{id}：下载失败")));
+                false
+            });
         }
         Command::Store(Action::More) => {
             let store = Arc::make_mut(&mut s.store);
@@ -572,19 +583,38 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
         }
         Command::Store(Action::InstallSelected(tickets)) => {
             let store = Arc::make_mut(&mut s.store);
+            // 首批仅回执受理，下一次提交或搜索时再返回下载结果。
+            let first = store.installing.is_empty() && store.install_results.is_empty();
+            if tickets
+                .iter()
+                .any(|t| !store.items.iter().any(|i| i.ticket == *t))
+            {
+                store.error = Some("部分插件已变化，请刷新后重试".into());
+            }
             for item in &mut store.items {
-                if !tickets.contains(&item.ticket) {
+                if !tickets.contains(&item.ticket) && store.installing.remove(&item.id).is_none() {
+                    continue;
+                }
+                if first {
+                    store
+                        .installing
+                        .insert(item.id.clone(), item.ticket.clone());
+                    item.status = Status::Busy;
                     continue;
                 }
                 // 专注时钟首次下载失败，重试才能成功。
                 if item.id == "clock" && item.error.is_none() {
-                    item.error = Some("下载失败，请稍后重试".into());
+                    item.status = Status::Install;
+                    item.error = Some(format!("{}：下载失败，请稍后重试", item.name));
                 } else {
                     item.error = None;
                     item.installed = Some(item.version.clone());
                     item.status = Status::Installed;
                     store.managed.insert(item.id.clone());
                 }
+                store
+                    .install_results
+                    .insert(item.ticket.clone(), item.error.clone().map_or(Ok(()), Err));
             }
             s.plugins = catalog()
                 .plugins
@@ -607,8 +637,10 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
                     .iter_mut()
                     .find(|i| i.ticket == *ticket && i.error.is_none())
             {
-                let error = "下载失败，请稍后重试".to_owned();
-                store.last_install = Some((ticket.clone(), Err(error.clone())));
+                let error = format!("{}：下载失败，请稍后重试", item.name);
+                store
+                    .install_results
+                    .insert(ticket.clone(), Err(error.clone()));
                 item.error = Some(error);
                 return;
             }
@@ -622,7 +654,7 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
                 item.status = Status::Installed;
                 store.managed.insert(item.id.clone());
             }
-            store.last_install = Some((ticket.clone(), Ok(())));
+            store.install_results.insert(ticket.clone(), Ok(()));
             store.updates.retain(|i| i.ticket != *ticket);
             store.update_count = store.updates.len();
         }

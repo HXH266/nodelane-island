@@ -153,9 +153,7 @@ impl Panel {
     }
 
     pub fn skip_welcome(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.store_request, Some((_, Action::InstallSelected(_))))
-            && self.market.welcome.take().is_some()
-        {
+        if self.market.welcome.take().is_some() {
             if !self.market.open() && self.detail.is_none() {
                 self.focus.focus(w, cx);
             }
@@ -163,28 +161,32 @@ impl Panel {
         }
     }
 
+    // 保留在途票据以便失败时重试，下一批只提交仍可安装的勾选项。
+    fn selected_installs(&self) -> impl Iterator<Item = &Item> {
+        self.snapshot
+            .store
+            .items
+            .iter()
+            .filter(|i| self.market.checked(i) && selectable(i))
+    }
+
     fn install_selected(&mut self, cx: &mut Context<Self>) {
-        // 连续输入或快照可能先于下一帧，不能提交绘制时捕获的旧选择。
-        let items = &self.snapshot.store.items;
-        if let Some(tickets) = &self.market.welcome
-            && !tickets.is_empty()
+        let tickets: Vec<_> = self.selected_installs().map(|i| i.ticket.clone()).collect();
+        if !tickets.is_empty()
             && !self.market.search[DISCOVER].read(cx).is_composing()
             && self.snapshot.config_error.is_none()
-            && tickets
-                .iter()
-                .all(|t| items.iter().any(|i| i.ticket == *t && selectable(i)))
         {
-            self.send(Command::Store(Action::InstallSelected(tickets.clone())), cx);
+            self.send(Command::Store(Action::InstallSelected(tickets)), cx);
         }
     }
 
     pub fn welcome_bar(&self, pad: Pixels, cx: &Context<Self>) -> Option<Div> {
-        let selected = self.market.welcome.as_ref()?;
+        self.market.welcome.as_ref()?;
         if self.page != Page::Store || self.detail.is_some() {
             return None;
         }
-        let installing = matches!(self.store_request, Some((_, Action::InstallSelected(_))));
-        let count = selected.len();
+        let count = self.selected_installs().count();
+        let installing = self.installing_selected() && (count == 0 || self.store_request.is_some());
         let label = if installing {
             "正在安装…".into()
         } else {
@@ -211,7 +213,6 @@ impl Panel {
                 .child(LiveRegion::new("welcome-hint", hint).flex_1().min_w_0())
                 .child(
                     button("skip", "跳过")
-                        .disabled(installing)
                         .on_click(cx.listener(|p, _, w, cx| p.skip_welcome(w, cx))),
                 )
                 .child(
@@ -314,7 +315,14 @@ impl Panel {
     }
 
     pub fn install_error_bar(&self, cx: &Context<Self>) -> Option<Div> {
-        let (ticket, reason) = self.install_error.as_ref()?;
+        let ticket = self.install_errors.front()?;
+        let reason = self
+            .snapshot
+            .store
+            .install_results
+            .get(ticket)?
+            .as_ref()
+            .err()?;
         // 匹配的详情已有就地错误。在源管理等其他浮层中仍须让失败提示可见、可关闭。
         if matches!(self.market.layer, Some((Layer::Store, _)))
             && self
@@ -330,7 +338,7 @@ impl Panel {
             info_bar(self.colors, Severity::Error, reason.clone()).child(
                 icon_button("dismiss-install", "\u{e711}", "关闭安装提示").on_click(cx.listener(
                     |p, _, _, cx| {
-                        p.install_error = None;
+                        p.install_errors.pop_front();
                         cx.notify();
                     },
                 )),
@@ -610,7 +618,9 @@ impl Panel {
                 }
                 // 分类只切换视图，首装时允许跨分类勾选，搜索和换版仍需裁剪失效票据。
                 if tab == UPDATES && item.status == Status::Update
-                    || self.market.checked(item) && selectable(item)
+                    || tab == DISCOVER
+                        && self.market.checked(item)
+                        && (selectable(item) || item.status == Status::Busy)
                 {
                     tickets.push(item.ticket.clone());
                 }
@@ -642,7 +652,7 @@ impl Panel {
             && !composing
             && let Some(selected) = &mut self.market.welcome
         {
-            // 预编辑拼音和处理中的 Busy 都是临时状态，等选词或最终回执再裁剪。
+            // 等输入法选词后再裁剪，避免临时拼音清空选择。
             *selected = tickets;
         }
         let searching = self.market.queued.is_some()
@@ -892,12 +902,9 @@ impl Panel {
             .when(self.market.checked(item), |d| d.border_color(c.accent))
             .child(link)
             .when_some(
-                item.error.clone().filter(|_| {
-                    !self
-                        .install_error
-                        .as_ref()
-                        .is_some_and(|(ticket, _)| *ticket == item.ticket)
-                }),
+                item.error
+                    .clone()
+                    .filter(|_| self.install_errors.front() != Some(&item.ticket)),
                 |d, e| d.child(caption(c, e).px(space::CARD_X).text_color(c.danger)),
             )
             .child(

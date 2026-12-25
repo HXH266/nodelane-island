@@ -4,7 +4,7 @@
 @name 暮汐
 @version 1.0.0
 @api 1
-@min_host 0.4.13
+@min_host 0.4.14
 @description 海青与暮紫相接的半透明主题。展开时一线暖光沿液桥掠过，收起时沿原路退回。
 @icon QuietHours
 @tags 系统 主题

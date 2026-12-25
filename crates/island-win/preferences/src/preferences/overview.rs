@@ -78,7 +78,9 @@ fn parking(s: &Snapshot) -> Parking<'_> {
                     id: id.clone(),
                     active: active.remove(id).is_some(),
                 }),
-                None if complete => result.expired.push(id.clone()),
+                None if complete && !s.store.installing.contains_key(id.plugin.as_ref()) => {
+                    result.expired.push(id.clone())
+                }
                 // 混合组只归位可见成员；离线成员的位置留给下次启动。
                 _ => {}
             }

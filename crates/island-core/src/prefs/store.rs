@@ -129,10 +129,12 @@ pub struct Catalog {
     pub auto_update: bool,
     pub managed: BTreeSet<String>,
     pub detail: Option<Item>,
-    /// 更新成功后候选会离开列表，仍须能用提交时的票据确认结果。
-    pub last_install: Option<(String, Result<(), String>)>,
+    /// 按插件 ID 占用安装位，换筛选、换票据或重新开窗仍能识别同一插件。
+    pub installing: BTreeMap<String, String>,
+    /// 消息可能合并，按原票据分别确认已离开列表的结果。
+    pub install_results: BTreeMap<String, Result<(), String>>,
     pub more: bool,
-    /// 更新检查和启动自动安装占用变更通道，发现和翻页仍可提交。
+    /// 更新检查期间仍可搜索和翻页。下载不占用检查或交互请求。
     pub checking: bool,
     pub busy: bool,
     pub error: Option<String>,
@@ -154,7 +156,8 @@ impl Default for Catalog {
             auto_update: DEFAULT_AUTO_UPDATE,
             managed: BTreeSet::new(),
             detail: None,
-            last_install: None,
+            installing: BTreeMap::new(),
+            install_results: BTreeMap::new(),
             more: false,
             checking: false,
             busy: false,
@@ -195,6 +198,14 @@ pub enum Action {
 }
 
 impl Action {
+    pub fn install_tickets(&self) -> &[String] {
+        match self {
+            Self::Install(ticket) => std::slice::from_ref(ticket),
+            Self::InstallSelected(tickets) | Self::UpdateAll(tickets) => tickets,
+            _ => &[],
+        }
+    }
+
     /// 释放详情不占用商店的交互请求槽。
     pub fn quiet(&self) -> bool {
         matches!(self, Self::CloseDetail)

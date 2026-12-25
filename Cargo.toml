@@ -16,7 +16,7 @@ resolver = "3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 
 [workspace.package]
-version = "0.4.13"
+version = "0.4.14"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-only"

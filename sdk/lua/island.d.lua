@@ -369,7 +369,7 @@
 ---@field color? IslandColor # 图文颜色，默认 p.color.secondary。
 
 ---@class IslandActivityViews: IslandViews
----@field prevent_auto_hide? boolean # 请求暂停所在胶囊的自动隐藏，仅对可见单元生效。每次求值默认 false，受用户策略限制。
+---@field prevent_auto_hide? boolean # 0.4.14 起，请求暂停所在胶囊的自动隐藏，仅对可见单元生效。每次求值默认 false，受用户策略限制。
 ---@field active? boolean # 0.4.2 起，按需渠道中活跃的 Activity 自动参与 Dock 仲裁。每次求值默认 false。
 
 ---@class IslandActivitySpec
@@ -996,7 +996,7 @@
 ---@field secrets IslandSecrets
 ---@field notifications IslandNotifications
 ---@field positioning IslandPositioning # Host 0.4.13+.
----@field theme IslandTheme
+---@field theme IslandTheme # Host 0.4.14+.
 ---@field log IslandLog
 ---@field settings table<string, any> # Only declared keys, with validated overrides applied to Header defaults.
 island = {}

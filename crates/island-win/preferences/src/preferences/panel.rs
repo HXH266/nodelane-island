@@ -18,11 +18,14 @@ use gpui_component::{
 use island_core::{
     activity::ChannelId,
     prefs::{
-        store::{Action, Status},
+        store::Action,
         window::{AppUpdate, Open},
     },
 };
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::Arc,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Page {
@@ -78,8 +81,9 @@ pub(super) struct Panel {
     pub submitted: HashSet<u64>,
     tracking_channels: bool,
     pub error: Option<Arc<str>>,
-    pub install_error: Option<(String, String)>,
+    pub install_errors: VecDeque<String>,
     pub store_request: Option<(u64, Action)>,
+    install_requests: Vec<Action>,
     check_request: Option<u64>,
     update_serial: u64,
     install_serial: u64,
@@ -177,8 +181,9 @@ impl Panel {
             submitted: HashSet::new(),
             tracking_channels: false,
             error: None,
-            install_error: None,
+            install_errors: VecDeque::new(),
             store_request: None,
+            install_requests: Vec::new(),
             check_request: None,
             update_serial: 0,
             install_serial: 0,
@@ -288,12 +293,9 @@ impl Panel {
             cx.notify();
         }
         if let Some(action) = request {
-            if matches!(
-                action,
-                Action::Install(_) | Action::InstallSelected(_) | Action::UpdateAll(_)
-            ) {
+            if !action.install_tickets().is_empty() {
                 // 全局提示只跟随本次安装；其他票据的错误仍由各自的卡片展示。
-                self.install_error = None;
+                self.install_errors.clear();
             }
             self.message = None;
             if matches!(action, Action::Refresh | Action::RefreshAll) {
@@ -308,6 +310,14 @@ impl Panel {
 
     pub fn store_busy(&self) -> bool {
         self.search_busy() || self.check_request.is_some() || self.snapshot.store.checking
+    }
+
+    pub fn installing_selected(&self) -> bool {
+        matches!(self.store_request, Some((_, Action::InstallSelected(_))))
+            || self
+                .install_requests
+                .iter()
+                .any(|a| matches!(a, Action::InstallSelected(_)))
     }
 
     pub fn search_busy(&self) -> bool {
@@ -542,10 +552,22 @@ impl Panel {
             {
                 self.completed("已检查更新".into(), cx);
             }
+            // 过期票据会让整批报错，已受理的下载仍须等回执。
             if let Some((_, action)) = delivered
-                && accepted
+                && (accepted || !action.install_tickets().is_empty())
             {
+                self.install_requests.push(action);
+            }
+            let pending =
+                |ticket: &String| self.snapshot.store.installing.values().any(|t| t == ticket);
+            let actions: Vec<_> = self
+                .install_requests
+                .extract_if(.., |action| !action.install_tickets().iter().any(pending))
+                .collect();
+            for action in actions {
                 let catalog = &self.snapshot.store;
+                let installed =
+                    |ticket: &String| matches!(catalog.install_results.get(ticket), Some(Ok(())));
                 let success = match action {
                     Action::Install(ticket) => {
                         let item = catalog
@@ -556,16 +578,15 @@ impl Panel {
                             // 更新完成后，列表可能只剩先前失败的另一个插件。用原票据标明完成对象。
                             .chain(&previous.updates)
                             .chain(&previous.detail)
+                            .chain(&previous.items)
                             .find(|i| i.ticket == ticket);
-                        match &catalog.last_install {
-                            Some((key, Ok(()))) if key == &ticket => Some(item.map_or_else(
-                                || "插件已更新".into(),
+                        match catalog.install_results.get(&ticket) {
+                            Some(Ok(())) => Some(item.map_or_else(
+                                || "插件已安装".into(),
                                 |i| format!("已安装 {} {}", i.name, i.version),
                             )),
-                            Some((key, Err(e))) if key == &ticket => {
-                                let message =
-                                    item.map_or_else(|| e.clone(), |i| format!("{}：{e}", i.name));
-                                self.install_error = Some((ticket, message));
+                            Some(Err(_)) => {
+                                self.install_errors.push_back(ticket);
                                 None
                             }
                             _ => None,
@@ -589,22 +610,37 @@ impl Panel {
                     }
                     Action::RemoveSource(_) => Some("已移除插件源".into()),
                     // 部分失败时保留底栏和卡片错误，不能用完成通知盖过重试提示。
-                    Action::InstallSelected(tickets)
-                        if tickets.iter().all(|t| {
-                            catalog.items.iter().any(|i| {
-                                i.ticket == *t && i.status == Status::Installed && i.error.is_none()
-                            })
-                        }) =>
-                    {
-                        self.skip_welcome(w, cx);
+                    Action::InstallSelected(tickets) if tickets.iter().all(installed) => {
+                        // 下载期间可能另有勾选或提交，旧批次完成不能关闭新选择。
+                        if !self.installing_selected()
+                            && self
+                                .market
+                                .welcome
+                                .as_ref()
+                                .is_some_and(|selected| selected.iter().all(installed))
+                        {
+                            self.skip_welcome(w, cx);
+                        }
                         Some(format!("已安装 {} 个插件", tickets.len()))
                     }
-                    Action::UpdateAll(tickets)
-                        if tickets
-                            .iter()
-                            .all(|t| !catalog.updates.iter().any(|i| i.ticket == *t)) =>
-                    {
+                    Action::UpdateAll(tickets) if tickets.iter().all(installed) => {
                         Some(format!("已更新 {} 个插件", tickets.len()))
+                    }
+                    Action::InstallSelected(tickets) | Action::UpdateAll(tickets) => {
+                        // 换搜索或移除来源后没有卡片的失败项，逐条提示，避免长列表挤占窗口。
+                        self.install_errors
+                            .extend(tickets.into_iter().filter(|ticket| {
+                                catalog
+                                    .install_results
+                                    .get(ticket)
+                                    .is_some_and(Result::is_err)
+                                    && !catalog
+                                        .items
+                                        .iter()
+                                        .chain(&catalog.updates)
+                                        .any(|i| i.ticket == *ticket)
+                            }));
+                        None
                     }
                     _ => None,
                 };

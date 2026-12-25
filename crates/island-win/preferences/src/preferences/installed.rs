@@ -224,7 +224,9 @@ impl Panel {
                 }),
             )));
         }
-        if self.snapshot.store.managed.contains(plugin.id.as_ref()) {
+        let store = &self.snapshot.store;
+        if store.managed.contains(plugin.id.as_ref()) {
+            let installing = store.installing.contains_key(plugin.id.as_ref());
             let uninstall = cx.listener(move |p, _, w, cx| {
                 if p.commit_fields(w, cx) {
                     p.leave_when_ready(Leave::Uninstall, w, cx);
@@ -234,7 +236,7 @@ impl Panel {
                 button("uninstall-plugin", "卸载")
                     .danger()
                     .outline()
-                    .disabled(self.store_busy() || pending)
+                    .disabled(self.store_busy() || pending || installing)
                     .on_click(uninstall),
             );
         }

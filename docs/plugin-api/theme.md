@@ -1,6 +1,6 @@
 # Island 主题与自定义 HLSL
 
-在支持 `island.theme` 的宿主使用 `@api 1`。主题插件可以只设置外观，无需发布 Activity。桌面 Island 和 Transient 共用同一份主题。完整示例见[暮汐源码](../../examples/themes/vesper-tide.lua)和[试用说明](theme-example.md)。
+使用 `@api 1`，声明 `@min_host 0.4.14`。主题插件可以只设置外观，无需发布 Activity。桌面 Island 和 Transient 共用同一份主题。完整示例见[暮汐源码](../../examples/themes/vesper-tide.lua)和[试用说明](theme-example.md)。
 
 ## 应用与撤销
 
