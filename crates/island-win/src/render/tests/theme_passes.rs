@@ -8,12 +8,8 @@ fn shader() -> Arc<[u8]> {
         .into()
 }
 
-#[test]
-#[ignore = "需要允许 DXGI 桌面复制的交互式会话，直接在主屏显卡上验证"]
-fn desktop_texture_is_available_then_released_without_readback() -> Result<()> {
+fn backdrop_desktop() -> Result<Desktop> {
     let mut d = Desktop::new(1., false)?;
-    let screen = crate::native::Display::on(crate::native::primary_monitor())?.rect;
-    d.window.exclude_from_capture(true)?;
     d.gpu.capture = false;
     d.activity("backdrop", 1, ActivityViews::default());
     d.input(Input::Theme(Some(Arc::new(Theme {
@@ -22,21 +18,44 @@ fn desktop_texture_is_available_then_released_without_readback() -> Result<()> {
         ..Default::default()
     }))));
     d.settle();
-    // 只核对 GPU 视图存在和释放，不读取或导出任何桌面像素。
-    for _ in 0..2 {
-        d.gpu.begin_backdrop(Some(screen), d.now);
+    Ok(d)
+}
+
+#[test]
+fn synthetic_desktop_texture_is_cropped_reused_and_released() -> Result<()> {
+    let mut d = backdrop_desktop()?;
+    d.gpu.draw(&d.stage, None)?;
+    let i = d.gpu.order[0];
+    d.gpu.synthetic_desktop(i, d.extent, d.now)?;
+    d.gpu.assert_desktop_lifetime(i);
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要允许 DXGI 桌面复制的交互式会话，直接在主屏显卡上验证"]
+fn desktop_texture_is_available_then_released_without_readback() -> Result<()> {
+    let mut d = backdrop_desktop()?;
+    let screen = crate::native::Display::on(crate::native::primary_monitor())?.rect;
+    d.window.exclude_from_capture(true)?;
+    // 首帧可能只含指针更新。高刷新率下，一次 DwmFlush 不保证已产生桌面图像。
+    // 宿主仍只请求一次重试，联测在有效会话上模拟后续绘制，最多等一秒。
+    let start = std::time::Instant::now();
+    let mut first = true;
+    loop {
+        d.gpu.begin_backdrop(Some(screen), d.now + start.elapsed());
         d.gpu.draw(&d.stage, None)?;
-        if !d.gpu.finish_backdrop() {
+        let retry = d.gpu.finish_backdrop();
+        let i = d.gpu.order[0];
+        let waiting = d.gpu.waiting_for_desktop_frame(i);
+        assert_eq!(retry, first && waiting);
+        if !waiting || start.elapsed() >= Duration::from_secs(1) {
+            d.gpu.assert_desktop_lifetime(i);
             break;
         }
+        first = false;
         // SAFETY: 仅在测试中用 DWM 模拟宿主的下一次合成节拍。
         unsafe { DwmFlush()? };
-        d.now += Duration::from_millis(16);
     }
-    let i = d.gpu.order[0];
-    assert!(d.gpu.desktop_view(i).is_some());
-    d.gpu.begin_backdrop(None, d.now);
-    assert!(d.gpu.desktop_view(i).is_none());
     d.window.exclude_from_capture(false)?;
     Ok(())
 }

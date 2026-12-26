@@ -135,7 +135,11 @@ cargo tree --locked --workspace -e normal --depth 1 --no-dedupe
 
 默认测试在 Windows 桌面会话中直接启动 `island.exe`：`desktop` 检查真实绘制、Placement 恢复与静止零帧，`plugins` 用隔离的 AppData 检查插件加载、Presentation 回调、热重载和卸载。两项都无需另加 feature。另见 [GPUI 偏好窗口测试与截图](docs/qa-checklist.md#nodelane-island-插件与偏好)。
 
-`theme` 在隔离的子进程中加载[暮汐](docs/plugin-api/theme-example.md)，验证透明度、命中、展开与收起、停帧和撤销，另检查 HLSL 动态合成、纹理、多 Pass 与历史帧。设置 `ISLAND_EXPORT_THEME_FRAMES` 为输出目录后执行 `cargo test --locked -p island --test theme -- --nocapture` 可导出暮汐与内置主题的对比截图。`cargo test --locked -p island-win --lib desktop_texture_is_available_then_released_without_readback -- --ignored` 在允许 DXGI 桌面复制的交互式会话验证桌面纹理的取得和释放，不回读桌面像素。
+`theme` 在隔离的子进程中加载[暮汐](docs/plugin-api/theme-example.md)，验证透明度、命中、展开与收起、停帧和撤销，另检查 HLSL 动态合成、纹理、多 Pass 与历史帧。设置 `ISLAND_EXPORT_THEME_FRAMES` 为输出目录后执行 `cargo test --locked -p island --test theme -- --nocapture` 可导出暮汐与内置主题的对比截图。
+
+默认测试用合成的 D3D11 纹理验证桌面取样的裁切、复用与释放。`cargo test --locked -p island-win --lib desktop_texture_is_available_then_released_without_readback -- --ignored` 在允许 DXGI 桌面复制的交互式会话验证真实桌面纹理的取得和释放，不回读桌面像素。混合显卡设备若返回 [`DXGI_ERROR_UNSUPPORTED`（0x887A0004）](https://learn.microsoft.com/en-us/troubleshoot/windows-client/shell-experience/error-when-dda-capable-app-is-against-gpu)，请让测试进程运行在主屏实际连接的显卡上。
+
+如果主屏由节能显卡驱动，可运行 `./scripts/test-dxgi.ps1 -UseTemporaryPowerSavingGpu -Repeat 3`。脚本只给测试程序的临时副本写入当前用户的图形偏好，测试结束或报错时删除这条偏好和副本。宿主和原始测试程序的显卡选择保持不变。
 
 ## Release 自检与测量
 

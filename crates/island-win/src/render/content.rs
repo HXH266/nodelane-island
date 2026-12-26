@@ -467,7 +467,7 @@ pub(super) struct Painter {
     mask_layers: [ID2D1Layer; 2],
     ring_paths: [[Option<ID2D1PathGeometry>; Ring::MAX_SEGMENTS as usize]; 2],
     blur: ID2D1Effect,
-    fade: [ID2D1LinearGradientBrush; 2],
+    fade: [ID2D1BitmapBrush1; 2],
     layouts: TextLayouts,
 }
 
@@ -499,25 +499,24 @@ impl Painter {
                 .cast()?;
             let mask_layers = [dc.CreateLayer(None)?, dc.CreateLayer(None)?];
             let blur = dc.CreateEffect(&CLSID_D2D1GaussianBlur)?;
-            let stops = dc.CreateGradientStopCollection(
-                &[0., 1.].map(|t| D2D1_GRADIENT_STOP {
-                    position: t,
-                    color: color(Color::TEXT_PRIMARY, t),
-                }),
-                D2D1_COLOR_SPACE_SRGB,
-                D2D1_COLOR_SPACE_SRGB,
-                D2D1_BUFFER_PRECISION_8BPC_UNORM,
-                D2D1_EXTEND_MODE_CLAMP,
-                D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+            // 只需在透明和不透明之间线性插值。两端钳制，避免短渐变经二次过滤后压暗窗内笔画。
+            let ramp = dc.CreateBitmap(
+                D2D_SIZE_U {
+                    width: 1,
+                    height: 2,
+                },
+                Some([0u32, u32::MAX].as_ptr().cast()),
+                4,
+                &props(1., D2D1_BITMAP_OPTIONS_NONE),
             )?;
             let brush = || {
-                dc.CreateLinearGradientBrush(
-                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: Vector2::zero(),
-                        endPoint: Vector2::new(0., 4.),
-                    },
+                dc.CreateBitmapBrush(
+                    &ramp,
+                    Some(&D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                        interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+                        ..Default::default()
+                    }),
                     None,
-                    &stops,
                 )
             };
             Ok(Self {
@@ -1449,8 +1448,12 @@ impl Painter {
                     if mask.is_none() && !overlaps {
                         continue;
                     }
-                    brush.SetStartPoint(Vector2::new(0., start));
-                    brush.SetEndPoint(Vector2::new(0., end));
+                    // 将两个纹素中心 0.5、1.5 映到渐隐起止点，底边反向采样。
+                    let span = end - start;
+                    brush.SetTransform(
+                        &(Matrix3x2::scale(1., span)
+                            * Matrix3x2::translation(0., start - 0.5 * span)),
+                    );
                     let mut parameters = D2D1_LAYER_PARAMETERS1 {
                         contentBounds: rect(bounds),
                         maskTransform: Matrix3x2::identity(),

@@ -678,21 +678,21 @@ fn paint_first_layer(
     read_first_layer(d)
 }
 
-fn digit_layer(d: &mut Desktop, which: usize, mask: bool) -> Result<(Pixels, Rect)> {
+fn digit_layer(d: &mut Desktop, which: usize, mask: bool, dy: f32) -> Result<(Pixels, Rect)> {
     let mut index = 0;
     let mut window = None;
     let image = paint_first_layer(d, |c| {
-        let Some(w) = c.digit_window else {
+        let Some(mut w) = c.digit_window else {
             return false;
         };
         let selected = index == which;
         index += 1;
         if selected {
             assert_eq!(c.blur, 0.);
+            w.y += dy;
+            c.rect.y += dy;
             window = Some(w);
-            if !mask {
-                c.digit_window = None;
-            }
+            c.digit_window = mask.then_some(w);
         }
         selected
     })?;
@@ -825,9 +825,11 @@ fn numeric_glyphs_fade_through_four_dip_at_both_window_edges() -> Result<()> {
         let mut count = 0;
         d.stage
             .draw_commands(|c| count += usize::from(c.digit_window.is_some()));
-        for i in 0..count {
-            let (reference, w) = digit_layer(&mut d, i, false)?;
-            let (masked, _) = digit_layer(&mut d, i, true)?;
+        // 同一个字格在小数像素上移动时，窗内的笔画仍须保持原透明度。
+        let shift = 0.25 / d.scale;
+        for (i, dy) in (0..count).flat_map(|i| [(i, 0.), (i, shift)]) {
+            let (reference, w) = digit_layer(&mut d, i, false, dy)?;
+            let (masked, _) = digit_layer(&mut d, i, true, dy)?;
             for y in (w.y * d.scale).ceil() as i32 - 3..(w.bottom() * d.scale).floor() as i32 + 3 {
                 for x in (w.x * d.scale).floor() as i32 - 3..(w.right() * d.scale).ceil() as i32 + 3
                 {
