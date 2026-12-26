@@ -340,8 +340,13 @@ impl Pump<'_> {
     fn run(&self) -> mlua::Result<()> {
         let state = &self.worker.state;
         let mut last_wait = None;
+        // 等待结束后再收集到期定时器，两组订阅 ID 共用缓冲区。回调可能增删订阅，每轮重建快照。
+        let mut handles = Vec::new();
+        let mut ids = Vec::new();
         while state.is_active() {
-            let (handles, ids, timeout) = self.subs.wait_set(state.inbox.handle(), last_wait);
+            let timeout =
+                self.subs
+                    .wait_set(state.inbox.handle(), last_wait, &mut handles, &mut ids);
             // SAFETY: All handles are owned by the inbox or this thread's registrations.
             // No callback mutates the registrations during this non-alertable wait.
             let result = unsafe {
@@ -374,7 +379,8 @@ impl Pump<'_> {
                 }
             }
             // Service every ready source class even under continuous native events or messages.
-            for _ in 0..state.inbox.batch_len() {
+            let batch = state.inbox.batch_len();
+            for _ in 0..batch {
                 if !state.is_active() {
                     return Ok(());
                 }
@@ -389,11 +395,15 @@ impl Pump<'_> {
                     return Ok(());
                 }
             }
-            state.inbox.finish_batch();
+            // 空队列变为非空时由生产者唤醒；仅定时器或外部句柄就绪时无需复位事件。
+            if batch != 0 {
+                state.inbox.finish_batch();
+            }
             if self.messages().is_break() {
                 break;
             }
-            for id in self.subs.due(Instant::now()) {
+            self.subs.due(Instant::now(), &mut ids);
+            for &id in &ids {
                 if !state.is_active() {
                     return Ok(());
                 }

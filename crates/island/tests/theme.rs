@@ -29,8 +29,8 @@ enum Step {
     Animate,
     Playing(Duration, u64, u64, u64),
     Effects,
-    Parameter,
-    Reset,
+    Parameter(u8),
+    Reset(u8),
     Done,
 }
 
@@ -219,20 +219,31 @@ impl DesktopProbe for Probe {
                 Effects
             }
             Effects if settled && let Some(t) = theme.filter(|t| t.passes.len() == 2) => {
-                assert!(has_pixel([0, 0, 128, 128])?);
+                // 0.5 落在 8 位 UNORM 的两个量化值之间。历史帧必须精确沿用实际写入值。
+                let pixels = s.capture()?;
+                let half = pixels
+                    .bgra
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|p| p[3])
+                    .max()
+                    .unwrap();
+                assert!(matches!(half, 127 | 128));
+                assert!(pixels.bgra.as_chunks::<4>().0.contains(&[0, 0, half, half]));
                 self.uniforms = Some((s.presents(), s.rasterizations(), t.clone()));
                 self.post("parameter");
-                Parameter
+                Parameter(half)
             }
-            Parameter if theme.is_some_and(|t| t.uniforms[0][0] == 1.) => {
+            Parameter(half) if theme.is_some_and(|t| t.uniforms[0][0] == 1.) => {
                 self.check_update(&s, 1);
-                assert!(has_pixel([0, 128, 0, 255])?);
+                assert!(has_pixel([0, half, 0, 255])?);
                 self.post("reset");
-                Reset
+                Reset(half)
             }
-            Reset if settled && theme.is_none() => {
+            Reset(half) if settled && theme.is_none() => {
                 assert!(!stage.theme_animated());
-                assert!(!has_pixel([0, 128, 0, 255])?);
+                assert!(!has_pixel([0, half, 0, 255])?);
                 Done
             }
             _ => return Ok(false),

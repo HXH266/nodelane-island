@@ -627,18 +627,26 @@ impl Inbox {
             // 合并保留最新投递序号，不能借被覆盖事件的位置越过 Alert 结束回执。
             queue.remove(index);
         } else if queue.len() == CAPACITY {
+            // 呈现只在变化时通知。优先淘汰其他普通事件，避免插件隐藏后仍按展开状态采样。
+            // 若可替换槽全部是呈现通知，仍淘汰最早的一条，保持容量和偏好动作的留位。
             let index = queue
                 .iter()
                 .position(|(_, e)| {
                     !matches!(
                         e,
                         PluginEvent::Settings(_)
+                            | PluginEvent::Presentation(..)
                             | PluginEvent::Notifications
                             | PluginEvent::HttpReady
                             | PluginEvent::PrefsOpen(_)
                             | PluginEvent::PrefsClose(_)
                             | PluginEvent::PrefsAction(..)
                     )
+                })
+                .or_else(|| {
+                    queue
+                        .iter()
+                        .position(|(_, e)| matches!(e, PluginEvent::Presentation(..)))
                 })
                 .expect("队列为可替换事件保留了一个位置");
             if let Some((_, PluginEvent::Preview(job))) = queue.remove(index) {

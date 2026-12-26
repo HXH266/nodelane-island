@@ -741,11 +741,17 @@ fn both_mailboxes_coalesce_and_the_outbox_event_tracks_readiness() {
         );
     }
     present("other", Some(Presentation::Expanded));
+    // 被阻塞的插件恢复时仍须收到隐藏通知，否则后台采样会一直按展开状态运行。
+    present("meter", Some(Presentation::Expanded));
+    present("meter", None);
     settings("old");
     settings("new");
+    for _ in 0..512 {
+        assert!(custom(&host, "burst", None));
+    }
     assert!(custom(&host, "flush", None));
     release.open();
-    assert_eq!(text(&host), "main=minimal,other=expanded,new");
+    assert_eq!(text(&host), "main=minimal,other=expanded,meter=nil,new");
     present("main", Some(Presentation::Compact));
     present("other", None);
     assert!(custom(&host, "flush", None));

@@ -268,14 +268,11 @@ impl Subscriptions {
         self.entries.borrow().get(&id).map(|(_, f)| f.clone())
     }
 
-    pub fn due(&self, now: Instant) -> Vec<u64> {
-        self.entries
-            .borrow()
-            .iter()
-            .filter_map(|(&id, (s, _))| {
-                matches!(s, Source::Timer { at, .. } if *at <= now).then_some(id)
-            })
-            .collect()
+    pub fn due(&self, now: Instant, ids: &mut Vec<u64>) {
+        ids.clear();
+        ids.extend(self.entries.borrow().iter().filter_map(|(&id, (s, _))| {
+            matches!(s, Source::Timer { at, .. } if *at <= now).then_some(id)
+        }));
     }
 
     pub fn fire_timer(&self, id: u64) -> Option<Function> {
@@ -294,9 +291,15 @@ impl Subscriptions {
 
     /// Only borrowed by the owning thread between callbacks. No Lua runs while the
     /// kernel is waiting. The inbox retains its own handle for the entire generation.
-    pub fn wait_set(&self, inbox: HANDLE, last_wait: Option<u64>) -> (Vec<HANDLE>, Vec<u64>, u32) {
-        let mut handles = Vec::new();
-        let mut ids = Vec::new();
+    pub fn wait_set(
+        &self,
+        inbox: HANDLE,
+        last_wait: Option<u64>,
+        handles: &mut Vec<HANDLE>,
+        ids: &mut Vec<u64>,
+    ) -> u32 {
+        handles.clear();
+        ids.clear();
         let mut deadline: Option<Instant> = None;
         for (&id, (s, _)) in self.entries.borrow().iter() {
             match s {
@@ -319,9 +322,8 @@ impl Subscriptions {
         }
         // The pump services the inbox on every wake, including wakes for external handles.
         handles.push(inbox);
-        let timeout = deadline.map_or(INFINITE, |at| {
+        deadline.map_or(INFINITE, |at| {
             wait_ms(at.saturating_duration_since(Instant::now()))
-        });
-        (handles, ids, timeout)
+        })
     }
 }

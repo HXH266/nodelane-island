@@ -417,6 +417,77 @@ fn failed_shadow_preparation_stops_the_old_vm_and_preserves_other_plugins() {
 }
 
 #[test]
+fn uninstall_retries_a_temporarily_locked_entry_in_the_same_scan() {
+    use std::{os::windows::fs::OpenOptionsExt, thread, time::Duration};
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Temp::new();
+    let root = fixture.0.join("packages");
+    let a = release("demo", 1);
+    install(&root, &a, Mode::Initial, "island.activity {priority=11}");
+    let rt = Runtime::open(&fixture.0);
+    running(&rt, &root, &a, 11);
+    rt.wait_for_scan();
+    let source = rt.routes.plugin_spec("demo").unwrap().source.clone();
+    let lock = fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&source)
+        .unwrap();
+    assert!(uninstall(&root, "demo").unwrap());
+    rt.host.as_ref().unwrap().refresh_preferences();
+    rt.until(|i| matches!(i, Input::Unload(id) if &**id == "demo"));
+    // 模拟扫描器在卸载后才释放入口，不能靠第二次刷新补救。
+    thread::sleep(Duration::from_millis(80));
+    drop(lock);
+    rt.wait_for_scan();
+    assert!(!source.try_exists().unwrap());
+    assert!(record(&root).current.is_none());
+}
+
+#[test]
+fn locked_retirements_share_the_scan_budget_and_retry_after_release() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Temp::new();
+    let root = fixture.0.join("packages");
+    // 每项单独等 500 ms 会超过夹具的扫描时限。锁定多个退役版本，最新版本仍须可用。
+    let mut locks = Vec::new();
+    for version in 1..=14 {
+        install(&root, &release("demo", version), Mode::Manual, "");
+        let source = root.join(format!("p-demo/v{version}.0.0-{version}/init.lua"));
+        let lock = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&source)
+            .unwrap();
+        locks.push((source, lock));
+    }
+    let active = release("demo", 15);
+    install(
+        &root,
+        &active,
+        Mode::Manual,
+        "island.activity {priority=11}",
+    );
+    let rt = Runtime::open(&fixture.0);
+    running(&rt, &root, &active, 11);
+    rt.wait_for_scan();
+    let sources: Vec<_> = locks.into_iter().map(|(source, _)| source).collect();
+    assert!(sources.iter().all(|s| s.is_file()));
+    let next = release("demo", 16);
+    install(
+        &root,
+        &next,
+        Mode::Update(&active),
+        "island.activity {priority=12}",
+    );
+    rt.host.as_ref().unwrap().refresh_preferences();
+    running(&rt, &root, &next, 12);
+    rt.wait_for_scan();
+    assert!(sources.iter().all(|s| !s.try_exists().unwrap()));
+}
+
+#[test]
 fn initialization_errors_are_diagnostics_and_uninstall_removes_the_entry() {
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Temp::new();
