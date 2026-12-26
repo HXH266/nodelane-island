@@ -24,6 +24,7 @@ use island_core::{
 };
 use std::{
     collections::{HashSet, VecDeque},
+    rc::Weak,
     sync::Arc,
 };
 
@@ -58,6 +59,7 @@ pub(super) struct Panel {
     pub detail: Option<Detail>,
     pub plugin_focus: Option<(Arc<str>, FocusHandle)>,
     pub leaving: Option<Leave>,
+    pub confirming_leave: Weak<Leave>,
     pub cancel_sent: Option<(u64, u64)>,
     pub received: u64,
     pub channel_target: Option<ChannelId>,
@@ -118,11 +120,12 @@ impl Panel {
         })
         .detach();
         focus.focus(window, cx);
-        // 慢源可能在返回前后移除原按钮。焦点路径消失后，仅接管仍指向它的焦点。
+        // 录制行或返回的插件卡片可能被撤下。只接回仍指向旧控件的焦点，保留用户的新选择。
         cx.on_focus_lost(window, |p, w, cx| {
-            if p.plugin_focus
-                .as_ref()
-                .is_some_and(|(_, f)| f.is_focused(w))
+            if p.shortcuts.focus.is_focused(w)
+                || p.plugin_focus
+                    .as_ref()
+                    .is_some_and(|(_, f)| f.is_focused(w))
             {
                 p.focus.focus(w, cx);
             }
@@ -159,6 +162,7 @@ impl Panel {
             detail: None,
             plugin_focus: None,
             leaving: None,
+            confirming_leave: Weak::new(),
             cancel_sent: None,
             received: 0,
             channel_target: None,
@@ -260,10 +264,13 @@ impl Panel {
         };
         let request = match &command {
             Command::Store(action) if !action.quiet() => {
-                // 已运行的宿主可能还在检查更新；接受外部导入，先显示读取状态。
                 let blocked = match action {
                     Action::Discover(..) | Action::More => self.search_busy(),
+                    // 启动检查期间仍可接受外部导入，先显示读取状态。
                     Action::Import(_) => self.store_request.is_some(),
+                    Action::ShowScreenshots(_)
+                    | Action::AutoUpdate(_)
+                    | Action::PluginAutoUpdate(..) => self.store_toggle_locked(),
                     _ => self.store_busy(),
                 };
                 if blocked {
@@ -310,6 +317,11 @@ impl Panel {
 
     pub fn store_busy(&self) -> bool {
         self.search_busy() || self.check_request.is_some() || self.snapshot.store.checking
+    }
+
+    pub fn store_toggle_locked(&self) -> bool {
+        // 后台检查和下载不阻塞偏好写入；回执前不能覆盖在途的商店请求。
+        self.snapshot.config_error.is_some() || self.store_request.is_some()
     }
 
     pub fn installing_selected(&self) -> bool {
@@ -483,36 +495,16 @@ impl Panel {
             {
                 self.error = Some(e.as_str().into());
             }
-            let replaced = self
-                .snapshot
-                .session
-                .as_ref()
-                .is_some_and(|old| next.session.as_ref().is_none_or(|new| old.id != new.id));
-            // 同一轮唤醒也可能同时带来输入拒绝和新的外部直达，先处理失败。
-            if (self.leaving.is_some() || (self.detail.is_some() && self.target.is_some()))
-                && (failure.is_some()
-                    || replaced
-                    || next
-                        .session
-                        .as_ref()
-                        .and_then(|s| s.error.as_ref())
-                        .is_some_and(|e| {
-                            self.snapshot
-                                .session
-                                .as_ref()
-                                .and_then(|s| s.error.as_ref())
-                                .is_none_or(|old| !Arc::ptr_eq(old, e))
-                        }))
-            {
-                if replaced
-                    && failure.is_none()
-                    && next.session.as_ref().is_none_or(|s| s.error.is_none())
-                {
-                    self.error = Some("插件会话已更改，请确认设置后重试。".into());
-                }
-                self.leaving = None;
-                self.target = None;
-            }
+            let old = self.snapshot.session.as_ref();
+            let session = next.session.as_ref();
+            let replaced = old.is_some_and(|s| session.is_none_or(|new| s.id != new.id));
+            let session_error = session.and_then(|s| s.error.as_ref());
+            let silent_replacement = replaced && failure.is_none() && session_error.is_none();
+            let rejected = failure.is_some()
+                || session_error.is_some_and(|error| {
+                    old.and_then(|s| s.error.as_ref())
+                        .is_none_or(|e| !Arc::ptr_eq(e, error))
+                });
             self.images.replace(images, w);
             self.ready = true;
             let previous = self.snapshot.store.clone();
@@ -530,8 +522,21 @@ impl Panel {
             if self.installing() {
                 self.page = Page::About;
             }
-            if self.draft().is_none() {
+            let draft = self.draft().map(|(id, d)| (id, d.draft_id));
+            if draft.is_none() {
                 self.cancel_sent = None;
+            }
+            // 等待和确认只允许已同意放弃的原草稿。拒绝或换会话还要撤销同轮收到的直达。
+            let waiting = self.leaving.is_some() || self.confirming_leave.strong_count() != 0;
+            let new_draft = waiting && draft != self.cancel_sent;
+            let redirect = self.detail.is_some() && self.target.is_some();
+            if new_draft || (waiting || redirect) && (rejected || replaced) {
+                if silent_replacement {
+                    self.error = Some("插件会话已更改，请确认设置后重试。".into());
+                }
+                self.leaving = None;
+                self.target = None;
+                self.confirming_leave = Weak::new();
             }
             if !self.pending_actions() {
                 self.submitted.clear();
@@ -658,7 +663,7 @@ impl Panel {
             cx.notify();
         }
         if self.ready && self.leaving.is_none() && self.target.is_some() {
-            self.route_target(w, cx);
+            self.route_target(false, w, cx);
         }
     }
 
@@ -670,11 +675,13 @@ impl Panel {
         cx: &mut Context<Self>,
     ) -> Div {
         let c = self.colors;
-        let item = |button: Button, selected: bool, height: Pixels| {
+        let item = |button: Button, selected: Option<bool>, height: Pixels| {
             let button = focus_target(button)
                 .ghost()
-                .disabled(self.leaving.is_some() || self.installing())
-                .toggled(selected)
+                .when_some(selected, |b, selected| {
+                    b.disabled(self.leaving.is_some() || self.installing())
+                        .toggled(selected)
+                })
                 .w_full()
                 .h(height)
                 .px(if compact { Pixels::ZERO } else { space::MD });
@@ -683,7 +690,7 @@ impl Panel {
                 .flex_shrink_0()
                 .rounded(radius::ITEM)
                 .child(button)
-                .when(selected, |d| {
+                .when(selected == Some(true), |d| {
                     d.bg(tint(c.accent)).child(
                         div()
                             .absolute()
@@ -706,7 +713,9 @@ impl Panel {
             .bg(c.nav)
             .border_r(stroke::LINE)
             .border_color(c.line);
-        if !compact {
+        // 矮窗省去品牌行，在 QQ 入口上方保留完整的二级菜单项。
+        if !compact && w.viewport_size().height >= layout::MIN.height + layout::NAV_ITEM + space::XS
+        {
             nav = nav.child(
                 row()
                     .flex_shrink_0()
@@ -722,7 +731,13 @@ impl Panel {
             if page == Page::Store {
                 nav = nav.child(div().py(space::SM).child(divider(c)));
             } else if page == Page::About {
-                nav = nav.child(div().flex_1());
+                let qq = super::environment::qq_button(
+                    compact,
+                    cx.listener(|p, message: &str, _, cx| p.completed(message.into(), cx)),
+                );
+                nav = nav
+                    .child(div().flex_1())
+                    .child(item(qq, None, layout::NAV_ITEM));
             }
             let selected = page == self.page && self.detail.is_none();
             let updates = page == Page::Plugins && count > 0;
@@ -745,7 +760,8 @@ impl Panel {
                 .when(compact || updates, |b| b.tooltip(name))
                 .child(content)
                 .on_click(cx.listener(move |p, _, w, cx| p.navigate(page, w, cx)));
-            nav = nav.child(item(button, selected, layout::NAV_ITEM).when(updates, |d| {
+            let entry = item(button, Some(selected), layout::NAV_ITEM);
+            nav = nav.child(entry.when(updates, |d| {
                 // 角标放在按钮裁剪区外；窄窗超过两位数时由提示和读屏给出准确数量。
                 let text = if compact && count > 99 {
                     "99+".into()
@@ -810,7 +826,7 @@ impl Panel {
                     .on_click(cx.listener(move |p, _, w, cx| {
                         p.go_settings(id.clone(), Some(focus.clone()), w, cx);
                     }));
-                list = list.child(item(button, selected, control::HEIGHT));
+                list = list.child(item(button, Some(selected), control::HEIGHT));
             }
             // 只有二级菜单收缩、滚动，插件再多也能直接访问后面的一级入口。
             let height = (control::HEIGHT + space::XS) * plugins.len() - space::XS;
@@ -928,25 +944,32 @@ impl Render for Panel {
         if let Err(e) = self.previews.finish(&self.service, w) {
             self.error = Some(e.to_string().into());
         }
-        let mut notification = if let Some((id, label)) = &self.snapshot.undo {
-            Some(
-                notice(c, format!("已删除「{label}」")).child(
-                    self.action(key(("undo", id)), "撤销", Command::Undo(*id), cx)
-                        .disabled(self.snapshot.config_error.is_some()),
-                ),
-            )
-        } else {
-            self.message.as_ref().map(|(text, _)| {
-                notice(c, text.clone()).child(
-                    icon_button("close-notice", "\u{e711}", "关闭通知").on_click(cx.listener(
-                        |p, _, _, cx| {
-                            p.message = None;
-                            cx.notify();
-                        },
-                    )),
-                )
-            })
-        };
+        // 共用一个播报节点，两条消息各自过期；关闭完成提示不影响撤销。
+        let mut notification = match (&self.snapshot.undo, &self.message) {
+            (Some((_, label)), Some((text, _))) => Some(format!("{text} · 已删除「{label}」")),
+            (Some((_, label)), None) => Some(format!("已删除「{label}」")),
+            (None, Some((text, _))) => Some(text.clone()),
+            (None, None) => None,
+        }
+        .map(|text| {
+            notice(c, text)
+                .when_some(self.snapshot.undo.as_ref(), |bar, (id, _)| {
+                    bar.child(
+                        self.action(key(("undo", id)), "撤销", Command::Undo(*id), cx)
+                            .disabled(self.snapshot.config_error.is_some()),
+                    )
+                })
+                .when(self.message.is_some(), |bar| {
+                    bar.child(
+                        icon_button("close-notice", "\u{e711}", "关闭完成提示").on_click(
+                            cx.listener(|p, _, _, cx| {
+                                p.message = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                })
+        });
         let drawer = self.drawer(w, &mut notification, cx);
         let content = column()
             .flex_1()

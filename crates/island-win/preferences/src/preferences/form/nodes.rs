@@ -1407,8 +1407,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "私有桌面核对多选跨业务子页和诊断的在途值"]
+    #[ignore = "私有桌面核对多选跨业务子页和宿主分段的在途值"]
     fn pending_multiselect_survives_tab_switches_until_reply_or_rejection() {
+        use crate::preferences::navigation::PluginTab;
         use crate::preferences::tests::{action, click, drive, window};
         use island_core::prefs::window::Target;
         use std::time::Duration;
@@ -1444,11 +1445,11 @@ mod tests {
         tab(405.);
         pick(298., &["B"]);
         tab(525.);
-        assert!(drive(&prefs, |p, _, _| p
-            .detail
-            .as_ref()
-            .unwrap()
-            .diagnostics));
+        assert!(drive(&prefs, |p, _, _| p.detail.as_ref().unwrap().tab
+            == PluginTab::Shortcuts));
+        tab(645.);
+        assert!(drive(&prefs, |p, _, _| p.detail.as_ref().unwrap().tab
+            == PluginTab::Diagnostics));
         tab(285.);
         pick(298., &["A", "B"]);
         tab(525.);
@@ -1460,7 +1461,7 @@ mod tests {
         pick(266., &["A"]);
         // 重建时一页隐藏、当前页禁用，恢复原声明也不能找回被撤销的在途值。
         action(&prefs, "revoke-choices");
-        tab(525.);
+        tab(645.);
         action(&prefs, "choices");
         assert!(drive(&prefs, |p, _, _| p.snapshot.actions_pending
             && p.fields.inputs.is_empty()));

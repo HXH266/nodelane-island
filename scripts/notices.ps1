@@ -338,7 +338,7 @@ This notice grants no redistribution rights.
 https://visualstudio.microsoft.com/license-terms/
 https://learn.microsoft.com/visualstudio/releases/2026/redistribution
 
-QQ penguin logo (About page): Tencent, used to identify the QQ group.
+QQ penguin logo (sidebar and About page): Tencent, used to identify the QQ group.
 https://qzonestyle.gtimg.cn/qzone/qzact/act/external/tiqq/logo.png
 
 Index

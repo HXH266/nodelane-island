@@ -6,7 +6,7 @@
 
 通过 `-Plugins` 附带的插件包各自携带依赖。核对其第三方声明时，以包内实际交付的文件为准。
 
-「关于」中的 QQ 企鹅取自 [QQ 官网下载页](https://im.qq.com/download/)的[原图](https://qzonestyle.gtimg.cn/qzone/qzact/act/external/tiqq/logo.png)，仅用于标识 QQ 交流群。QQ 标志归腾讯所有。
+侧栏和「关于」中的 QQ 企鹅取自 [QQ 官网下载页](https://im.qq.com/download/)的[原图](https://qzonestyle.gtimg.cn/qzone/qzact/act/external/tiqq/logo.png)，仅用于标识 QQ 交流群。QQ 标志归腾讯所有。
 
 ## 锁定版补件
 

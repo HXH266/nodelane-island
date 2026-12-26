@@ -302,6 +302,23 @@ fn install_probe(dir: &Path, root: &Path) -> Result<Vec<u8>> {
     package_at(dir, "probe", "0.1.0", 2, "island.activity {priority=80}")
 }
 
+const PNG: &[u8] = include_bytes!("../../../update.png");
+
+fn probe_with_images(dir: &Path, root: &Path) -> Result<Vec<u8>> {
+    install_probe(dir, root)?;
+    let store = dir.join("probe.store");
+    fs::create_dir(&store)?;
+    fs::write(store.join("icon.png"), PNG)?;
+    fs::write(store.join("release-notes.md"), "支持**离线**查看")?;
+    fs::write(
+        store.join("screenshots.json"),
+        r#"[{"url":"https://example.org/a.png","alt":"a"},{"url":"https://example.org/b.png","alt":"b"}]"#,
+    )?;
+    Ok(package::pack(&dir.join("probe.lua"), &[2; 32], |_| {
+        Ok(PNG.to_vec())
+    })?)
+}
+
 fn installed_probe(root: &Path) -> Result<managed::Release> {
     let mut records = managed::scan(root)?;
     assert_eq!(records.len(), 1);
@@ -370,6 +387,7 @@ fn discovery_batches_uncached_manifests_and_keeps_search_order() -> Result<()> {
         .iter()
         .map(|i| (i.id.as_str(), i.version.as_str()));
     assert!(items.eq([("b", "1.0.0"), ("a", "2.0.0")]));
+    assert!(view.items.iter().all(|item| item.screenshots.is_empty()));
     // 回退到旧版时，不能把未通过验签的新版列作历史。
     let fallback = send(&rt.store, Action::Detail("b".into()))?;
     assert!(!fallback.detail.as_ref().unwrap().more_history);
@@ -468,7 +486,7 @@ fn discovery_returns_before_startup_catalog_and_survives_its_completion() -> Res
     let Some(dir) = isolated_installation()? else {
         return Ok(());
     };
-    let update = install_probe(&dir, &managed::root()?)?;
+    let update = probe_with_images(&dir, &managed::root()?)?;
     let (base, next) = gated_source(10)?;
     seed_cache(&[&base], [&update])?;
     fs::write(dir.join("config.toml"), qa_source(&base))?;
@@ -491,6 +509,20 @@ fn discovery_returns_before_startup_catalog_and_survives_its_completion() -> Res
     next()?.1.write_all(&registration("0.1.0"))?;
     let first = search_snapshot(&store);
     assert!(first.more && first.items[0].downloads == Some(42));
+    let [shot] = first.items[0].screenshots.as_slice() else {
+        panic!("发现列表只传首张截图")
+    };
+    assert_eq!(shot.alt, "a");
+    assert_eq!(shot.image.url.as_deref(), Some("https://example.org/a.png"));
+    assert_eq!(shot.image.sha256, package::sha256(PNG));
+    assert!(first.show_screenshots);
+    store.send(Action::ShowScreenshots(false))?;
+    let hidden = search_snapshot(&store);
+    assert!(!hidden.show_screenshots && hidden.items[0].screenshots.is_empty());
+    assert_eq!(
+        writers.config.overrides()?[SHOW_SCREENSHOTS].as_bool(),
+        Some(false)
+    );
     assert!(alerts.try_recv().is_err());
     let drain = store.drained()?;
     assert!(matches!(
@@ -506,6 +538,11 @@ fn discovery_returns_before_startup_catalog_and_survives_its_completion() -> Res
     assert_eq!(view.items[0].downloads, Some(42));
     assert!(!view.checking && view.more && alerts.try_recv().is_ok());
     drop(drain);
+    let detail = send(&store, Action::Detail("probe".into()))?;
+    assert_eq!(detail.detail.as_ref().unwrap().screenshots.len(), 2);
+    let restored = send(&store, Action::ShowScreenshots(true))?;
+    assert!(restored.show_screenshots && restored.items[0].screenshots.len() == 1);
+    assert!(!writers.config.overrides()?.contains_key(SHOW_SCREENSHOTS));
 
     // 已发出的注册页迟于新搜索返回，不能让已下架的版本重新获得在线确认。
     store.send(Action::Refresh)?;
@@ -675,17 +712,7 @@ fn cold_import_is_offline_and_clears_invalid_preview() -> Result<()> {
     fs::write(dir.join("config.toml"), qa_source(&base))?;
     let root = managed::root()?;
     let path = dir.join("本地 更新.island");
-    install_probe(&dir, &root)?;
-    // 复用已写好的新版入口，导入时只允许读取包内图标。
-    let png = include_bytes!("../../../update.png");
-    fs::create_dir(dir.join("probe.store"))?;
-    fs::write(dir.join("probe.store/icon.png"), png)?;
-    fs::write(dir.join("probe.store/release-notes.md"), "支持**离线**查看")?;
-    fs::write(
-        dir.join("probe.store/screenshots.json"),
-        r#"[{"url":"https://example.org/a.png","alt":"a"}]"#,
-    )?;
-    let bytes = package::pack(&dir.join("probe.lua"), &[2; 32], |_| Ok(png.to_vec()))?;
+    let bytes = probe_with_images(&dir, &root)?;
     fs::write(&path, &bytes)?;
     seed_cache(&[&base], [&bytes])?;
     let (routes, writers) = connect(PluginRouter::default())?;
@@ -700,7 +727,7 @@ fn cold_import_is_offline_and_clears_invalid_preview() -> Result<()> {
     assert!(!item.more_history);
     let icon = item.image.as_ref().unwrap();
     assert!(item.screenshots.is_empty() && icon.url.is_none());
-    assert_eq!(icon.local.as_deref(), Some(png.as_slice()));
+    assert_eq!(icon.local.as_deref(), Some(PNG));
     fs::write(&path, "invalid")?;
     let invalid = send(&store, Action::Import(path))?;
     assert!(invalid.detail.is_none() && invalid.error.is_some());
@@ -727,12 +754,13 @@ fn startup_updates_continue_after_failure_and_leave_changed_keys_and_stale_cache
     };
     let root = managed::root()?;
     let mut packages = BTreeMap::new();
-    for (id, seed) in [("a", 1), ("b", 1), ("c", 2), ("d", 1), ("e", 2)] {
+    for id in ["a", "b", "c", "d", "e", "f", "g"] {
+        let seed = if id == "c" { 2 } else { 1 };
         let old = package_at(&dir, id, "1.0.0", 1, "")?;
         Candidate::local(&old, "QA")?.install(&root, &old, Mode::Initial)?;
         packages.insert(id, package_at(&dir, id, "2.0.0", seed, "")?);
     }
-    let (base, next) = gated_source(10)?;
+    let (base, next) = gated_source(14)?;
     // 同清单的首选镜像只有离线缓存，不能挡住在线源，也不能替换成其他签名。
     let (offline, checks) = server(|_| vec![reply(503, "")]);
     seed_cache(&[&base, &offline], packages.values())?;
@@ -751,8 +779,13 @@ fn startup_updates_continue_after_failure_and_leave_changed_keys_and_stale_cache
     let supervisor = Supervisor::installed(routes.clone(), |_| true)?;
     let (store, rx) = normal_start(&routes, &writers.config, &supervisor)?;
     next()?.1.write_all(&reply(200, &index(&base)))?;
-    next()?.1.write_all(&catalog(&base, 0))?;
-    for _ in 0..5 {
+    let mut check = next()?.1;
+    // e 在检查时关闭，f 在下载时关闭，g 在等下载位时关闭。
+    let toggle = |id: &str, enabled| Action::PluginAutoUpdate(id.into(), enabled);
+    store.send(toggle("e", false))?;
+    assert!(search_snapshot(&store).auto_update_excluded.contains("e"));
+    check.write_all(&catalog(&base, 0))?;
+    for _ in 0..packages.len() {
         let (path, mut stream) = next()?;
         stream.write_all(&if path.contains("/d/") {
             reply(503, "")
@@ -764,16 +797,25 @@ fn startup_updates_continue_after_failure_and_leave_changed_keys_and_stale_cache
     let mut jobs = [next()?, next()?];
     jobs.sort_by(|a, b| a.0.cmp(&b.0));
     assert!(jobs[0].0.contains("/a/") && jobs[1].0.contains("/b/"));
+    store.send(toggle("g", false))?;
+    let queued = wait_for(&store, |_| true);
+    assert!(queued.auto_update_excluded.contains("g"));
     jobs[1].1.write_all(&reply(200, &packages["b"]))?;
+    let (path, mut active) = next()?;
+    assert!(path.contains("/f/"));
+    store.send(toggle("f", false))?;
+    assert_eq!(wait_for(&store, |_| true).auto_update_excluded.len(), 3);
+    active.write_all(&reply(200, &packages["f"]))?;
     jobs[0].1.write_all(&reply(502, ""))?;
     let view = barrier(&store)?;
     assert!(view.auto_update && view.error.is_none());
     assert_eq!(checks.try_iter().count(), 1);
     assert_eq!(view.updates[0].source, "QA");
     let pending = view.updates.iter().map(|i| i.id.as_str());
-    assert!(pending.eq(["a", "c", "d", "e"]));
-    // a 下载失败、c 换签，均首次提醒；d 仅有缓存、e 已提醒，只计入角标。
-    assert_eq!(view.update_count, 4);
+    assert!(pending.eq(["a", "c", "d", "e", "f", "g"]));
+    assert!(view.updates[3..].iter().all(|i| i.error.is_none()));
+    // a 下载失败、c 换签、f 和 g 关闭自动更新，均首次提醒；d 仅有缓存、e 已提醒，只计入角标。
+    assert_eq!(view.update_count, 6);
     let Input::Command(HostCommand::Alert(alert)) = rx.try_recv()? else {
         panic!("缺少插件更新提醒")
     };
@@ -781,7 +823,7 @@ fn startup_updates_continue_after_failure_and_leave_changed_keys_and_stale_cache
     let expanded = &alert.views.expanded;
     assert_eq!(
         expanded.center,
-        Some(View::text("2 个插件可更新", TextStyle::Title))
+        Some(View::text("4 个插件可更新", TextStyle::Title))
     );
     let ViewKind::HStack(actions) = &expanded.bottom.as_ref().unwrap().kind else {
         panic!("缺少更新操作")
@@ -793,19 +835,32 @@ fn startup_updates_continue_after_failure_and_leave_changed_keys_and_stale_cache
     assert!(view.updates[0].error.as_ref().unwrap().contains("502"));
     assert_eq!(saved()?["plugins"]["b"]["enabled"].as_bool(), Some(false));
     let ticket = view.updates[0].ticket.clone();
-    store.send(Action::UpdateAll(vec![ticket.clone(), ticket]))?;
-    next()?.1.write_all(&reply(200, &packages["a"]))?;
+    let excluded = &view.updates[4].ticket;
+    let tickets = vec![ticket.clone(), ticket, excluded.clone()];
+    store.send(Action::UpdateAll(tickets))?;
+    for _ in 0..2 {
+        let (path, mut download) = next()?;
+        let id = if path.contains("/a/") { "a" } else { "f" };
+        download.write_all(&reply(200, &packages[id]))?;
+    }
     let retry = barrier(&store)?;
-    assert_eq!(retry.updates.len(), 3);
+    assert_eq!(retry.updates.len(), 4);
+    assert_eq!(retry.install_results[excluded], Ok(()));
     store.mark_notified()?;
     let seen: serde_json::Value = serde_json::from_slice(&fs::read(notified)?)?;
-    assert_eq!(seen, json!({"a":[2,0,0],"c":[2,0,0],"e":[2,0,0]}));
+    assert_eq!(
+        seen,
+        json!({"a":[2,0,0],"c":[2,0,0],"e":[2,0,0],"f":[2,0,0],"g":[2,0,0]})
+    );
     assert!(!send(&store, Action::AutoUpdate(false))?.auto_update);
     assert_eq!(saved()?["plugin_auto_update"].as_bool(), Some(false));
-    assert_eq!(source::load(&writers.config)?.1, Some(false));
+    assert_eq!(saved()?[EXCLUDED], Value::from(vec!["e", "g", "f"]));
+    for id in ["e", "f", "g"] {
+        assert!(!send(&store, toggle(id, true))?.auto_update);
+    }
+    assert!(!saved()?.contains_key(EXCLUDED));
     assert!(send(&store, Action::AutoUpdate(true))?.auto_update);
     assert!(!saved()?.contains_key("plugin_auto_update"));
-    assert_eq!(source::load(&writers.config)?.1, Some(true));
     drop(store);
     supervisor.shutdown()?;
     Ok(())
@@ -896,12 +951,22 @@ fn catalog_only_rechecks_changed_or_failed_ids_and_never_installs_or_alerts() ->
     assert_eq!(view.updates[0].installed.as_deref(), Some("1.0.0"));
     assert!(alerts.try_recv().is_err());
     send(&store, Action::AutoUpdate(false))?;
+    send(&store, Action::PluginAutoUpdate("probe".into(), false))?;
     drop(store);
-    for count in [1, 0] {
+    for (auto_update, count) in [(false, 1), (true, 0)] {
         let (store, alerts) = start()?;
-        assert_eq!(barrier(&store)?.update_count, 1);
+        let view = barrier(&store)?;
+        assert_eq!(view.auto_update, auto_update);
+        assert!(view.auto_update_excluded.contains("probe"));
+        assert_eq!(view.update_count, 1);
+        assert_eq!(view.updates[0].status, Status::Update);
+        assert!(view.updates[0].error.is_none());
         assert_eq!(alerts.try_iter().count(), count);
         store.mark_notified()?;
+        // 重新打开总开关后，重启仍须保留 probe 的例外，不能自动下载。
+        if !auto_update {
+            send(&store, Action::AutoUpdate(true))?;
+        }
     }
     supervisor.shutdown()?;
     Ok(())
@@ -969,7 +1034,13 @@ fn manual_downloads_only_lock_their_ids_and_keep_the_confirmed_source() -> Resul
     let b = package_at(&dir, "b", "0.1.0", 2, "")?;
     let (base, next) = gated_source(9)?;
     seed_cache(&[&base], [&probe, &a, &b])?;
-    fs::write(dir.join("config.toml"), qa_source(&base))?;
+    fs::write(
+        dir.join("config.toml"),
+        format!(
+            "{}\nplugin_auto_update_excluded=['probe',1,'bad id','other']",
+            qa_source(&base)
+        ),
+    )?;
     let rt = start_runtime(|_| true)?;
     let store = &rt.store;
     store.send(Action::Discover(String::new(), None, Sort::Recent))?;
@@ -981,7 +1052,13 @@ fn manual_downloads_only_lock_their_ids_and_keep_the_confirmed_source() -> Resul
     for _ in hits {
         next()?.1.write_all(&registration("0.1.0"))?;
     }
-    let view = barrier(store)?;
+    let view = send(store, Action::PluginAutoUpdate("other".into(), true))?;
+    assert!(view.auto_update && view.check_errors.is_empty());
+    assert_eq!(view.auto_update_excluded, BTreeSet::from(["probe".into()]));
+    assert_eq!(
+        rt.writers.config.overrides()?[EXCLUDED],
+        Value::Array(vec!["probe".into(), 1.into(), "bad id".into()])
+    );
     let install = |n: usize| store.send(Action::Install(view.items[n].ticket.clone()));
     install(0)?;
     let (path, mut slow) = next()?;

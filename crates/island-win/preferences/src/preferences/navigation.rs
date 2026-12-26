@@ -9,12 +9,33 @@ use island_core::{
     activity::ChannelId,
     prefs::{PrefsActionEvent, Subview},
 };
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum PluginTab {
+    Settings(Option<String>),
+    Shortcuts,
+    Diagnostics,
+}
+
+impl PluginTab {
+    pub fn is_settings(&self) -> bool {
+        matches!(self, Self::Settings(_))
+    }
+
+    // 两个宿主分段都不触发业务页挂载；已有会话仍能接收在途编辑的回执。
+    fn select(&self, id: Arc<str>) -> Command {
+        if self.is_settings() {
+            Command::Select(Some(id))
+        } else {
+            Command::Inspect(id)
+        }
+    }
+}
 
 pub(super) struct Detail {
     pub id: Arc<str>,
-    pub diagnostics: bool,
-    pub tab: Option<String>,
+    pub tab: PluginTab,
     from: Page,
     scroll: ScrollHandle,
     menu_focus: Option<FocusHandle>,
@@ -61,20 +82,32 @@ impl Panel {
 
     fn confirm_abandon(&mut self, leave: Leave, w: &mut Window, cx: &mut Context<Self>) {
         self.leaving = None;
-        self.target = None;
-        cx.notify();
-        let weak = cx.weak_entity();
+        let target = self.target.take().filter(|_| matches!(leave, Leave::Back));
         // 放弃等待只退出编辑，不再执行还没开始的停用或卸载。
-        let leave = match leave {
+        let leave = Rc::new(match leave {
             Leave::Disable | Leave::Uninstall => Leave::Back,
             other => other,
-        };
+        });
+        // 确认框独占本次离开请求，取消即释放；回执可在确认前撤销任何一种离开。
+        self.confirming_leave = Rc::downgrade(&leave);
+        cx.notify();
+        let weak = cx.weak_entity();
         confirm(
             "放弃等待？".into(),
             "插件还未确认更改。现在离开可能丢失未处理的输入。".into(),
             "离开",
             move |w, cx| {
-                let _ = weak.update(cx, |p, cx| p.finish_leave(leave, w, cx));
+                let _ = weak.update(cx, |p, cx| {
+                    if p.detail.is_none() || !p.confirming_leave.ptr_eq(&Rc::downgrade(&leave)) {
+                        return;
+                    }
+                    if let Some(target) = &target {
+                        p.target = Some(target.clone());
+                        p.route_target(true, w, cx);
+                    } else {
+                        p.finish_leave(*leave, w, cx);
+                    }
+                });
             },
             w,
             cx,
@@ -254,18 +287,20 @@ impl Panel {
         let id = id.clone();
         tile_link(self.colors, key(("plugin", &id)), label)
             .when_some(trigger, |link, (_, f)| link.track_focus(f))
-            .on_click(cx.listener(move |p, _, w, cx| p.open_plugin(id.clone(), false, None, w, cx)))
+            .on_click(cx.listener(move |p, _, w, cx| {
+                p.open_plugin(id.clone(), PluginTab::Settings(None), None, w, cx);
+            }))
     }
 
     fn open_plugin(
         &mut self,
         id: Arc<str>,
-        diagnostics: bool,
+        tab: PluginTab,
         menu_focus: Option<FocusHandle>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.select_plugin(id.clone(), diagnostics, cx) {
+        if self.post(tab.select(id.clone()), cx).is_none() {
             return;
         }
         // 从卡片或托盘直达时也露出选中项，之后允许用户独立滚动二级菜单。
@@ -273,11 +308,10 @@ impl Panel {
             self.plugin_scroll.scroll_to_item(index);
         }
         self.plugin_focus =
-            (!diagnostics && menu_focus.is_none()).then(|| (id.clone(), cx.focus_handle()));
+            (tab.is_settings() && menu_focus.is_none()).then(|| (id.clone(), cx.focus_handle()));
         self.detail = Some(Detail {
             id,
-            diagnostics,
-            tab: None,
+            tab,
             menu_focus,
             from: self.page,
             scroll: std::mem::take(&mut self.scroll),
@@ -287,33 +321,30 @@ impl Panel {
         cx.notify();
     }
 
-    fn select_plugin(&mut self, id: Arc<str>, diagnostics: bool, cx: &mut Context<Self>) -> bool {
-        let command = if diagnostics {
-            Command::Inspect(id)
-        } else {
-            Command::Select(Some(id))
-        };
-        self.post(command, cx).is_some()
-    }
-
-    pub(super) fn set_diagnostics(&mut self, diagnostics: bool, cx: &mut Context<Self>) -> bool {
-        let Some(detail) = &self.detail else {
-            return false;
-        };
-        if detail.diagnostics != diagnostics {
-            if !self.select_plugin(detail.id.clone(), diagnostics, cx) {
-                return false;
-            }
-            self.detail.as_mut().unwrap().diagnostics = diagnostics;
+    pub(super) fn set_plugin_tab(
+        &mut self,
+        tab: PluginTab,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.commit_fields(w, cx) {
+            return;
         }
-        true
+        let Some(detail) = &self.detail else { return };
+        if detail.tab.is_settings() != tab.is_settings()
+            && self.post(tab.select(detail.id.clone()), cx).is_none()
+        {
+            return;
+        }
+        self.detail.as_mut().unwrap().tab = tab;
+        self.shortcuts.capture = None;
+        self.scroll.set_offset(Default::default());
+        cx.notify();
     }
 
     pub fn go_channel(&mut self, id: ChannelId, w: &mut Window, cx: &mut Context<Self>) {
-        self.navigate(Page::Channels, w, cx);
-        self.channel_kind = 0;
-        self.channel_plugin = None;
-        self.channel_target = Some(id);
+        self.target = Some((Target::Channel(id), None));
+        self.route_target(false, w, cx);
     }
 
     pub fn go_settings(
@@ -324,7 +355,7 @@ impl Panel {
         cx: &mut Context<Self>,
     ) {
         self.target = Some((Target::Settings(id), menu_focus));
-        self.route_target(w, cx);
+        self.route_target(false, w, cx);
     }
 
     pub fn navigate(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
@@ -352,7 +383,7 @@ impl Panel {
         cx.notify();
     }
 
-    pub fn route_target(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub fn route_target(&mut self, abandon: bool, w: &mut Window, cx: &mut Context<Self>) {
         // 等待重启时保留最新直达请求；若取消或安装失败，下一份快照会继续处理。
         if self.installing() {
             return;
@@ -363,32 +394,34 @@ impl Panel {
         if matches!(target, Target::Home) {
             return;
         }
-        // 直达不能越过用户正在处理的确认或草稿。
-        if self.draft().is_some() || self.market.sources.editing() || w.has_active_dialog(cx) {
-            self.completed("请先完成当前编辑，再打开目标页面。".into(), cx);
+        let editing = self.draft().is_some() || self.market.sources.editing();
+        if editing || w.has_active_dialog(cx) {
+            // 放弃等待的确认框已持有离开请求，避免把其他直达的提示带到新页面。
+            if editing || self.confirming_leave.strong_count() == 0 {
+                self.completed("请先完成当前编辑，再打开目标页面。".into(), cx);
+            }
             return;
         }
+        let tab = if matches!(target, Target::Settings(_)) {
+            PluginTab::Settings(None)
+        } else {
+            PluginTab::Diagnostics
+        };
         // 同一插件只切分段，重新挂载会丢失搜索词等会话状态。
         if let Target::Settings(id) | Target::Diagnostic(id) = &target
             && let Some(detail) = &mut self.detail
             && detail.id == *id
         {
-            // 外部再次直达设置时回到首个分段；重复点击侧栏则保留当前位置。
-            let direct = menu_focus.is_none() && matches!(target, Target::Settings(_));
+            // 外部再次直达设置时回到首个业务分段；重复点击侧栏则保留当前位置。
             if menu_focus.is_some() {
                 detail.menu_focus = menu_focus;
                 self.plugin_focus = None;
-            }
-            let diagnostics = matches!(target, Target::Diagnostic(_));
-            if (direct || detail.diagnostics != diagnostics)
-                && self.commit_fields(w, cx)
-                && self.set_diagnostics(diagnostics, cx)
-            {
-                if direct {
-                    self.detail.as_mut().unwrap().tab = None;
+                if detail.tab != PluginTab::Diagnostics {
+                    return;
                 }
-                self.scroll.set_offset(Default::default());
-                cx.notify();
+            }
+            if tab.is_settings() || tab != detail.tab {
+                self.set_plugin_tab(tab, w, cx);
             }
             return;
         }
@@ -396,7 +429,8 @@ impl Panel {
             if !self.commit_fields(w, cx) {
                 return;
             }
-            if self.pending_actions() {
+            // 确认放弃只跳过本次等待；弹窗期间新建的草稿仍由上面的检查保护。
+            if !abandon && self.pending_actions() {
                 self.target = Some((target, menu_focus));
                 self.leave_when_ready(Leave::Back, w, cx);
                 return;
@@ -441,25 +475,30 @@ impl Panel {
                 self.target = Some((target, menu_focus));
             } else {
                 self.error = Some(format!("找不到插件「{id}」").into());
-                self.navigate(Page::Plugins, w, cx);
+                self.switch_page(Page::Plugins, w, cx);
             }
             return;
         };
         if let Target::Channel(channel) = &target
             && plugin.health.running()
         {
-            self.go_channel(channel.clone(), w, cx);
+            // 直达已完成离开检查，不能再次进入刚刚放弃的等待。
+            self.switch_page(Page::Channels, w, cx);
+            self.channel_kind = 0;
+            self.channel_plugin = None;
+            self.channel_target = Some(channel.clone());
         } else {
             // 从发现直达设置只收起商店浮层，原列表的滚动位置交给详情保存。
-            let settings = matches!(target, Target::Settings(_));
-            if matches!(self.page, Page::Plugins | Page::Store) && self.detail.is_none() && settings
+            if tab.is_settings()
+                && self.detail.is_none()
+                && matches!(self.page, Page::Plugins | Page::Store)
             {
                 self.close_drawer(w, cx);
             } else {
                 // 直达设置或诊断不在后台请求发现列表，返回时才加载。
                 self.switch_page(Page::Plugins, w, cx);
             }
-            self.open_plugin(id.clone(), !settings, menu_focus, w, cx);
+            self.open_plugin(id.clone(), tab, menu_focus, w, cx);
             if let Target::Channel(channel) = target {
                 self.channel_target = Some(channel);
             }

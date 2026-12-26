@@ -10,8 +10,8 @@ use anyhow::{Context, Result, ensure};
 use island::feed::{self, Feed};
 use island_core::{
     prefs::store::{
-        Action, Catalog, DEFAULT_AUTO_UPDATE, HistoryEntry, Item, Screenshot, Sort, Source, Status,
-        StoreImage,
+        Action, Catalog, DEFAULT_AUTO_UPDATE, DEFAULT_SHOW_SCREENSHOTS, HistoryEntry, Item, Sort,
+        Source, Status,
     },
     stage::Input,
 };
@@ -34,11 +34,50 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+use toml::{Table, Value};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const QUEUE_LIMIT: usize = 64;
 // 每个包最多 64 MiB，商店消费结果后才释放并发名额，避免积压整包内存。
 const DOWNLOAD_LIMIT: usize = 2;
+const AUTO_UPDATE: &str = "plugin_auto_update";
+const EXCLUDED: &str = "plugin_auto_update_excluded";
+const SHOW_SCREENSHOTS: &str = "store_show_screenshots";
+
+#[derive(PartialEq)]
+struct Preferences {
+    auto_update: Option<bool>,
+    excluded: BTreeSet<String>,
+    show_screenshots: bool,
+}
+
+impl Preferences {
+    fn read(values: &Table) -> Self {
+        // 总开关类型错误时停止自动安装；例外逐项读取，互不影响。
+        Self {
+            auto_update: values
+                .get(AUTO_UPDATE)
+                .map_or(Some(DEFAULT_AUTO_UPDATE), Value::as_bool),
+            excluded: values
+                .get(EXCLUDED)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|id| package::validate_id(id).is_ok())
+                .map(str::to_owned)
+                .collect(),
+            show_screenshots: values
+                .get(SHOW_SCREENSHOTS)
+                .and_then(Value::as_bool)
+                .unwrap_or(DEFAULT_SHOW_SCREENSHOTS),
+        }
+    }
+
+    fn allows(&self, id: &str) -> bool {
+        self.auto_update == Some(true) && !self.excluded.contains(id)
+    }
+}
 
 pub(super) fn bootstrap(config: &ConfigWriter) -> Result<()> {
     let exe = std::env::current_exe()?;
@@ -372,7 +411,7 @@ struct State {
     cache: Arc<PathBuf>,
     sources: Vec<Source>,
     next_check: Instant,
-    auto_update: Option<bool>,
+    preferences: Preferences,
     origins: BTreeMap<String, Origin>,
     records: BTreeMap<String, Record>,
     query: String,
@@ -408,7 +447,7 @@ impl State {
             root,
             sources: vec![],
             next_check: Instant::now() + CHECK_INTERVAL,
-            auto_update: Some(DEFAULT_AUTO_UPDATE),
+            preferences: Preferences::read(&Table::new()),
             origins: BTreeMap::new(),
             records: BTreeMap::new(),
             query: String::new(),
@@ -447,7 +486,7 @@ impl State {
     }
 
     // 等待更新网络时，商店线程仍是快照、缓存和安装记录的唯一写入者。
-    // 仅搜索和翻页能越过检查；其他命令（包括排空回执）保序且有界。
+    // 搜索、翻页和开关可以越过检查；其余命令（包括排空回执）保序且有界。
     fn during_updates(&mut self, work: impl FnOnce() + Send) {
         let done = AtomicBool::new(false);
         let wake = self.tx.clone();
@@ -462,7 +501,13 @@ impl State {
             while self.pending.len() < QUEUE_LIMIT && !done.load(Ordering::Acquire) {
                 match self.rx.recv().expect("商店持有发送端") {
                     Request::Wake => {}
-                    Request::Action(action @ (Action::Discover(..) | Action::More)) => {
+                    Request::Action(
+                        action @ (Action::Discover(..)
+                        | Action::More
+                        | Action::AutoUpdate(_)
+                        | Action::PluginAutoUpdate(..)
+                        | Action::ShowScreenshots(_)),
+                    ) => {
                         self.action(action);
                     }
                     other => self.pending.push_back(other),
@@ -521,7 +566,7 @@ impl State {
     }
 
     fn can_auto_update(&self, old: &managed::Release, candidate: &Candidate) -> bool {
-        self.auto_update == Some(true)
+        self.preferences.allows(&old.id)
             && self.origins[&candidate.source.url]
                 .checked
                 .contains(&old.id)
@@ -604,9 +649,11 @@ impl State {
 
     fn sync(&mut self) -> Result<bool> {
         let records_changed = self.records()?;
-        let (sources, auto_update) = source::load(&self.config)?;
-        let changed = records_changed || self.auto_update != auto_update;
-        self.auto_update = auto_update;
+        let values = self.config.overrides()?;
+        let sources = source::configured(values.get(source::SOURCES))?;
+        let preferences = Preferences::read(&values);
+        let changed = records_changed || self.preferences != preferences;
+        self.preferences = preferences;
         if sources == self.sources {
             return Ok(changed);
         }
@@ -665,15 +712,13 @@ impl State {
             .filter(|o| installed || o.search.visible.contains(id))
             .filter_map(|o| o.items.get(id))
             .flatten();
-        let (candidate, mut item) = select(candidates, record, chosen, |c| {
+        select(candidates, record, chosen, |c| {
             self.origins[&c.source.url].checked.contains(id)
-        })?;
-        item.image = assets::icon(
-            candidate,
-            self.origins[&candidate.source.url].feed.as_ref(),
-            None,
-        );
-        Some((candidate, item))
+        })
+    }
+
+    fn feed(&self, candidate: &Candidate) -> Option<&Feed> {
+        self.origins.get(&candidate.source.url)?.feed.as_ref()
     }
 
     fn discovery_items(&mut self) -> Vec<Item> {
@@ -692,9 +737,14 @@ impl State {
         order.extend(visible.into_iter().cloned());
         let mut items = Vec::with_capacity(order.len());
         order.retain(|id| {
-            let Some((_, item)) = self.selected(id, None) else {
+            let Some((candidate, mut item)) = self.selected(id, None) else {
                 return false;
             };
+            let feed = self.feed(candidate);
+            item.image = assets::icon(candidate, feed, None);
+            if self.preferences.show_screenshots {
+                item.screenshots = assets::screenshots(candidate, feed).take(1).collect();
+            }
             items.push(item);
             true
         });
@@ -720,7 +770,10 @@ impl State {
             .iter()
             .filter_map(|id| self.selected(id, None))
             .filter(|(_, i)| matches!(i.status, Status::Update | Status::Conflict))
-            .map(|(_, i)| decorate(i))
+            .map(|(candidate, mut item)| {
+                item.image = assets::icon(candidate, self.feed(candidate), None);
+                decorate(item)
+            })
             .collect();
         // 筛选来源时，其他源的兼容新版仍计入侧栏；同版冲突也只算一个插件。
         let update_count = if self.filter.is_none() {
@@ -736,6 +789,7 @@ impl State {
                 })
                 .count()
         };
+        let prefs = &self.preferences;
         let mut catalog = Catalog {
             cache: self.cache.clone(),
             sources: self.sources.clone(),
@@ -758,7 +812,8 @@ impl State {
                 .iter()
                 .flat_map(|o| o.lookup_errors.values().cloned())
                 .chain(
-                    self.auto_update
+                    prefs
+                        .auto_update
                         .is_none()
                         .then(|| "plugin_auto_update 应为布尔值，已关闭自动更新".into()),
                 )
@@ -771,7 +826,9 @@ impl State {
             items: items.into_iter().map(decorate).collect(),
             updates,
             update_count,
-            auto_update: self.auto_update == Some(true),
+            auto_update: prefs.auto_update == Some(true),
+            auto_update_excluded: prefs.excluded.clone(),
+            show_screenshots: prefs.show_screenshots,
             managed,
             detail: self.detail.as_ref().map(|d| decorate(d.item.clone())),
             installing: self
@@ -907,11 +964,27 @@ impl State {
         Ok(())
     }
 
+    // 用户主动关闭时静默跳过，仍保留待更新项和启动提醒。
+    fn still_automatic(&mut self, id: &str) -> bool {
+        match self.rescan() {
+            Ok(_) => self.preferences.allows(id),
+            Err(error) => {
+                self.error = Some(format!("{error:#}"));
+                false
+            }
+        }
+    }
+
     fn start_downloads(&mut self) {
         while self.downloads.len() - self.waiting.len() < DOWNLOAD_LIMIT
             && let Some(id) = self.waiting.pop_front()
         {
             let job = self.downloads[&id].clone();
+            // 启动批次已复核配置，等到其他下载让出位置的任务须再读一次。
+            if job.automatic && !self.checking && !self.still_automatic(&id) {
+                self.downloads.remove(&id);
+                continue;
+            }
             let tx = self.tx.clone();
             if let Err(error) = thread::Builder::new()
                 .name(format!("Island download {id}"))
@@ -930,14 +1003,15 @@ impl State {
 
     fn complete(&mut self, id: &str, bytes: Result<Vec<u8>>) {
         let job = self.downloads.remove(id).expect("下载任务在回执前保留");
+        if job.automatic && !self.still_automatic(id) {
+            return;
+        }
         let candidate = &job.candidate;
         let result = bytes.and_then(|bytes| {
             if job.automatic {
-                // 只有启动自动更新需要重新确认全源选版、在线资格和自动更新开关。
-                self.sync()?;
+                // 只有启动自动更新需要重新确认全源选版和在线资格。
                 ensure!(
-                    self.auto_update == Some(true)
-                        && self.records.get(id) == job.original.as_ref()
+                    self.records.get(id) == job.original.as_ref()
                         && self.selected_from(id, None, None).is_some_and(|(_, item)| {
                             item.status == Status::Update && item.ticket == candidate.ticket
                         })
@@ -1092,34 +1166,50 @@ impl State {
         Ok(())
     }
 
+    fn set_flag(&self, key: &str, default: bool, enabled: bool) -> Result<()> {
+        self.config.submit(vec![ConfigEdit::new(
+            &[key],
+            Some(&default.into()),
+            Some(&enabled.into()),
+        )])?;
+        self.config.flush()?;
+        Ok(())
+    }
+
+    fn plugin_auto_update(&mut self, id: String, enabled: bool) -> Result<()> {
+        package::validate_id(&id)?;
+        // 只改原数组中的目标 ID，保留其他手写值和顺序。
+        let mut values = self.config.overrides()?;
+        let original = values.get(EXCLUDED).cloned();
+        let empty = Value::Array(vec![]);
+        let ids = values
+            .entry(EXCLUDED)
+            .or_insert(empty.clone())
+            .as_array_mut()
+            .context("plugin_auto_update_excluded 应为数组")?;
+        let matches = |v: &Value| v.as_str() == Some(&id);
+        if enabled {
+            ids.retain(|v| !matches(v));
+        } else if !ids.iter().any(matches) {
+            ids.push(id.into());
+        }
+        let change = ConfigEdit::new(&[EXCLUDED], Some(&empty), values.get(EXCLUDED));
+        self.config.submit_if_current(change, original)?;
+        self.config.flush()?;
+        self.preferences = Preferences::read(&values);
+        Ok(())
+    }
+
     fn open(&mut self, candidate: Candidate, mut item: Item, local: Option<Vec<u8>>) {
-        let feed = self
-            .origins
-            .get(&candidate.source.url)
-            .and_then(|o| o.feed.as_ref());
+        let feed = self.feed(&candidate);
+        item.image = assets::icon(&candidate, feed, local.as_deref());
         item.readme = assets::readme(&candidate, feed, local.as_deref());
         let store = &candidate.package.release.store;
         item.release_notes = assets::release_notes(store);
         item.more_history = item.status != Status::Conflict && !candidate.older().is_empty();
-        // 从安装记录恢复详情时没有在线候选，仍可按摘要读取缓存。
-        if item.image.is_none() {
-            item.image = assets::icon(&candidate, None, local.as_deref());
-        }
         // 本地导入不能把外部截图地址交给加载器。
         if local.is_none() {
-            item.screenshots = store
-                .screenshots
-                .iter()
-                .map(|shot| Screenshot {
-                    alt: shot.alt.clone(),
-                    image: Arc::new(StoreImage {
-                        url: feed.map(|_| shot.url.clone()),
-                        size: shot.size,
-                        sha256: shot.sha256.clone(),
-                        local: None,
-                    }),
-                })
-                .collect();
+            item.screenshots = assets::screenshots(&candidate, feed).collect();
         }
         self.detail = Some(Detail {
             selected: candidate,
@@ -1270,14 +1360,14 @@ impl State {
             Action::InstallSelected(tickets) => self.install_selected(tickets)?,
             Action::UpdateAll(tickets) => self.update_all(tickets.into_iter().collect())?,
             Action::AutoUpdate(enabled) => {
-                self.config.submit(vec![ConfigEdit::new(
-                    &[source::AUTO_UPDATE],
-                    Some(&DEFAULT_AUTO_UPDATE.into()),
-                    Some(&enabled.into()),
-                )])?;
-                self.config.flush()?;
-                self.auto_update = Some(enabled);
+                self.set_flag(AUTO_UPDATE, DEFAULT_AUTO_UPDATE, enabled)?;
+                self.preferences.auto_update = Some(enabled);
             }
+            Action::ShowScreenshots(enabled) => {
+                self.set_flag(SHOW_SCREENSHOTS, DEFAULT_SHOW_SCREENSHOTS, enabled)?;
+                self.preferences.show_screenshots = enabled;
+            }
+            Action::PluginAutoUpdate(id, enabled) => self.plugin_auto_update(id, enabled)?,
             Action::Uninstall(id) => {
                 ensure!(!self.downloads.contains_key(&id), "该插件正在安装");
                 ensure!(

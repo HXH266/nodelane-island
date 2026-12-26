@@ -98,6 +98,7 @@ pub struct Item {
     pub selected_url: Option<String>,
     pub status: Status,
     pub error: Option<String>,
+    /// 发现列表只带首张，详情带全部；本地导入不提供外部截图。
     pub screenshots: Vec<Screenshot>,
     pub readme: Option<String>,
     /// 只在详情中传递，关闭后释放已读取的历史。
@@ -109,6 +110,7 @@ pub struct Item {
 }
 
 pub const DEFAULT_AUTO_UPDATE: bool = true;
+pub const DEFAULT_SHOW_SCREENSHOTS: bool = true;
 
 #[derive(Clone)]
 pub struct Catalog {
@@ -127,6 +129,8 @@ pub struct Catalog {
     /// 侧栏按全部启用源计数，列表和批量操作仍遵循当前筛选。
     pub update_count: usize,
     pub auto_update: bool,
+    pub auto_update_excluded: BTreeSet<String>,
+    pub show_screenshots: bool,
     pub managed: BTreeSet<String>,
     pub detail: Option<Item>,
     /// 按插件 ID 占用安装位，换筛选、换票据或重新开窗仍能识别同一插件。
@@ -154,6 +158,8 @@ impl Default for Catalog {
             updates: vec![],
             update_count: 0,
             auto_update: DEFAULT_AUTO_UPDATE,
+            auto_update_excluded: BTreeSet::new(),
+            show_screenshots: DEFAULT_SHOW_SCREENSHOTS,
             managed: BTreeSet::new(),
             detail: None,
             installing: BTreeMap::new(),
@@ -195,6 +201,9 @@ pub enum Action {
     AutoUpdate(bool),
     /// 仅确认当前发现结果中的新装票据，不能用于更新或选源。
     InstallSelected(Vec<String>),
+    ShowScreenshots(bool),
+    /// 允许自动更新时移除该 ID 的例外，仍遵循总开关。
+    PluginAutoUpdate(String, bool),
 }
 
 impl Action {

@@ -1,5 +1,7 @@
 mod categories;
 
+pub(super) use categories::{THEME, theme_tag};
+
 use super::{Command, Panel, panel::Page, sources::Sources, ui::*};
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -464,12 +466,23 @@ impl Panel {
                 .flex_1()
                 .min_w(px(134.)),
             )
+            .when(tab == DISCOVER, |r| {
+                r.child("显示截图").child(toggle(
+                    "show-screenshots",
+                    "显示截图",
+                    catalog.show_screenshots,
+                    self.store_toggle_locked(),
+                    cx.listener(|p, &on, _, cx| {
+                        p.send(Command::Store(Action::ShowScreenshots(on)), cx)
+                    }),
+                ))
+            })
             .when(tab == UPDATES, |r| {
                 r.child("启动时自动更新").child(toggle(
                     "auto-update-plugins",
                     "启动时自动更新插件",
                     catalog.auto_update,
-                    locked,
+                    self.store_toggle_locked(),
                     cx.listener(|p, &on, _, cx| p.send(Command::Store(Action::AutoUpdate(on)), cx)),
                 ))
             })
@@ -802,11 +815,10 @@ impl Panel {
         if self.search_busy() || self.market.open() {
             return footer;
         }
+        let height = tile::store_height(self.snapshot.store.show_screenshots);
         footer.on_prepaint(cx.processor(move |p, bounds: Bounds<Pixels>, w, cx| {
             // 剩一行时预取。预绘制期间的 notify 会被丢弃，下一帧再显示加载状态。
-            if w.is_visible()
-                && bounds.top() <= w.content_mask().bounds.bottom() + tile::STORE_HEIGHT
-            {
+            if w.is_visible() && bounds.top() <= w.content_mask().bounds.bottom() + height {
                 p.market.last_auto = Some(page);
                 p.send(Command::Store(Action::More), cx);
                 cx.on_next_frame(w, |_, _, cx| cx.notify());
@@ -821,7 +833,6 @@ impl Panel {
         let link = self
             .plugin_link(&id, format!("打开 {} 的设置", p.name), cx)
             .child(identity(
-                c,
                 tile_icon(
                     c,
                     &id,
@@ -829,8 +840,8 @@ impl Panel {
                     p.image.as_deref().and_then(|i| self.images.get(i)),
                     tile::ICON,
                 ),
-                &p.name,
-                p.author.as_deref(),
+                heading(p.name.clone()).truncate(),
+                p.author.as_ref().map(|s| caption(c, s.clone())),
                 version(c, None, &p.version),
             ))
             .when_some(p.description.clone(), |d, text| {
@@ -864,27 +875,57 @@ impl Panel {
 
     fn store_card(&self, item: &Item, cx: &Context<Self>) -> Stateful<Div> {
         let c = self.colors;
+        let show_screenshots = self.market.tab == DISCOVER && self.snapshot.store.show_screenshots;
+        let theme = categories::has_tag(item, THEME);
         let id = item.id.clone();
         let size = byte_size(item.size);
         let updated = plugin_updated(item.published.as_deref());
         let mut label = format!("查看 {} 的详情，插件大小 {size}", item.name);
+        if let Some(name) = &item.author {
+            label.push_str("，作者 ");
+            label.push_str(name);
+        }
+        if theme {
+            label.push('，');
+            label.push_str(THEME);
+        }
         if let Some(text) = &updated {
             label.push('，');
             label.push_str(text);
         }
+        // 错误占用摘要的两行，完整原因仍可在详情查看，不把操作挤出卡片。
+        let error = item
+            .error
+            .as_ref()
+            .filter(|_| self.install_errors.front() != Some(&item.ticket));
         let link = tile_link(c, "details", label)
             .disabled(self.store_busy())
-            .child(identity(
-                c,
-                self.store_images.icon(c, item, tile::ICON),
-                &item.name,
-                item.author.as_deref(),
-                version(c, item.installed.as_deref(), &item.version)
-                    .flex_wrap()
-                    .child(div().flex_shrink_0().child(format!("· {size}"))),
-            ))
-            .when_some(item.description.clone(), |d, text| {
-                d.child(description(c, text))
+            .flex_1()
+            .overflow_hidden()
+            .py(space::INSET)
+            .child(
+                identity(
+                    self.store_images.icon(c, item, tile::ICON),
+                    row()
+                        .child(heading(item.name.clone()).truncate())
+                        .when(theme, |r| r.child(theme_tag(c))),
+                    item.author.as_deref().map(|name| author(c, name)),
+                    version(c, item.installed.as_deref(), &item.version)
+                        .child(div().flex_shrink_0().child(format!("· {size}"))),
+                )
+                .h(tile::STORE_IDENTITY),
+            )
+            .when(show_screenshots, |d| {
+                d.child(
+                    self.store_images
+                        .screenshot(c, item.screenshots.first())
+                        .h(tile::STORE_SCREENSHOT),
+                )
+            })
+            .when_some(error.or(item.description.as_ref()), |d, text| {
+                d.child(
+                    description(c, text.clone()).when(error.is_some(), |s| s.text_color(c.danger)),
+                )
             })
             .on_click(
                 cx.listener(move |p, _, w, cx| p.show_store(Action::Detail(id.clone()), w, cx)),
@@ -898,23 +939,20 @@ impl Panel {
             })
             .child(caption(c, item.source.clone()).truncate());
         group(c)
-            .min_h(tile::STORE_HEIGHT)
+            .h(tile::store_height(show_screenshots))
             .when(self.market.checked(item), |d| d.border_color(c.accent))
             .child(link)
-            .when_some(
-                item.error
-                    .clone()
-                    .filter(|_| self.install_errors.front() != Some(&item.ticket)),
-                |d, e| d.child(caption(c, e).px(space::CARD_X).text_color(c.danger)),
-            )
             .child(
                 footer()
+                    .flex_shrink_0()
                     .child(
                         column()
                             .flex_1()
+                            .h(typography::CAPTION_LINE * 2.)
+                            .justify_center()
                             .gap_0()
                             .child(count)
-                            .when_some(updated, |d, text| d.child(caption(c, text))),
+                            .when_some(updated, |d, text| d.child(caption(c, text).truncate())),
                     )
                     .child(self.store_action(item, cx)),
             )
@@ -998,14 +1036,14 @@ fn selectable(item: &Item) -> bool {
         && !item.ticket.is_empty()
 }
 
-fn identity(c: Colors, icon: Div, name: &str, author: Option<&str>, version: Div) -> Div {
+fn identity(icon: Div, title: Div, author: Option<Div>, version: Div) -> Div {
     row().w_full().gap(space::MD).child(icon).child(
         column()
             .flex_1()
             .gap_0()
-            .child(heading(name.to_owned()).truncate())
-            .children(author.map(|s| caption(c, s.to_owned()).truncate()))
-            .child(version.map(typography::caption).overflow_hidden()),
+            .child(title)
+            .children(author.map(|s| s.truncate()))
+            .child(version.map(typography::caption).truncate()),
     )
 }
 
@@ -1014,6 +1052,7 @@ fn description(c: Colors, text: String) -> Div {
         .w_full()
         .whitespace_normal()
         .line_clamp(typography::SUMMARY_LINES)
+        .text_ellipsis()
         .text_color(c.secondary)
         .child(text)
 }

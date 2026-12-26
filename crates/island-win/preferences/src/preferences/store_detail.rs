@@ -1,8 +1,9 @@
 use super::{
     Command, Panel,
+    market::{THEME, theme_tag},
     ui::{self, *},
 };
-use gpui::{Div, ObjectFit, Role, SharedString, div, img, prelude::*};
+use gpui::{Div, Role, SharedString, div, prelude::*};
 use gpui_component::{Disableable, live_region::LiveRegion};
 use island_core::prefs::store::{Action, Item, Status};
 
@@ -178,8 +179,8 @@ impl Panel {
             .flex_1()
             .gap(space::XXS)
             .child(title)
-            .when_some(item.author.as_deref().and_then(present), |el, author| {
-                el.child(caption(c, author.to_owned()))
+            .when_some(item.author.as_deref().and_then(present), |el, name| {
+                el.child(author(c, name))
             });
         let identity = row()
             .gap(drawer::IDENTITY_GAP)
@@ -216,6 +217,9 @@ impl Panel {
                         .flex_wrap()
                         .gap(space::COMPACT)
                         .children(tags.map(|tag| {
+                            if tag == THEME {
+                                return theme_tag(c);
+                            }
                             caption(c, tag.to_owned())
                                 .max_w_full()
                                 .px(drawer::TAG_X)
@@ -264,24 +268,10 @@ impl Panel {
         let index = self.market.shot.min(count.checked_sub(1)?);
         let shot = &item.screenshots[index];
         let c = self.colors;
-        let stage = row()
-            .w_full()
-            .aspect_ratio(drawer::SCREENSHOT_RATIO)
-            .justify_center()
-            .rounded(radius::CARD)
-            .overflow_hidden()
-            .border(stroke::LINE)
-            .border_color(c.line)
-            .bg(c.stage);
         let stage = self
             .store_images
-            .display(&shot.image, None, |result| match result {
-                Some(Ok(im)) => {
-                    stage.child(img(im.clone()).size_full().object_fit(ObjectFit::Contain))
-                }
-                Some(Err(())) => stage.child(caption(c, "截图暂不可用")),
-                None => stage.child(caption(c, "正在加载截图…")),
-            })
+            .screenshot(c, Some(shot))
+            .aspect_ratio(drawer::SCREENSHOT_RATIO)
             .id("detail-shot")
             .role(Role::Image)
             .aria_label(present(&shot.alt).unwrap_or("插件截图").to_owned());

@@ -2,7 +2,7 @@
 
 ## 打包与发布
 
-首发和更新时，`@tags` 必须从以下 12 个商店分类中**至少选一个**：消息、效率、系统、影音、生活、开发、AI、网络、设备、财经、游戏、资讯。
+首发和更新时，`@tags` 必须从以下商店分类中**至少选一个**：消息、效率、系统、影音、生活、开发、AI、网络、设备、财经、游戏、资讯、主题。提供[桌面主题](../plugin-api/theme.md)的插件可写 `@tags 系统 主题`，商店会突出显示「主题」标签。
 
 **仓库插件**：按 `island-plugins` 的 [docs/guide/publish.md](https://github.com/Wy2926/nodelane-island-plugin/blob/main/docs/guide/publish.md) 执行，提交 `packages/` 中联测通过的原包。
 

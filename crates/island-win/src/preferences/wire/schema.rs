@@ -397,6 +397,8 @@ record!(
     updates,
     update_count,
     auto_update,
+    auto_update_excluded,
+    show_screenshots,
     managed,
     detail,
     installing,
@@ -425,7 +427,9 @@ variants!(
     Uninstall(id),
     UpdateAll(tickets),
     AutoUpdate(enabled),
-    InstallSelected(tickets)
+    InstallSelected(tickets),
+    ShowScreenshots(enabled),
+    PluginAutoUpdate(id, enabled)
 );
 
 variants!(

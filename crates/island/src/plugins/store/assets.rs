@@ -1,7 +1,7 @@
 use super::release::Candidate;
 use html5ever::{parse_document, tendril::TendrilSink};
 use island::feed::Feed;
-use island_core::prefs::store::StoreImage;
+use island_core::prefs::store::{Screenshot, StoreImage};
 use island_script::package;
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use std::sync::Arc;
@@ -21,6 +21,23 @@ pub(super) fn icon(
             .and_then(|bytes| package::read_store(bytes, &candidate.package, &icon.path).ok())
             .map(Vec::into_boxed_slice),
     }))
+}
+
+pub(super) fn screenshots(
+    candidate: &Candidate,
+    feed: Option<&Feed>,
+) -> impl Iterator<Item = Screenshot> {
+    // 离线时只按签名清单中的摘要读缓存。
+    let store = &candidate.package.release.store;
+    store.screenshots.iter().map(move |shot| Screenshot {
+        alt: shot.alt.clone(),
+        image: Arc::new(StoreImage {
+            url: feed.map(|_| shot.url.clone()),
+            size: shot.size,
+            sha256: shot.sha256.clone(),
+            local: None,
+        }),
+    })
 }
 
 pub(super) fn readme(

@@ -290,6 +290,11 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
                         })
                         .collect();
                 }
+                ActionId::Named(id) if id == "stats" => page.tabs.push(Subpage {
+                    id: "stats".into(),
+                    title: "统计".into(),
+                    ..page.tabs[0].clone()
+                }),
                 ActionId::Named(id) if id == "revoke-choices" => {
                     page.tabs[0].children.clear();
                     let input = page.tabs[1].children.pop().unwrap();
@@ -337,8 +342,16 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
                 ActionId::Named(id) if id == "done" => s.actions_pending = false,
                 ActionId::Named(id) if id == "reject" => {
                     s.actions_pending = false;
-                    session.id += 1;
                     session.error = Some("偏好页操作未完成，请重新确认后重试".into());
+                }
+                ActionId::Named(id) if id == "unpublish" => {
+                    s.environment.shortcuts = s
+                        .environment
+                        .shortcuts
+                        .iter()
+                        .filter(|s| s.plugin.as_ref() != Some(&session.plugin))
+                        .cloned()
+                        .collect();
                 }
                 ActionId::Named(id) if id == "lock" => {
                     s.config_error = Some("配置文件第 2 行有语法错误".into());
@@ -485,6 +498,15 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
         Command::Store(Action::Detail(id)) => {
             let store = Arc::make_mut(&mut s.store);
             store.detail = store.items.iter().find(|i| i.id == *id).cloned();
+            // 列表只有首图，打开详情后再带上无法读取的第二张。
+            if let Some(item) = &mut store.detail
+                && item.id == "timer"
+            {
+                item.screenshots.push(Screenshot {
+                    alt: "紧凑呈现".into(),
+                    image: Arc::default(),
+                });
+            }
         }
         Command::Store(Action::History(ticket)) => {
             let item = Arc::make_mut(&mut s.store).detail.as_mut().unwrap();
@@ -507,6 +529,17 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
             store.detail = Some(item);
         }
         Command::Store(Action::AutoUpdate(on)) => Arc::make_mut(&mut s.store).auto_update = *on,
+        Command::Store(Action::PluginAutoUpdate(id, enabled)) => {
+            let excluded = &mut Arc::make_mut(&mut s.store).auto_update_excluded;
+            if *enabled {
+                excluded.remove(id);
+            } else {
+                excluded.insert(id.clone());
+            }
+        }
+        Command::Store(Action::ShowScreenshots(on)) => {
+            Arc::make_mut(&mut s.store).show_screenshots = *on;
+        }
         Command::CheckUpdate => {
             s.environment.update = AppUpdate::Available(
                 Installer {
@@ -689,6 +722,7 @@ pub fn catalog() -> Snapshot {
         [(s.environment.alert_sound.default.clone(), "风铃".into())].into();
     let mut shortcuts = Shortcut::host();
     for (plugin, id, label, key) in [
+        ("clock", "activity@test/live", "展开或收起专注时钟", None),
         (
             "music",
             "activity@test/live",
@@ -746,7 +780,7 @@ pub fn catalog() -> Snapshot {
             "计时器",
             "Timer",
             "River Studio",
-            "常驻倒计时，支持快速添加与到期提醒。",
+            "在停靠区查看倒计时，可随时暂停或追加时间。",
             4160,
             Status::Update,
         ),
@@ -805,6 +839,13 @@ pub fn catalog() -> Snapshot {
             name: name.into(),
             author: Some(author.into()),
             description: Some(description.into()),
+            tags: match id {
+                "timer" => ["计时", "效率", "主题色", "提醒", "专注"]
+                    .map(String::from)
+                    .into(),
+                "clock" => vec!["主题".into(), "系统".into()],
+                _ => vec![],
+            },
             icon: Some(symbol.into()),
             version: "1.2.0".into(),
             installed: match status {
@@ -935,44 +976,38 @@ pub fn catalog() -> Snapshot {
     installed.sort_by(|a, b| a.id.cmp(&b.id));
     s.plugins = installed.into();
     let timer = &mut store.items[0];
-    timer.tags = ["计时", "效率", "工具", "提醒", "专注"]
-        .map(String::from)
-        .to_vec();
     timer.readme = Some("在停靠区查看剩余时间。展开后可以暂停、继续或追加时间。".into());
     timer.release_notes =
         Some("• 支持快速追加 5 分钟\n• 修复暂停后剩余时间显示不准确的问题".into());
     timer.more_history = true;
-    let mut pixels = crate::native::PreviewRenderer::new()
-        .unwrap()
-        .pixels(&sample(), Presentation::Expanded, None, 2., 172.)
+    let mut renderer = crate::native::PreviewRenderer::new().unwrap();
+    for (i, mode, alt) in [
+        (0, Presentation::Expanded, "展开查看剩余时间与计时进度"),
+        (1, Presentation::Compact, "专注时钟的紧凑呈现"),
+    ] {
+        let mut pixels = renderer.pixels(&sample(), mode, None, 2., 172.).unwrap();
+        crate::native::unpremultiply(&mut pixels.bgra);
+        for pixel in pixels.bgra.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        let mut png = Vec::new();
+        image::ImageEncoder::write_image(
+            image::codecs::png::PngEncoder::new(&mut png),
+            &pixels.bgra,
+            pixels.width,
+            pixels.height,
+            image::ExtendedColorType::Rgba8,
+        )
         .unwrap();
-    crate::native::unpremultiply(&mut pixels.bgra);
-    for pixel in pixels.bgra.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-    let mut png = Vec::new();
-    image::ImageEncoder::write_image(
-        image::codecs::png::PngEncoder::new(&mut png),
-        &pixels.bgra,
-        pixels.width,
-        pixels.height,
-        image::ExtendedColorType::Rgba8,
-    )
-    .unwrap();
-    timer.screenshots = vec![
-        Screenshot {
-            alt: "展开查看剩余时间与计时进度".into(),
+        store.items[i].screenshots.push(Screenshot {
+            alt: alt.into(),
             image: Arc::new(StoreImage {
                 size: png.len() as u64,
                 sha256: island_http::sha256(&png),
                 local: Some(png.into_boxed_slice()),
                 url: None,
             }),
-        },
-        Screenshot {
-            alt: "紧凑呈现".into(),
-            image: Arc::default(),
-        },
-    ];
+        });
+    }
     s
 }

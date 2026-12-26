@@ -2,7 +2,9 @@ use super::{Command, panel::Panel, ui::*};
 use gpui::{prelude::*, *};
 use gpui_base::{Radio, RadioGroup};
 use gpui_component::{
-    Disableable, Icon, IconName, Sizable, button::ButtonVariants, progress::Progress,
+    Disableable, Icon, IconName, Sizable,
+    button::{Button, ButtonVariants},
+    progress::Progress,
     tooltip::Tooltip,
 };
 use island_core::{
@@ -349,14 +351,47 @@ fn dock_position(
         .child(label)
 }
 
+const QQ_GROUP: &str = "1137977195";
+static QQ: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        include_bytes!("../../qq.png").to_vec(),
+    ))
+});
+
+fn copy_qq(
+    notify: impl Fn(&str, &mut Window, &mut App) + 'static,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) {
+    move |_, w, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(QQ_GROUP.into()));
+        notify("已复制 QQ 群号", w, cx);
+    }
+}
+
+pub(super) fn qq_button(
+    compact: bool,
+    notify: impl Fn(&str, &mut Window, &mut App) + 'static,
+) -> Button {
+    let hint = format!("复制 QQ 群号 {QQ_GROUP}");
+    let content = row()
+        .w_full()
+        .map(typography::body)
+        .when(compact, |d| d.justify_center())
+        .child(
+            img(QQ.clone())
+                .size(typography::BODY_LINE)
+                .rounded(radius::CONTROL)
+                .flex_none(),
+        )
+        .when(!compact, |d| d.child(format!("QQ 群 {QQ_GROUP}")));
+    Button::new("nav-qq")
+        .accessibility_label(hint.clone())
+        .tooltip(hint)
+        .child(content)
+        .on_click(copy_qq(notify))
+}
+
 fn project_links(c: Colors, notify: impl Fn(&str, &mut Window, &mut App) + 'static) -> Div {
-    const QQ_GROUP: &str = "1137977195";
-    static QQ: LazyLock<Arc<Image>> = LazyLock::new(|| {
-        Arc::new(Image::from_bytes(
-            ImageFormat::Png,
-            include_bytes!("../../qq.png").to_vec(),
-        ))
-    });
     let card = |mark: AnyElement,
                 background: Hsla,
                 label: &'static str,
@@ -405,10 +440,7 @@ fn project_links(c: Colors, notify: impl Fn(&str, &mut Window, &mut App) + 'stat
         format!("复制 QQ 群号 {QQ_GROUP}"),
         IconName::Copy,
     )
-    .on_click(move |_, w, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string(QQ_GROUP.into()));
-        notify("已复制 QQ 群号", w, cx);
-    });
+    .on_click(copy_qq(notify));
     div()
         .grid()
         .grid_cols(3)
@@ -1136,7 +1168,7 @@ impl Panel {
 
 #[cfg(test)]
 mod tests {
-    use super::{Colors, MonitorPolicy, monitor_options, project_links};
+    use super::{Colors, MonitorPolicy, column, monitor_options, project_links, qq_button};
     use island_core::prefs::window::{Environment, MonitorInfo};
 
     #[test]
@@ -1189,10 +1221,10 @@ mod tests {
 
     impl Render for Links {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            project_links(
-                Colors::new(false, None),
-                cx.listener(|view, message: &str, _, _| view.0 = message.into()),
-            )
+            let notify = || cx.listener(|view, message: &str, _, _| view.0 = message.into());
+            column()
+                .child(project_links(Colors::new(false, None), notify()))
+                .child(qq_button(true, notify()))
         }
     }
 
@@ -1202,8 +1234,12 @@ mod tests {
         cx.update(gpui_component::init);
         let links = cx.new(|_| Links::default());
         let (_, cx) = cx.add_window_view(|w, cx| gpui_component::Root::new(links.clone(), w, cx));
+        cx.simulate_accessibility_activation();
         cx.update(|w, cx| {
             w.draw(cx).clear(cx);
+            let tree = w.debug_a11y_tree_json().unwrap();
+            let label = r#""label": "复制 QQ 群号 1137977195""#;
+            assert_eq!(tree.matches(label).count(), 2);
             w.focus_next(cx);
         });
         let press = |cx: &mut VisualTestContext, key: &'static str| {
@@ -1224,12 +1260,19 @@ mod tests {
             Some("https://island.nodelane.net/")
         );
         assert!(cx.read_from_clipboard().is_none());
-        press(cx, "tab");
-        press(cx, "enter");
-        assert_eq!(
-            cx.read_from_clipboard().unwrap().text().as_deref(),
-            Some("1137977195")
-        );
-        cx.update(|_, cx| assert_eq!(links.read(cx).0, "已复制 QQ 群号"));
+        // 依次从关于卡片和窄窗侧栏复制。
+        for key in ["enter", "space"] {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+            press(cx, "tab");
+            press(cx, key);
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some("1137977195")
+            );
+            cx.update(|_, cx| {
+                let message = links.update(cx, |view, _| std::mem::take(&mut view.0));
+                assert_eq!(message, "已复制 QQ 群号");
+            });
+        }
     }
 }

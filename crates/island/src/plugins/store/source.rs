@@ -2,7 +2,7 @@ use super::release::Candidate;
 use crate::config_writer::{ConfigEdit, ConfigWriter};
 use anyhow::{Context, Result, ensure};
 use island::feed::{self, Feed};
-use island_core::prefs::store::{DEFAULT_AUTO_UPDATE, Sort, Source};
+use island_core::prefs::store::{Sort, Source};
 use island_script::package::{self, version};
 use std::{
     cmp::Reverse,
@@ -17,8 +17,7 @@ use toml::{
 };
 
 const INDEX: &str = "https://island.nodelane.net/v3/index.json";
-const SOURCES: &str = "plugin_sources";
-pub(super) const AUTO_UPDATE: &str = "plugin_auto_update";
+pub(super) const SOURCES: &str = "plugin_sources";
 const PAGE: usize = 20;
 
 pub(super) fn configured(value: Option<&Value>) -> Result<Vec<Source>> {
@@ -62,15 +61,6 @@ pub(super) fn configured(value: Option<&Value>) -> Result<Vec<Source>> {
             })
         })
         .collect()
-}
-
-pub(super) fn load(config: &ConfigWriter) -> Result<(Vec<Source>, Option<bool>)> {
-    let values = config.overrides()?;
-    // 仅缺省时采用默认值；类型错误时停用自动更新，但仍允许手动管理。
-    let auto_update = values
-        .get(AUTO_UPDATE)
-        .map_or(Some(DEFAULT_AUTO_UPDATE), Value::as_bool);
-    Ok((configured(values.get(SOURCES))?, auto_update))
 }
 
 pub(super) fn edit(

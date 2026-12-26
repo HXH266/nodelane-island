@@ -39,11 +39,11 @@
 
 1. 从[官网](https://island.nodelane.net/#get)或 [GitHub Releases](https://github.com/Wy2926/nodelane-island/releases/latest) 下载并核对 SHA-256。运行 `*-setup.exe`，或解压[免安装版](docs/distribution.md#免安装版zip)后启动 `island.exe`。
 2. 点击系统托盘的黑白 **N**，进入「插件商店」，找到需要的插件并点击「安装」。安装版全新安装后首次启动还可勾选多个插件，点击「安装所选」。
-3. 在「已安装」中调整插件设置或导入本地 `.island` 文件。
+3. 在「已安装插件」中调整插件设置或导入本地 `.island` 文件。支持快捷命令的插件可在详情的「快捷键」页设置组合键。
 
-![插件与偏好中的「发现」页：选择正在播放、计时器和天气，点击右下角的「安装所选」](docs/images/discover.webp)
+![插件商店首次安装示例：勾选计时器和专注时钟，点击右下角的「安装所选」](docs/images/discover.webp)
 
-在「关于」检查应用更新，在「已安装插件 → 可更新」管理插件更新。详见[安装、升级与卸载](docs/distribution.md)和[隐私政策](https://island.nodelane.net/policy.html#privacy)。
+在「关于」检查应用更新，在「已安装插件 → 可更新」管理插件更新。要保留某个插件的当前版本，可在该插件的设置中关闭「自动更新」。详见[安装、升级与卸载](docs/distribution.md)和[隐私政策](https://island.nodelane.net/policy.html#privacy)。
 
 ## 常用操作
 

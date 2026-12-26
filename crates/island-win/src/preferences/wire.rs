@@ -553,17 +553,20 @@ mod tests {
         assert!(matches!(Up::read(&mut bytes.as_slice())?, Up::Activated(1)));
         bytes.clear();
         let tickets = vec!["a".repeat(64), "b".repeat(64)];
-        let action = Action::InstallSelected(tickets.clone());
-        out.send(
-            &mut bytes,
-            &Up::Batch(1, vec![Command::Store(action)]),
-            MAX_COMMAND,
-            false,
-        )?;
-        assert!(
-            matches!(Up::read(&mut bytes.as_slice())?, Up::Batch(1, commands)
-            if matches!(&commands[..], [Command::Store(Action::InstallSelected(got))] if got == &tickets))
-        );
+        let commands = vec![
+            Command::Store(Action::InstallSelected(tickets.clone())),
+            Command::Store(Action::ShowScreenshots(false)),
+            Command::Store(Action::PluginAutoUpdate("probe".into(), true)),
+        ];
+        out.send(&mut bytes, &Up::Batch(1, commands), MAX_COMMAND, false)?;
+        let Up::Batch(1, commands) = Up::read(&mut bytes.as_slice())? else {
+            panic!()
+        };
+        assert!(matches!(&commands[..], [
+            Command::Store(Action::InstallSelected(got)),
+            Command::Store(Action::ShowScreenshots(false)),
+            Command::Store(Action::PluginAutoUpdate(id, true))
+        ] if got == &tickets && id == "probe"));
         Ok(())
     }
 

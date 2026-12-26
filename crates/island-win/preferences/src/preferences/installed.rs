@@ -1,5 +1,9 @@
-use super::{Command, Panel, navigation::Leave, ui::*};
-use gpui::{ClipboardItem, Div, Pixels, Window, div, prelude::*};
+use super::{
+    Command, Panel,
+    navigation::{Leave, PluginTab},
+    ui::*,
+};
+use gpui::{ClipboardItem, Div, Pixels, SharedString, Window, div, prelude::*};
 use gpui_component::{Disableable, button::ButtonVariants, tooltip::Tooltip};
 use island_core::prefs::{
     PluginHealth, Subpage,
@@ -7,18 +11,34 @@ use island_core::prefs::{
     window::{Open, Plugin},
 };
 
-// 诊断是宿主分段，不占插件的子页 ID。动态页迟到或重排时，不能跟着旧下标切页。
-fn selected_tab(tabs: &[Subpage], saved: &mut Option<String>, diagnostics: bool) -> usize {
-    if diagnostics {
-        return tabs.len().max(1);
+fn plugin_tabs(
+    tabs: &[Subpage],
+    saved: &mut PluginTab,
+    shortcuts: bool,
+) -> (Vec<(PluginTab, SharedString)>, usize) {
+    let mut items = Vec::with_capacity(tabs.len().max(1) + 2);
+    for tab in tabs {
+        let id = PluginTab::Settings(Some(tab.id.clone()));
+        items.push((id, tab.title.clone().into()));
     }
-    if let Some(i) = tabs.iter().position(|tab| Some(&tab.id) == saved.as_ref()) {
-        return i;
+    if items.is_empty() {
+        items.push((PluginTab::Settings(None), "设置".into()));
     }
-    if let Some(first) = tabs.first() {
-        *saved = Some(first.id.clone());
+    if shortcuts {
+        items.push((PluginTab::Shortcuts, "快捷键".into()));
+    } else if *saved == PluginTab::Shortcuts {
+        // 最后一项快捷命令消失时留在宿主分段，不为回退挂载业务页。
+        *saved = PluginTab::Diagnostics;
     }
-    0
+    items.push((PluginTab::Diagnostics, "渠道与诊断".into()));
+    if let Some(i) = items.iter().position(|(tab, _)| tab == saved) {
+        return (items, i);
+    }
+    // 等动态页到达再决定是否回到首段，加载期间仍记住原子页 ID。
+    if !tabs.is_empty() {
+        *saved = items[0].0.clone();
+    }
+    (items, 0)
 }
 
 impl Panel {
@@ -61,37 +81,21 @@ impl Panel {
         }
 
         let tabs = page.map_or(&[][..], |page| page.tabs.as_slice());
-        let selected = selected_tab(tabs, &mut detail.tab, detail.diagnostics);
-        let mut labels: Vec<_> = tabs.iter().map(|tab| tab.title.clone().into()).collect();
-        if labels.is_empty() {
-            labels.push("设置".into());
-        }
-        let diagnostics = labels.len();
-        labels.push("渠道与诊断".into());
-        let panel = cx.weak_entity();
-        let rendered = page.cloned();
-        let switch = selector(
+        let mut shortcuts = snapshot
+            .environment
+            .shortcuts
+            .iter()
+            .filter(|s| s.plugin.as_ref() == Some(&plugin.id))
+            .peekable();
+        let (items, selected) = plugin_tabs(tabs, &mut detail.tab, shortcuts.peek().is_some());
+        let count = items.len();
+        let host = !detail.tab.is_settings();
+        let diagnostics = detail.tab == PluginTab::Diagnostics;
+        let switch = keyed_selector(
             key(("plugin-tabs", &plugin.id)),
-            labels,
+            items.into_iter(),
             selected,
-            move |i, w, cx| {
-                if i == selected {
-                    return;
-                }
-                let _ = panel.update(cx, |p, cx| {
-                    if !p.commit_fields(w, cx) || !p.set_diagnostics(i == diagnostics, cx) {
-                        return;
-                    }
-                    if let Some(detail) = &mut p.detail {
-                        detail.tab = rendered
-                            .as_ref()
-                            .and_then(|page| page.tabs.get(i))
-                            .map(|t| t.id.clone());
-                        p.scroll.set_offset(Default::default());
-                        cx.notify();
-                    }
-                });
-            },
+            cx.processor(Self::set_plugin_tab),
         );
         let mut body = body
             .child(
@@ -106,20 +110,24 @@ impl Panel {
             })
             .child(
                 div()
-                    .w(layout::PLUGIN_TAB * (diagnostics + 1))
+                    .w(layout::PLUGIN_TAB * count)
                     .max_w_full()
                     .child(switch),
             )
             .children(feedback);
-        if selected == diagnostics {
-            // 诊断不绘制业务控件，也要接收当前会话的页面、拒绝和空闲回执。
+        if host {
+            // 宿主分段不绘制业务控件，也要接收当前会话的页面、拒绝和空闲回执。
             self.fields.begin(
-                key(("diagnostics", &plugin.id)),
+                key(("host-tab", &plugin.id)),
                 &snapshot,
                 session,
                 self.received,
             );
-            return body.child(self.channel_diagnostics(plugin, width, cx));
+            return body.child(if diagnostics {
+                self.channel_diagnostics(plugin, width, cx)
+            } else {
+                self.plugin_shortcuts(shortcuts, cx)
+            });
         }
         if let Some(generation) = plugin.generation {
             for (source, &enabled) in &plugin.notification_sources {
@@ -150,11 +158,8 @@ impl Panel {
                 body = body.child(group(c).child(setting(c, label, Some(description), switch)));
             }
         }
-        let shortcuts = self.plugin_shortcuts(plugin, cx);
         if let Some(session) = session.filter(|_| !tabs.is_empty()) {
-            return body
-                .child(self.business(plugin, session, selected, width, w, cx))
-                .children(shortcuts);
+            return body.child(self.business(plugin, session, selected, width, w, cx));
         }
         // 首次挂载失败仍可改 Header 声明的设置；停用和隔离时不等待动态页。
         if plugin.health.running()
@@ -164,14 +169,12 @@ impl Panel {
         {
             body.child(caption(c, "正在加载插件设置…"))
         } else if plugin.schema.is_empty() {
-            body.when(
-                plugin.notification_sources.is_empty() && shortcuts.is_none(),
-                |d| d.child(empty(c, "\u{e713}", "此插件没有可调整的设置")),
-            )
+            body.when(plugin.notification_sources.is_empty(), |d| {
+                d.child(empty(c, "\u{e713}", "此插件没有可调整的设置"))
+            })
         } else {
             body.child(self.settings(plugin, w, cx))
         }
-        .children(shortcuts)
     }
 
     fn installed_identity(&self, plugin: &Plugin, cx: &Context<Self>) -> Div {
@@ -206,6 +209,31 @@ impl Panel {
                     .id("installed-identity")
                     .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx)),
             );
+        let store = &self.snapshot.store;
+        let managed = store.managed.contains(plugin.id.as_ref());
+        if managed {
+            let id = plugin.id.clone();
+            // 总开关只影响执行，开关状态取自本插件的偏好。
+            let update = toggle(
+                key(("auto-update", &id)),
+                format!("自动更新「{}」", plugin.name),
+                !store.auto_update_excluded.contains(id.as_ref()),
+                self.store_toggle_locked(),
+                cx.listener(move |p, &on, _, cx| {
+                    p.send(
+                        Command::Store(Action::PluginAutoUpdate(id.to_string(), on)),
+                        cx,
+                    );
+                }),
+            );
+            let label = column()
+                .gap_0()
+                .child("自动更新")
+                .when(!store.auto_update, |d| {
+                    d.child(caption(c, "总开关已关，暂不生效"))
+                });
+            header = header.child(row().flex_none().child(label).child(update));
+        }
         if !matches!(plugin.health, PluginHealth::SafeMode { .. }) {
             let id = plugin.id.clone();
             header = header.child(row().flex_none().child("启用").child(toggle(
@@ -224,8 +252,7 @@ impl Panel {
                 }),
             )));
         }
-        let store = &self.snapshot.store;
-        if store.managed.contains(plugin.id.as_ref()) {
+        if managed {
             let installing = store.installing.contains_key(plugin.id.as_ref());
             let uninstall = cx.listener(move |p, _, w, cx| {
                 if p.commit_fields(w, cx) {
@@ -439,19 +466,27 @@ impl Panel {
 
 #[test]
 fn detail_selection_survives_loading_and_reordering() {
+    let selected_tab =
+        |tabs: &[Subpage], saved: &mut PluginTab, shortcuts| plugin_tabs(tabs, saved, shortcuts).1;
     let tab = |id: &str| Subpage {
         id: id.into(),
         title: "同名".into(),
         actions: vec![],
         children: vec![],
     };
-    let mut saved = None;
+    let mut saved = PluginTab::Shortcuts;
     assert_eq!(selected_tab(&[], &mut saved, true), 1);
     let mut tabs = [tab("a"), tab("b")];
     assert_eq!(selected_tab(&tabs, &mut saved, true), 2);
+    assert_eq!(selected_tab(&tabs, &mut saved, false), 2);
+    assert_eq!(saved, PluginTab::Diagnostics);
+    assert_eq!(selected_tab(&tabs, &mut saved, true), 3);
+    assert_eq!(selected_tab(&[], &mut saved, false), 1);
+    saved = PluginTab::Settings(None);
     assert_eq!(selected_tab(&tabs, &mut saved, false), 0);
+    assert_eq!(selected_tab(&[], &mut saved, true), 0);
     tabs.swap(0, 1);
-    assert_eq!(selected_tab(&tabs, &mut saved, false), 1);
+    assert_eq!(selected_tab(&tabs, &mut saved, true), 1);
     assert_eq!(selected_tab(&tabs[..1], &mut saved, false), 0);
-    assert_eq!(saved.as_deref(), Some("b"));
+    assert_eq!(saved, PluginTab::Settings(Some("b".into())));
 }
