@@ -1,5 +1,8 @@
 use super::*;
-use crate::view::{Text, TextReveal};
+use crate::{
+    theme::palette::{Role, Usage},
+    view::{Text, TextReveal},
+};
 
 struct CapsuleBudget {
     threshold: f32,
@@ -39,7 +42,9 @@ impl CapsuleBudget {
 impl<M: TextMeasurer> Stage<M> {
     fn text_has_ink(&self, text: &Text, accent: Color) -> bool {
         let theme = self.theme.as_deref();
-        let base = text.style.color(text.color).themed(theme);
+        let visible = |c: Color| c.resolve(theme, Usage::Text).a > 0;
+        let base = visible(text.style.color(text.color));
+        let fill = text.fill_color.unwrap_or(accent);
         // 片段按 UTF-16 顺序排列，间隙才使用整行原色。空白即使有宽度也不算字形。
         let mut chars = text.content.chars();
         let mut offset = 0;
@@ -53,10 +58,10 @@ impl<M: TextMeasurer> Stage<M> {
             found
         };
         for span in &*text.spans {
-            if has_glyph(span.range.start) && base.a > 0 {
+            if has_glyph(span.range.start) && base {
                 return true;
             }
-            let ink = span.color.map_or(base, |c| c.themed(theme)).a > 0;
+            let ink = span.color.map_or(base, visible);
             if ink && span.highlight {
                 return true;
             }
@@ -66,19 +71,19 @@ impl<M: TextMeasurer> Stage<M> {
             let p = span.progress.map_or(0., |b| b.sample(self.now));
             // 布局不逐帧重选，仍会显色的绑定须保留，否则整段将失去首次唤醒。
             if ink && (p == 0. || text.reveal == TextReveal::Sweep && p < 1.)
-                || span.progress.is_some_and(|b| {
-                    (p > 0. || b.deadline(1.).is_some())
-                        && text.fill_color.unwrap_or(accent).themed(theme).a > 0
-                })
+                || span
+                    .progress
+                    .is_some_and(|b| (p > 0. || b.deadline(1.).is_some()) && visible(fill))
             {
                 return true;
             }
         }
-        base.a > 0 && !chars.as_str().trim().is_empty()
+        base && !chars.as_str().trim().is_empty()
     }
 
     // 只在选择竖排或 Minimal 时检查前景；空画布和透明文字也会生成占位图元。
-    fn visible(&self, layout: &Layout, accent: Color) -> bool {
+    fn visible(&self, layout: &Layout) -> bool {
+        let theme = self.theme.as_deref();
         layout.primitives.iter().any(|p| {
             !p.path.slot.is_background()
                 && p.opacity > 0.
@@ -86,15 +91,21 @@ impl<M: TextMeasurer> Stage<M> {
                 && p.rect.height > 0.
                 && match &p.paint {
                     Paint::Canvas(c) => {
-                        c.scale_to(p.rect).is_some()
-                            && crate::content::canvas_has_ink(c, self.theme.as_deref())
+                        c.scale_to(p.rect).is_some() && crate::content::canvas_has_ink(c, theme)
                     }
-                    Paint::Text(t) => self.text_has_ink(&t.text, accent),
+                    Paint::Text(t) => self.text_has_ink(&t.text, p.accent),
                     Paint::Symbol(s) => {
-                        let theme = self.theme.as_deref();
-                        s.color.unwrap_or(Color::TEXT_PRIMARY).themed(theme).a > 0
-                            || s.badge.is_some_and(|bg| bg.themed(theme).a > 0)
+                        let color = s.color.unwrap_or(Color::semantic(Role::Icon));
+                        color.resolve(theme, Usage::Icon).a > 0
+                            || s.badge
+                                .is_some_and(|bg| bg.resolve(theme, Usage::Fill).a > 0)
                     }
+                    Paint::Series(s) => {
+                        s.color.unwrap_or(p.accent).resolve(theme, Usage::Series).a > 0
+                    }
+                    Paint::Template(_, _, color) => color.resolve(theme, Usage::Icon).a > 0,
+                    Paint::Surface(color) => color.resolve(theme, Usage::Fill).a > 0,
+                    Paint::Button(b) if b.plain => false,
                     _ => true,
                 }
         })
@@ -189,13 +200,13 @@ impl<M: TextMeasurer> Stage<M> {
             rect: Rect::default(),
         };
         let vertical = matches!(form, Form::Vertical(_));
-        if vertical && !self.visible(&plan.layout, plan.accent) {
+        if vertical && !self.visible(&plan.layout) {
             self.change_form(&mut plan, Form::Minimal, c);
         }
         // 从侧边撕出后，断桥前也要保留图标；显式 Minimal 预览仍只看插件提供的内容。
         if plan.form == Form::Minimal
             && (vertical || self.drag.is_some())
-            && !self.visible(&plan.layout, plan.accent)
+            && !self.visible(&plan.layout)
         {
             self.change_form(&mut plan, Form::Icon, c);
         }
@@ -544,7 +555,7 @@ impl<M: TextMeasurer> Stage<M> {
             return 0.;
         }
         let minimal = self.layout_for(&plan.owner, Form::Minimal, None, c);
-        if !self.visible(&minimal, plan.accent) {
+        if !self.visible(&minimal) {
             return 0.;
         }
         plan.layout = minimal;

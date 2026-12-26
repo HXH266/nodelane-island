@@ -37,8 +37,8 @@ use crate::{
     arbiter::{Arbiter, Notice, Owner, PluginPolicy, Visibility, WheelSeat},
     content::{Content, ContentPlan, DrawCommand},
     geometry::{
-        BLEED, BRIDGE_GAP, DROP_MARGIN, DockEdge, DockPosition, MIN_COMPACT, Point, Taskbar,
-        Viewport, contour_gap, rounding_error, smoothstep,
+        BLEED, BRIDGE_GAP, Contour, DROP_MARGIN, DockEdge, DockPosition, MIN_COMPACT, Point,
+        Taskbar, Viewport, contour_gap, rounding_error, smoothstep,
     },
     layout::{self, CompactKind, Layout, NodeId, Paint, TextMeasurer, ViewPath},
     motion::{BoxMotion, Expansion, Motion},
@@ -49,7 +49,7 @@ use crate::{
         SegmentKind, SegmentMotion,
     },
     spring::Morph,
-    theme::{CapsuleMetrics, LayoutMetrics},
+    theme::{CapsuleMetrics, LayoutMetrics, Theme},
     view::{ButtonHold, Color, EditorEvent, Rect, Size, TextSelection},
 };
 use std::{
@@ -164,10 +164,21 @@ impl ReducedMotionPolicy {
     }
 }
 
+/// 宿主只在系统设置变化时发送。任务栏跟随系统外观，独立于应用窗口的明暗。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThemeEnvironment {
+    pub system_light: bool,
+    pub high_contrast: bool,
+    pub reduce_transparency: bool,
+    pub system_accent: Option<Color>,
+    pub text_scale_percent: u32,
+}
+
 #[derive(Clone, Debug)]
 pub enum Input {
     Command(HostCommand),
-    Theme(Option<Arc<crate::theme::Theme>>),
+    Theme(Option<Arc<Theme>>),
+    ThemeEnvironment(ThemeEnvironment),
     Configure(Arc<str>, PluginPolicy),
     SilenceAlertLoops,
     Reload(Arc<str>),
@@ -497,7 +508,9 @@ struct Target {
 
 pub struct Stage<M> {
     measurer: M,
-    theme: Option<Arc<crate::theme::Theme>>,
+    theme_source: Option<Arc<Theme>>,
+    theme_environment: Option<ThemeEnvironment>,
+    theme: Option<Arc<Theme>>,
     theme_seconds: f64,
     theme_shader_failed: bool,
     theme_feedback: [Option<BlobId>; 2],
@@ -584,6 +597,8 @@ impl<M: TextMeasurer> Stage<M> {
         let mut s = Self {
             more: Arc::new(layout::more(&measurer, 26.)),
             measurer,
+            theme_source: None,
+            theme_environment: None,
             theme: None,
             theme_seconds: 0.,
             theme_shader_failed: false,
@@ -668,7 +683,7 @@ impl<M: TextMeasurer> Stage<M> {
         &self.frame
     }
 
-    pub fn theme(&self) -> Option<&Arc<crate::theme::Theme>> {
+    pub fn theme(&self) -> Option<&Arc<Theme>> {
         self.theme.as_ref()
     }
 
@@ -696,6 +711,15 @@ impl<M: TextMeasurer> Stage<M> {
             self.theme_shader_failed = failed;
             // 静止时可能没有下一帧，立即重算可见循环和期限，不重复推进相位。
             self.rebuild_frame(0.);
+            // 凹口可能只裁掉指针所在的一侧。分别复核指针和焦点，避免再次回退时续按。
+            if self.theme.as_ref().is_some_and(|t| t.has_custom_shape()) {
+                if self.track_pointer() {
+                    self.update_auto_hide();
+                }
+                if self.navigation.is_some() {
+                    self.reconcile_interaction();
+                }
+            }
         }
     }
 
@@ -706,11 +730,10 @@ impl<M: TextMeasurer> Stage<M> {
         for blob in &mut self.frame.blobs {
             blob.shape = if self.theme_shader_failed {
                 None
+            } else if blob.uses_expanded_shape {
+                t.expanded_shape.clone()
             } else {
-                match blob.id {
-                    BlobId::Anchor(_) => t.shape.clone(),
-                    BlobId::Expanded(_) => t.expanded_shape.clone(),
-                }
+                t.shape.clone()
             };
         }
     }
@@ -764,9 +787,30 @@ impl<M: TextMeasurer> Stage<M> {
         }
     }
 
-    fn set_theme(&mut self, theme: Option<Arc<crate::theme::Theme>>) {
+    fn refresh_theme(&mut self) {
+        // 换主题、参数更新和环境通知都从插件原件计算；临时岛直接共享结果，不再叠乘字号。
+        let mut theme = self.theme_source.clone();
+        if let (Some(t), Some(env)) = (&mut theme, self.theme_environment) {
+            let t = Arc::make_mut(t);
+            t.system_light = env.system_light;
+            t.high_contrast = env.high_contrast;
+            t.reduce_transparency = env.reduce_transparency;
+            t.system_accent = env.system_accent;
+            // 仅新色板主题叠加 Windows 的 100%–225% 文字缩放；DPI 仍由绘制入口换算。
+            if t.palette.is_some() && (101..=225).contains(&env.text_scale_percent) {
+                let scale = t.font_scale.unwrap_or(1.) * (env.text_scale_percent as f32 / 100.);
+                if scale.is_finite() {
+                    t.font_scale = Some(scale);
+                }
+            }
+        }
+        self.set_theme(theme);
+    }
+
+    fn set_theme(&mut self, theme: Option<Arc<Theme>>) {
         if let (Some(active), Some(update)) = (&self.theme, &theme)
             && active.same_program(update)
+            && active.font_scale == update.font_scale
         {
             // 参数只影响像素合成，不重置动效时钟、布局与正文缓存。
             self.dirty |= active.uniforms != update.uniforms;
@@ -1053,7 +1097,18 @@ impl<M: TextMeasurer> Stage<M> {
                 self.arbiter.apply_command(command, now);
                 self.sync_parking();
             }
-            Input::Theme(theme) => self.set_theme(theme),
+            Input::Theme(theme) => {
+                self.theme_source = theme;
+                self.refresh_theme();
+            }
+            Input::ThemeEnvironment(env) => {
+                if self.theme_environment.replace(env) != Some(env) && self.theme_source.is_some() {
+                    // 系统切换只刷新当前主题，不重启材质时间。
+                    let seconds = self.theme_seconds;
+                    self.refresh_theme();
+                    self.theme_seconds = seconds;
+                }
+            }
             Input::Configure(plugin, p) => {
                 self.wheel_delta = 0;
                 self.retain_alert_loops(|_, id, channel| {
@@ -1698,7 +1753,15 @@ impl<M: TextMeasurer> Stage<M> {
         // 按缩放前的支点选屏，避免放大后的中心反过来改变可用范围。
         let mut refit = false;
         for i in 0..self.bodies.len() {
-            let b = &self.bodies[i];
+            let b = &mut self.bodies[i];
+            // 提交布局时以零步长建帧，按实际呈现区分侧边 Compact 读数与展开体。
+            // 退场时已无布局目标，沿用最后一次选形。
+            if dt == 0.
+                && matches!(b.id, BlobId::Expanded(_))
+                && let Some(t) = self.last_targets.iter().find(|t| t.id == b.id)
+            {
+                b.uses_expanded_shape = t.expansion().is_some();
+            }
             // 退场和整体隐藏期间可能已无布局目标，不能沿用系统按钮已经占用的旧槽。
             if (concealed || b.presence == Presence::Retiring)
                 && let Some(slot) = b.taskbar_slot
@@ -1774,6 +1837,9 @@ impl<M: TextMeasurer> Stage<M> {
             .is_some_and(|p| p.center_offset().is_some());
         self.content
             .begin_frame(self.now, self.reduced, self.theme_shader_active());
+        self.dirty |= self
+            .content
+            .avoid_merge_text_overlap(&mut self.bodies, &self.frame.blobs);
         for c in &mut self.frame.clusters {
             let mut settled = true;
             let mut morph = false;
@@ -1835,6 +1901,10 @@ impl<M: TextMeasurer> Stage<M> {
                 };
                 // 背景单独裁剪，矮屏上同簇的展开体也可能完全遮住锚点。仅滚动画布需要检查。
                 let background_covered = || {
+                    // 仅内置合成检查遮挡。有色板时根底色替代背景，程序回退也须停帧。
+                    if self.theme.as_ref().is_some_and(|t| t.palette.is_some()) {
+                        return true;
+                    }
                     let rect = self.frame.blobs[i].contour.rect();
                     c.blobs()[slot + 1..].iter().any(|&j| {
                         let front = &self.frame.blobs[j];
@@ -2038,9 +2108,12 @@ impl<M: TextMeasurer> Stage<M> {
                 };
                 let mut visible = false;
                 self.content.draw(body, self.reduced, |c| {
-                    visible |= matches!(c.owner, Owner::Alert(owner) if owner == id)
+                    if !visible
+                        && matches!(c.owner, Owner::Alert(owner) if owner == id)
                         && (c.interactive || c.blocks_input)
-                        && blob.sdf(c.rect.midpoint()) <= 0.;
+                    {
+                        visible = alert_content_visible(blob, &c);
+                    }
                 });
                 visible
             }) else {
@@ -2058,4 +2131,112 @@ impl<M: TextMeasurer> Stage<M> {
                 });
         }
     }
+}
+
+fn alert_content_visible(blob: &scene::SceneBlob, c: &DrawCommand<'_>) -> bool {
+    // 只检查所属 Blob 的实时轮廓，凹口裁掉中心时与导航共用边缘和多边形求交。
+    let visible = |mut rect: Rect| {
+        if let Some(clip) = c.page_clip {
+            rect = rect.intersection(clip);
+        }
+        if let Some(window) = c.digit_window {
+            rect = rect.intersection(window);
+        }
+        rect.width > 0.
+            && rect.height > 0.
+            && navigation::contour_hit(
+                Contour::new(rect, c.radius, 2.),
+                |p| (blob.sdf(p) <= 0.).then_some(true),
+                || Some((blob.shape.as_ref()?, blob.contour)),
+            )
+    };
+    if let Some(ch) = c.glyph {
+        return !ch.is_whitespace() && visible(c.rect);
+    }
+    if let Paint::Text(run) = c.paint
+        && let Some(words) = &run.words
+    {
+        // 与绘制一致：排版框按文字倍率居中，不能用动画中的 View 宽度推算字距。
+        let center = c.rect.midpoint();
+        let left = center.x - c.layout_size.width * c.scale * 0.5;
+        let height = c.layout_size.height.min(run.metrics.line_height) * c.scale;
+        return words.iter().any(|word| {
+            visible(Rect::new(
+                left + word.start * c.scale,
+                center.y - height * 0.5,
+                (word.end - word.start) * c.scale,
+                height,
+            ))
+        });
+    }
+    // shortcut: 其余内容按图元范围求交，需区分笔画间隙时再引入字形轮廓。
+    visible(c.rect)
+}
+
+#[test]
+fn theme_environment_survives_updates_switches_and_transient_sync() {
+    use crate::{layout::Monospace, theme::palette::Palette};
+
+    let work = Rect::new(0., 0., 1280., 720.);
+    let viewport = Viewport {
+        monitor: work,
+        work,
+    };
+    let mut stage = Stage::new(viewport, false, Monospace);
+    let now = Duration::ZERO;
+    let mut env = ThemeEnvironment {
+        system_light: true,
+        high_contrast: false,
+        reduce_transparency: true,
+        system_accent: Some(Color::rgb(0x123456)),
+        text_scale_percent: 150,
+    };
+    stage.handle(Input::ThemeEnvironment(env), now);
+    assert!(stage.theme().is_none());
+
+    let mut source = Arc::new(Theme {
+        shader: Some([0].into()),
+        animated: true,
+        uniforms: [[0.; 4]].into(),
+        palette: Some(Arc::new(Palette {
+            light: Some(Default::default()),
+            dark: Some(Default::default()),
+        })),
+        font_scale: Some(1.25),
+        ..Default::default()
+    });
+    stage.handle(Input::Theme(Some(source.clone())), now);
+    stage.advance(0.5, now);
+    let first = stage.theme().unwrap().clone();
+    assert!(first.is_light() && first.reduce_transparency);
+    assert_eq!(first.system_accent, env.system_accent);
+    assert_eq!(first.font_scale, Some(1.875));
+    assert_eq!(source.font_scale, Some(1.25));
+    stage.handle(Input::ThemeEnvironment(env), now);
+    assert!(Arc::ptr_eq(&first, stage.theme().unwrap()));
+
+    Arc::make_mut(&mut source).uniforms = [[1.; 4]].into();
+    stage.handle(Input::Theme(Some(source.clone())), now);
+    assert!(first.same_program(stage.theme().unwrap()));
+    env.system_light = false;
+    env.high_contrast = true;
+    stage.handle(Input::ThemeEnvironment(env), now);
+    let active = stage.theme().unwrap();
+    assert!(!active.is_light() && active.high_contrast);
+    assert_eq!(active.font_scale, Some(1.875));
+    assert_eq!(active.uniforms, source.uniforms);
+    assert_eq!(stage.theme_inputs().0, 0.5);
+
+    env.text_scale_percent = 200;
+    stage.handle(Input::ThemeEnvironment(env), now);
+    let mut child = Stage::new(viewport, false, Monospace);
+    stage.sync_transient_theme(&mut child, now);
+    assert!(Arc::ptr_eq(stage.theme().unwrap(), child.theme().unwrap()));
+    assert_eq!(child.theme().unwrap().font_scale, Some(2.5));
+
+    stage.handle(Input::Theme(None), now);
+    assert!(stage.theme().is_none());
+    Arc::make_mut(&mut source).palette = None;
+    stage.handle(Input::Theme(Some(source)), now);
+    assert_eq!(stage.theme().unwrap().font_scale, Some(1.25));
 }

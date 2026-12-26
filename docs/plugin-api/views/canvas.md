@@ -75,7 +75,7 @@ local expanded = { background = ui.zstack { sky, stars }, center = ui.text("夜�
 - 声明 `@min_host 0.4.7` 后也可使用单幅 `ui.image` 或[图像和画布混合的栈](content.md#图像资源)。图像按原始宽高比居中裁剪铺满，忽略正文的 `fit` 和圆角；建议省略 `size`，避免用缩略图铺满背景。
 - 每幅画布宽高须为正有限数，至少有一条绘制指令，不能设 `on_hover`。栈不能为空，子项只能是画布或图像。可设 `key`、`opacity`，每幅画布可单独设 `scroll`。`frame`、`padding`、`layout_priority` 和 `shrink` 须保留默认值。栈保持 `align = "center"`、`spacing = 0`。
 - 宿主按顺序由下至上铺满各层，画布沿两轴缩放，按展开体实时轮廓裁剪并保留描边。开始收起时停止滚动，背景随展开内容淡出。预览与降低动态效果沿用[循环滚动规则](#循环滚动)。
-- Activity、Transient 和 Alert 均可使用。背景与正文分别匹配 Key。背景不算内容、不接收动作，也不迁移。
+- Activity、Transient 和 Alert 均可使用。背景与正文分别匹配 Key。背景不算内容、不接收动作，也不迁移。[主题材质](../theme.md#着色器)可调整或省略全幅背景与主体背景，必要信息应放在正文 Slot。
 
 ## 主体背景
 
@@ -95,9 +95,9 @@ local view = {
 ```
 
 - 与[全幅背景](#全幅背景)接受相同的层：单幅画布、单幅 `ui.image` 或一层图像与画布混合的 `ui.zstack`，宽高、绘制指令、`on_hover`、默认布局和 Key、`opacity`、`scroll` 规则相同。图像同样按 `cover` 居中裁剪铺满，忽略正文的 `fit` 和圆角。
-- 宿主按顺序由下至上铺满该 Activity 所在胶囊 **Blob** 的实时轮廓，沿两轴缩放，按胶囊实时轮廓裁剪并保留 `1` 物理像素的内切描边。横排、竖排、Minimal、Detached Blob、Alert `peek` 和 Transient 胶囊均适用；内容、悬停浅底与焦点环绘在背景上方，液桥和其他 Blob 保持各自的背景或纯黑。
+- 宿主按顺序由下至上铺满所在胶囊 **Blob**，按实时轮廓裁剪，内置主题留出 `1` 物理像素的内切描边。横排、竖排、Minimal、Detached Blob、Alert `peek` 和 Transient 胶囊均可用。任务栏内收起的常驻胶囊需在没有主体背景时也能读清正文。
 - 窄胶囊（侧边竖排、Minimal）优先使用顶层 `background_vertical`，没有时回退 `background`；横排胶囊始终使用 `background`。两者接受相同的层与规则，但可使用适合各自宽高比的画布（竖排与 Minimal 内容宽 26 DIP）。
-- 每个胶囊 Blob 独立选择主体背景：按单元顺序取第一个提供 `background` 的单元（`peek` Alert 优先于常驻单元）；其余单元共用该背景，没有提供者时保持纯黑。切换提供者时淡换。同一提供者更新同一画布时，可设 `transition = "none"` 直切。
+- 每个胶囊 Blob 独立选择主体背景：按单元顺序取第一个提供 `background` 的单元（`peek` Alert 优先于常驻单元）；其余单元共用该背景，没有提供者时显示主题底色。切换提供者时淡换。同一提供者更新同一画布时，可设 `transition = "none"` 直切。
 - 主体背景与 [`expanded.background`](#全幅背景)相互独立，可复用同一份 View；同一 Key 在两处分别续接。展开时锚点胶囊保留主体背景，展开体使用自己的全幅背景。
 - 胶囊可见时持续播放循环滚动，收起展开体不会停止胶囊上的滚动；进入隐藏态、开启降低动态效果、移除背景或被上层不透明图层完全遮住时停止。预览与降低动态效果沿用[循环滚动规则](#循环滚动)。
 - 背景不算内容、不接收动作、不迁移，也不参与命中。
@@ -118,11 +118,26 @@ local view = {
 
 ## 渐变
 
-`color` 默认白色，可传颜色字符串或复用画刷。下面两个调用只创建画刷：
+`color` 默认白色，可传颜色字符串、[颜色引用](index.md#颜色与局部底面)或复用画刷。下面两个调用只创建画刷：
 
 - `g:linear_gradient(x1, y1, x2, y2, stops)`：两端点不能重合。
 - `g:radial_gradient(cx, cy, radius, stops)`：从圆心到圆周。
 
-`stops` 是至少含两个 `{ 偏移量, 颜色字符串 }` 的连续数组。偏移量须在 `[0, 1]` 内，转为 `f32` 后仍严格递增。宿主不设色标数量上限，实际容量取决于可用内存和 Direct2D。色标间按预乘透明度在 sRGB 中插值，两端以外保持最近的颜色。
+`stops` 是至少含两个 `{ 偏移量, 颜色 }` 的连续数组。偏移量须在 `[0, 1]` 内，转为 `f32` 后仍严格递增。宿主不设色标数量上限，实际容量取决于可用内存和 Direct2D。色标间按预乘透明度在 sRGB 中插值，两端以外保持最近的颜色。
+
+宿主 0.4.15 起，可在录制时为每个色标指定用途。下面的低温读数和曲线取同一原色，主题可分别调整文字和数据线：
+
+```lua
+local ui, C, cold = island.ui, island.ui.color, "#64B5FF"
+local row = ui.hstack {
+  spacing = 6,
+  ui.text("低温 8°", { color = C.adaptive(cold) }),
+  ui.canvas(64, 16, function(g)
+    local line = C.adaptive(cold, { usage = "series" })
+    local brush = g:linear_gradient(0, 0, 64, 0, {{0, line}, {1, C.accent}})
+    g:path({{1, 4}, {30, 13}, {63, 7}}, { width = 2, color = brush })
+  end),
+}
+```
 
 [桌面 View](index.md) · [进度与采样图](progress.md)

@@ -1,5 +1,10 @@
 use super::*;
-use island_core::stage::NavigationKey;
+use island_core::{
+    activity::ExpandedSize,
+    stage::NavigationKey,
+    theme::Theme,
+    view::{Grid, ViewKind},
+};
 
 fn music(key: &str, value: f32) -> ActivitySnapshot {
     let mut a = snapshot("music", 1);
@@ -243,6 +248,95 @@ fn keyed_reflow_keeps_the_preview_under_the_pointer_and_refreshes_the_path() {
     };
     assert_eq!(path.children.as_ref(), &[1]);
     assert_eq!(*value, preview);
+}
+
+fn pager_theme(width: f32, height: f32) -> Input {
+    let mut theme = Theme::default();
+    theme.layout.xl.width = Some(width);
+    theme.layout.xl.height = Some(height);
+    theme.layout.xl.padding_x = Some(24.);
+    theme.layout.xl.padding_y = Some(20.);
+    Input::Theme(Some(theme.into()))
+}
+
+fn grid(items: Vec<View>) -> View {
+    let mut pager = View::pager(items).key("songs");
+    let ViewKind::Pager { grid, .. } = &mut pager.kind else {
+        unreachable!()
+    };
+    *grid = Some(Grid {
+        min_w: 100.,
+        min_h: 56.,
+        spacing: 8.,
+    });
+    pager
+}
+
+fn drag_in_expanded(bottom: View, center: Option<View>, height: f32) -> (Host, Point) {
+    let mut a = snapshot("music", 1);
+    a.views.expanded = ExpandedViews {
+        size: ExpandedSize::Xl,
+        header_height: center.is_none().then_some(0.),
+        center,
+        bottom: Some(bottom),
+        ..Default::default()
+    };
+    let mut h = Host::new(false);
+    h.input(pager_theme(364., height));
+    h.upsert(a);
+    h.input(Input::OpenActivity(id("music"), false));
+    h.ticks(180);
+    let rect = slider(&h).0;
+    let p = rect.midpoint();
+    h.input(left_down(Point::new(rect.x + rect.width * 0.25, p.y)));
+    h.input(Input::Move(p));
+    h.ticks(180);
+    assert!(h.stage.pointer_captured());
+    near(slider(&h).1, 0.5);
+    (h, p)
+}
+
+#[test]
+fn grid_regrouping_cancels_the_drag_even_when_the_slider_stays_on_the_first_page() {
+    for (count, height, new_width, new_height) in [
+        (3, 160., 363., 160.), // 净宽 316 → 315，第三项换行，仍只有一页。
+        (6, 224., 363., 224.), // 3×2 → 2×3，容量不变。
+        (6, 160., 364., 159.), // 3×2 → 3×1，仅容量改变。
+    ] {
+        let mut items = vec![View::symbol("Music"); count];
+        items[2] = View::slider(0.25, None).key("track");
+        let (mut h, p) = drag_in_expanded(grid(items), None, height);
+        h.input(pager_theme(new_width, new_height));
+        assert!(!h.stage.pointer_captured());
+        h.ticks(180);
+        let (rect, value) = slider(&h);
+        assert_eq!(value, 0.25);
+        h.input(Input::Up(p));
+        assert!(commits(&mut h).is_empty());
+        h.click(Point::new(rect.x + rect.width * 0.75, rect.midpoint().y));
+        assert_eq!(commits(&mut h), [0.75]);
+    }
+}
+
+#[test]
+fn resizing_grid_cells_manual_pages_or_another_slot_keeps_the_live_slider_track() {
+    let track = View::slider(0.25, None).key("track");
+    let bar = View::progress(0.25, None);
+    let row = vec![bar.clone(), bar, track.clone()];
+    for (bottom, center, width) in [
+        (grid(row.clone()), None, 388.),
+        (View::pager(vec![View::hstack(8., row)]), None, 268.),
+        (grid(vec![View::symbol("Music"); 3]), Some(track), 363.),
+    ] {
+        let (mut h, p) = drag_in_expanded(bottom, center, 160.);
+        h.input(pager_theme(width, 160.));
+        h.ticks(180);
+        assert!(h.stage.pointer_captured());
+        let (moved, preview) = slider(&h);
+        near(moved.x + preview * moved.width, p.x);
+        h.input(Input::Up(p));
+        assert_eq!(commits(&mut h), [preview]);
+    }
 }
 
 #[test]

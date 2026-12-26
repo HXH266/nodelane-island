@@ -7,10 +7,11 @@ mod tests;
 mod tree;
 pub use image::decode_image;
 
-pub(crate) use options::{color, flag, read_array};
+pub(crate) use options::{color, color_value, flag, read_array};
 pub(crate) use tree::{Action, Actions, theme_canvas, transient_views, validate_alert, views};
 
 use island_core::clock::ProgressBinding;
+use island_core::theme::palette::{Role, Usage};
 use island_core::view::{
     Color, ContentTransition, EDITOR_LIMIT, EditorEvent, EditorOptions, MAX_PAGES, NEWLINES,
     Progress, ProgressBar, ScrollMode, ScrollStyle, Series, SeriesKind, Stack, Symbol, SymbolId,
@@ -28,6 +29,7 @@ pub(crate) fn symbol(name: &str) -> Result<SymbolId> {
 
 pub(crate) fn install(lua: &Lua, source_dir: &Path, generation: u64) -> Result<Table> {
     let ui = lua.create_table()?;
+    ui.set("color", options::colors(lua)?)?;
     for (name, kind) in [
         ("hstack", ViewKind::HStack as fn(Stack) -> ViewKind),
         ("vstack", ViewKind::VStack),
@@ -102,14 +104,28 @@ pub(crate) fn install(lua: &Lua, source_dir: &Path, generation: u64) -> Result<T
             if size.is_some_and(|n| n <= 0.) {
                 return Err(Error::runtime("symbol size must be positive"));
             }
+            let color = opts.color("color")?;
+            let badge = match opts.get("badge")? {
+                Some(Value::Boolean(true)) => {
+                    let mut tint =
+                        color.ok_or_else(|| Error::runtime("automatic badge requires a color"))?;
+                    // 显式用途只约束前景。保留派生底色的原色和透明度，避免 opaque 抹掉 20% 衰减。
+                    if tint.usage != Usage::Auto {
+                        tint.role = Role::Fixed;
+                        tint.usage = Usage::Auto;
+                    }
+                    Some(tint.with_alpha(f32::from(tint.a) / 255. * 0.2))
+                }
+                value => value.map(color_value).transpose()?,
+            };
             leaf(
                 lua,
                 &opts,
                 ViewKind::Symbol(Symbol {
                     id: symbol(&name)?,
                     size,
-                    color: opts.color("color")?,
-                    badge: opts.color("badge")?,
+                    color,
+                    badge,
                 }),
             )
         })?,

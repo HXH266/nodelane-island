@@ -2,29 +2,32 @@
 
 在 [`island.theme.apply`](theme.md) 中用 `passes = { 源码字符串, ... }` 追加后处理。宿主先执行 `composite`（省略时为 `pixel`，可含 `material`），再按数组顺序执行每个 `post`，最后一次的输出用于显示。只写 `passes` 也可以处理内置合成结果。
 
-下面的主题用随包的 `tint.png` 给当前画面着色，再让半透明区域留下短暂的余影：
+宿主 0.4.15 起，指定[色板](theme.md#色板与适配规则)后仍可接管主合成和后处理。下例用 `pixel` 取得按深色色板绘制的常规画面，在 `composite` 中用随包的 `tint.png` 着色，再用一遍 `post` 给半透明区域留下短暂余影：
 
 ```lua
 assert(island.theme.apply {
+    appearance = "dark",
+    palette = { dark = { surface = { fill = "#151820", on_fill = "#F4F7FF" } } },
     textures = { "tint.png" },
     animated = true,
     history = true,
+    composite = [[
+        float4 composite(float4 position : SV_Position) : SV_Target {
+            float4 c = pixel(position);
+            if (theme_high_contrast) return c;
+            float2 uv = position.xy / theme_size_px;
+            float4 tint = theme_texture0.SampleLevel(theme_sampler, uv, 0);
+            float weight = reduced_motion ? 0.2 : 0.2 + 0.1 * sin(theme_time);
+            c.rgb = c.rgb * (1 - tint.a * weight) + tint.rgb * (c.a * weight);
+            return c;
+        }
+    ]],
     passes = {
-        [[
-            float4 post(float4 position : SV_Position) : SV_Target {
-                float2 uv = position.xy / theme_size_px;
-                float4 c = theme_previous.Load(int3(position.xy, 0));
-                float4 tint = theme_texture0.SampleLevel(theme_sampler, uv, 0);
-                float weight = reduced_motion ? 0.2 : 0.2 + 0.1 * sin(theme_time);
-                c.rgb = c.rgb * (1 - tint.a * weight) + tint.rgb * (c.a * weight);
-                return c;
-            }
-        ]],
         [[
             float4 post(float4 position : SV_Position) : SV_Target {
                 int3 p = int3(position.xy, 0);
                 float4 c = theme_previous.Load(p);
-                if (reduced_motion) return c;
+                if (reduced_motion || theme_high_contrast || theme_reduce_transparency) return c;
                 return c + theme_history.Load(p) * (0.6 * (1 - c.a));
             }
         ]],

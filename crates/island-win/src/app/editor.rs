@@ -611,7 +611,7 @@ impl App {
         let background = self
             .stage
             .theme()
-            .and_then(|t| t.controls.editor.background)
+            .map(|t| t.controls.editor.background.unwrap_or_else(|| t.base()))
             .unwrap_or(Color::ISLAND_BG);
         if let Some(editor) = &mut self.editor {
             editor.configure(self.input_window.0, options, background);
@@ -770,11 +770,9 @@ impl App {
                 }
             }
             if close || (key == VK_ESCAPE || submit || key == VK_TAB) && !editor.composing() {
+                let notify_submit = submit && editor.options.listens(EditorEvent::Submit);
                 // 临时岛由插件决定确认后是否关闭，例如空结果时允许继续输入。
-                if submit
-                    && self.stage.is_transient()
-                    && editor.options.listens(EditorEvent::Submit)
-                {
+                if notify_submit && self.stage.is_transient() {
                     if msg.lParam.0 & (1 << 30) == 0 && editor.sample(&mut self.stage) {
                         editor.notify(&mut self.stage, EditorEvent::Submit);
                     }
@@ -785,7 +783,13 @@ impl App {
                 } else if submit {
                     editor.edit.kind = EditorEvent::Submit;
                 }
-                self.stage.handle(Input::EndNavigation, now);
+                // Activity 的确认回调可在原展开体内换页；只退出编辑，恢复正常的移出和外按规则。
+                let end = if notify_submit {
+                    Input::CancelInteraction
+                } else {
+                    Input::EndNavigation
+                };
+                self.stage.handle(end, now);
                 return self.sync_hook(now);
             }
             if ctrl && key == VK_A && !down(VK_SHIFT) && !editor.composing() {

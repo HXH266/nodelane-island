@@ -52,6 +52,23 @@ impl<M: TextMeasurer> Stage<M> {
     fn initial_page(&self, expanded: &Target, open_at: Option<(BlobId, Point)>) -> Option<u8> {
         let segment = expanded.segments.first()?;
         let pager = segment.layout.pager.as_ref()?;
+        if pager.grid.is_some() {
+            // 重新分组前按控件身份在目标布局找页，嵌套控件同样沿用原始路径和代次。
+            let focus = &self.navigation.as_ref()?.focus;
+            let (node, path) = focus.control()?;
+            if focus.blob != expanded.id
+                || focus.owner.as_ref() != Some(&segment.owner)
+                || path.slot != pager.path.slot
+            {
+                return None;
+            }
+            return segment
+                .layout
+                .primitives
+                .iter()
+                .find(|p| &p.id == node && p.path.same_scope(path))
+                .and_then(|p| p.page);
+        }
         let Owner::Activity(id) = &segment.owner else {
             return None;
         };
@@ -68,13 +85,13 @@ impl<M: TextMeasurer> Stage<M> {
             && blob.anchor().parent() == *expanded.id.anchor()
             && let Some(key) = self.compact_page(&segment.owner, open_from, blob, point)
             && let Some(index) = pager
-                .pages
+                .items
                 .iter()
                 .position(|id| matches!(id, NodeId::Stable(layout::Identity::Key(k)) if k == key))
         {
             return Some(index as u8);
         }
-        Some((*initial_page).min(pager.pages.len() as u8 - 1))
+        Some((*initial_page).min(pager.items.len() as u8 - 1))
     }
 
     fn compact_page<'a>(
@@ -166,11 +183,12 @@ impl<M: TextMeasurer> Stage<M> {
             return;
         }
         let layout = &page.layout;
-        if let Owner::Activity(id) = &page.owner
+        if layout.grid.is_none()
+            && let Owner::Activity(id) = &page.owner
             && let Some(ViewKind::Pager { notify: true, .. }) =
                 pager_view(&self.arbiter, self.pin.as_ref(), id, layout.path.slot)
         {
-            let key = match &layout.pages[usize::from(index)] {
+            let key = match &layout.items[usize::from(index)] {
                 NodeId::Stable(layout::Identity::Key(key)) => Some(key.clone()),
                 _ => None,
             };

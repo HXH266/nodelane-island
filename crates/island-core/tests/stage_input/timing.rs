@@ -68,6 +68,44 @@ fn shader_fallback_and_recovery_recheck_cycles_behind_an_expansion() {
 }
 
 #[test]
+fn palette_pauses_scrolling_background_until_a_shader_can_sample_it() {
+    use island_core::theme::{Theme, palette::Palette};
+
+    let mut h = Host::new(false);
+    let mut a = snapshot("card", 1);
+    a.views.expanded.background = Some(progress::scrolling(false, 1200));
+    let mut theme = Theme {
+        palette: Some(
+            Palette {
+                dark: Some(Default::default()),
+                ..Default::default()
+            }
+            .into(),
+        ),
+        ..Default::default()
+    };
+    h.input(Input::Theme(Some(theme.clone().into())));
+    h.upsert(a);
+    h.input(Input::OpenActivity(id("card"), false));
+    h.ticks(180);
+    assert_eq!(h.ticks(144), 0);
+    assert_eq!(h.stage.next_deadline(), None);
+
+    theme.shader = Some([1].into());
+    h.input(Input::Theme(Some(theme.into())));
+    assert_eq!(h.ticks(144), 144);
+    h.stage.set_theme_shader_active(false);
+    assert!(h.stage.is_settled());
+    assert_eq!(h.stage.next_deadline(), None);
+    assert_eq!(h.ticks(144), 0);
+    h.stage.set_theme_shader_active(true);
+    assert_eq!(h.ticks(144), 144);
+    h.stage.set_theme_shader_active(false);
+    h.input(Input::Theme(None));
+    assert_eq!(h.ticks(144), 144);
+}
+
+#[test]
 fn only_an_active_shader_wakes_once_for_hover_on_blank_expanded_space() {
     for shader in [None, Some(false), Some(true)] {
         let mut h = Host::new(false);

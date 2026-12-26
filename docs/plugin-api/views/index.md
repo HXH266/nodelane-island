@@ -3,8 +3,8 @@
 用 `island.ui` 构建单个 View，填入 [Activity、Alert 或 Transient](../publication.md) 的 Slot。只想组合图标、标题和读数？从[呈现模板](presentation.md)开始。
 
 - [文字、图标和图像](content.md) · [滚动正文](content.md#滚动正文) · [正文编辑框](content.md#正文编辑框)
-- [按钮、开关、滑块和选择](controls.md)
-- [分页与短列表](navigation.md)
+- [按钮、开关、滑块和选择](controls.md) · [整框按钮](controls.md#整框按钮)
+- [分页与短列表](navigation.md) · [网格分页](navigation.md#网格分页)
 - [进度、仪表与采样图](progress.md) · [时钟快照与进度绑定](progress.md#时钟快照与进度绑定)
 - [画布指令](canvas.md) · [全幅背景](canvas.md#全幅背景) · [主体背景](canvas.md#主体背景)
 
@@ -39,7 +39,7 @@ local expanded = {
 
 ### 展开体顶行高度
 
-声明 `@min_host 0.4.12` 后，分栏展开体可用 `expanded.header_height` 设置 `leading`、`center`、`trailing` 共用的顶行高度。单位 DIP，取非负有限数。省略时即使顶行为空也保留默认高度。S 没有 `bottom`，单根 `expanded.root` 没有分栏，两者都不能设置此项。
+声明 `@min_host 0.4.12` 后，分栏展开体可用 `expanded.header_height` 设置 `leading`、`center`、`trailing` 共用的顶行高度。单位 DIP，取非负有限数。省略时即使顶行为空也沿用[主题档位的默认高度](../theme-layout.md#分栏展开体)。S 没有 `bottom`，单根 `expanded.root` 没有分栏，两者都不能设置此项。宿主 0.4.16 起，主题的 `layout.s.header_height = 0` 按缺省处理。
 
 | 档位 | 默认宽 × 高 | 默认顶行 + 行距 + `bottom` | 默认外形、`header_height = 0` 时的 `bottom` |
 | --- | --- | --- | --- |
@@ -82,7 +82,9 @@ local views = {
 
 ### 横排宽度
 
-宿主 0.4.2 起，`compact` 只填一侧时，在该 Slot 的根 View 上设 `frame = { w = "fit" }`，单单元胶囊就按内容宽度（最多 132 DIP）加两端边距收拢，最小宽度从 168 降到 34 DIP。`p.chip` 已自带 `fit`。只给子项设 `fit` 或同时填两侧时，胶囊沿用默认宽度规则。
+宿主 0.4.2 起，`compact` 只填一侧时，在该 Slot 的根 View 上设 `frame = { w = "fit" }`，单单元胶囊就按内容宽度加两端边距收拢。`p.chip` 已自带 `fit`。只给子项设 `fit` 或同时填两侧时，胶囊沿用常规宽度规则。
+
+内置布局中，每个 Slot 最宽 132 DIP（`slot_max_width`），单单元胶囊的常规宽度下限为 168 DIP（`compact_min_width`），`fit` 时下限改为胶囊高度 34 DIP（`compact_height`）。这三项均可在[主题布局](../theme-layout.md)中调整。
 
 ```lua
 local ui = island.ui
@@ -117,9 +119,41 @@ local leading = ui.hstack { spacing = 6,
 | `frame.w` | `fill` 从 0 起平分余宽，可用 `min_w` 预留。`fit` 按内容实测宽度收拢，弹性子项只在内部伸展 |
 | `layout_priority` | 有限数，默认 0。只在父栈主轴比较，值小的先压缩，同级按下限以上的长度等比压缩。不改变叠放顺序或 Activity 的 Priority |
 | `shrink` | 默认 `true`；`false` 把理想尺寸作为主轴下限 |
-| `opacity` | 整体透明度。View、快照和预览的颜色接受 `#RRGGBB` 或 `#RRGGBBAA`，按钮浅底和强提醒描边叠乘 alpha |
+| `opacity` | 整体透明度，连同子树一起淡化。只想让背景透光时，单独调整背景的 alpha |
 
 先按边界限制尺寸，再分配余量；达到上限的项让出余量。下限之和超出 Slot 时先收紧间距，再等比压缩下限。宽或高为零的子树没有命中区，显式限为零也使迟到动作失效。`ui.list` 固定排版，只接受 `key` 和列表项。
+
+## 颜色与局部底面
+
+普通文字、符号和标准控件可省略颜色，宿主随主题更新。颜色可写成 `#RRGGBB` 或 `#RRGGBBAA`，按钮浅底和强提醒描边叠乘 alpha。使用颜色引用、`tint` 或 `surface` 时保留 `@api 1`，声明 `@min_host 0.4.15`。令 `C = island.ui.color`：
+
+| 用途 | 写法 |
+| --- | --- |
+| 文字层级 | `C.text.primary`、`C.text.secondary`、`C.text.tertiary`、`C.text.disabled` |
+| 图标、分隔线、焦点 | `C.icon`、`C.divider`、`C.focus` |
+| 强调、成功、警告、危险操作 | `C.accent`、`C.positive`、`C.warning`、`C.destructive`。同时用文字或符号说明状态 |
+| 冷暖、涨跌、封面取色 | `C.adaptive(seed, opts?)`。提供业务原色，让主题按用途和所在底面调整 |
+| 色样、品牌图形 | `C.fixed("#E75832")` 保留原色和 alpha。照片和封面直接用原图 |
+
+`adaptive` 和 `fixed` 的第一个参数只接受颜色字符串。`adaptive` 的 `opts.usage` 可取 `text`、`icon`、`series`、`fill`、`stroke`、`decoration`，显式指定优先。省略时文字、符号和采样图分别按 `text`、`icon` 和 `series` 处理；[画布和渐变](canvas.md#渐变)按填充或描边处理，自绘数据线请标明 `{ usage = "series" }`。
+
+以上**颜色引用**可直接传给 View 的 `color`、文字片段、画布画刷、渐变色标和发布或预览的 `accent`。主题切换时宿主重新解析引用。不要拼接、截取、持久化或传给设置和 [`image:accent`](content.md#图像资源)。要保存用户配色，保留原始字符串，在构建 View 时再创建引用。
+
+`ui.hstack`、`ui.vstack`、`ui.zstack` 都可设置 `tint` 和 `surface`。`tint` 接受字符串或引用，覆盖子树的默认强调色（含 `C.accent`）。`surface` 取 `neutral`、`accent`、`positive`、`warning` 或 `destructive`，绘制包住 `padding` 的圆角底面并提供配套前景。嵌套时各自就近继承。例如，进度环用外层强调色，失败数用内层底面的前景：
+
+```lua
+local ui, C = island.ui, island.ui.color
+local summary = ui.hstack {
+  spacing = 6, tint = C.adaptive("#5AC8FA"),
+  ui.ring(0.75), ui.text("已上传 75%"),
+  ui.zstack {
+    surface = "destructive", padding = { x = 6, y = 2 },
+    ui.text("3 项失败"),
+  },
+}
+```
+
+内置主题使用默认语义色和传入的原色。未提供色板的主题沿用原有的 `colors` 换色，自适应色使用传入的原色。启用[主题色板](../theme.md#色板与适配规则)后，文字、图标和采样图可识别旧写法中的内置文字色和状态色。其他颜色字符串在文字和图标中作为自适应原色，在采样图中保留原样。画布和渐变中的普通色值保留原样。自绘底图不会建立局部底面，重要文字应放在内容层。
 
 ## Key 与迁移
 

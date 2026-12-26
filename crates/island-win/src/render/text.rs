@@ -4,6 +4,7 @@ use crate::native::FONTS;
 use island_core::{
     TextMeasurer,
     layout::{ScrollRun, SpanRun},
+    theme::palette::Usage,
     view::{Color, NEWLINES, ScrollStyle, Size, Text, TextMetrics, TextSpan, TextStyle, Truncate},
 };
 use std::{
@@ -316,8 +317,19 @@ impl TextLayouts {
         self.0.error.take().map_or(Ok(()), Err)
     }
 
-    pub(super) fn tint(&self, color: Color) -> Color {
-        color.themed(self.0.theme.borrow().as_deref())
+    pub(super) fn tint(&self, color: Color, usage: Usage) -> Color {
+        color.resolve(self.0.theme.borrow().as_deref(), usage)
+    }
+
+    pub(super) fn control(&self, color: Color) -> Color {
+        // 新主题的控件纯色已是最终色；旧主题仍按原始 RGBA 查表一次。
+        color.themed(
+            self.0
+                .theme
+                .borrow()
+                .as_deref()
+                .filter(|t| t.palette.is_none()),
+        )
     }
 
     pub(super) fn discard_inks(&self) {

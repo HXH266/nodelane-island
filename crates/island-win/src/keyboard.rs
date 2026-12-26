@@ -2,9 +2,11 @@ use crate::monitor::visible_window;
 use island_core::{
     Hotkey,
     activity::ActivityId,
-    hotkey::{Bindings, CommandTarget, CommandTargets, PAUSE, PREFERENCES, activity_binding},
-    stage::NavigationKey,
-    view::Button,
+    hotkey::{
+        Bindings, CommandTarget, CommandTargets, NAVIGATION, PAUSE, PREFERENCES, activity_binding,
+    },
+    layout::Paint,
+    stage::{Hit, NavigationKey},
 };
 use std::{collections::BTreeMap, rc::Rc, sync::Arc};
 use windows::{
@@ -18,7 +20,7 @@ use windows::{
         UI::{
             Accessibility::{
                 CLSID_AccPropServices, IAccPropServices, NotifyWinEvent, PROPID_ACC_DESCRIPTION,
-                PROPID_ACC_NAME,
+                PROPID_ACC_NAME, PROPID_ACC_VALUE,
             },
             Input::KeyboardAndMouse::*,
             WindowsAndMessaging::*,
@@ -76,6 +78,7 @@ impl Drop for Registration {
 pub(super) enum Target {
     Preferences,
     Pause,
+    Navigation,
     Toggle(ActivityId),
     Action {
         plugin: Arc<str>,
@@ -138,6 +141,7 @@ impl<R> Hotkeys<R> {
         Some(match key {
             PREFERENCES => Target::Preferences,
             PAUSE => Target::Pause,
+            NAVIGATION => Target::Navigation,
             _ => {
                 let (plugin, _) = key.split_once('.')?;
                 let (plugin, (generation, commands)) = self.commands.get_key_value(plugin)?;
@@ -305,12 +309,66 @@ fn focusable(hwnd: HWND, enabled: bool) -> Result<()> {
     Ok(())
 }
 
+// 只缓存读屏能区分的状态，换色、按压缩放、连发间隔等变化不重新标注。
+#[derive(Debug, PartialEq, Eq)]
+enum Annotation {
+    Button {
+        name: Option<Arc<str>>,
+        selected: bool,
+        hold: &'static str,
+    },
+    Choice(Arc<str>, bool),
+    Slider(u8),
+    Toggle(bool),
+}
+
+impl Annotation {
+    fn from_paint(paint: Paint) -> Option<Self> {
+        Some(match paint {
+            Paint::Button(b) => Self::Button {
+                name: b.accessible_name,
+                selected: b.selected,
+                hold: match b.hold {
+                    Some(h) if h.repeat_ms.is_some() => "，按住重复触发",
+                    Some(_) => "，可长按",
+                    None => "",
+                },
+            },
+            Paint::Choice(c) => Self::Choice(c.label, c.selected),
+            Paint::Slider(p) => Self::Slider((p.value.clamp(0., 1.) * 100.).round() as u8),
+            Paint::Toggle(t) => Self::Toggle(t.value),
+            _ => return None,
+        })
+    }
+
+    fn text(&self) -> (&str, String) {
+        match self {
+            Self::Button {
+                name,
+                selected,
+                hold,
+            } => {
+                let selected = if *selected { "，已选中" } else { "" };
+                (
+                    name.as_deref().unwrap_or("按钮"),
+                    format!("按钮{selected}{hold}"),
+                )
+            }
+            Self::Choice(label, true) => (label, "分段，已选中".into()),
+            Self::Choice(label, false) => (label, "分段，未选中".into()),
+            Self::Slider(percent) => ("滑块", format!("{percent}%")),
+            Self::Toggle(on) => ("开关", if *on { "已开启" } else { "已关闭" }.into()),
+        }
+    }
+}
+
 /// Exists only between an accepted navigation request and its synchronous focus return.
 pub(super) struct KeyboardFocus {
     input: HWND,
     previous: Option<(HWND, u32)>,
     properties: Option<IAccPropServices>,
-    button: Option<Button>,
+    control: Option<(Hit, Annotation)>,
+    pub slider_key: bool,
 }
 
 pub(super) fn foreground_window() -> HWND {
@@ -418,7 +476,8 @@ impl KeyboardFocus {
             input,
             previous: None,
             properties: None,
-            button: None,
+            control: None,
+            slider_key: false,
         };
         // SAFETY: 仅输入窗所属线程在导航或编辑时借焦点。此前无焦点时 SetFocus 成功也可返回 NULL。
         unsafe {
@@ -436,53 +495,57 @@ impl KeyboardFocus {
         Ok(None)
     }
 
-    pub fn describe_button(&mut self, button: Option<&Button>) {
+    pub fn describe_control(&mut self, control: Option<(&Hit, Paint)>) {
         let Some(props) = &self.properties else {
             return;
         };
-        if self.button.as_ref() == button {
+        let slider_key = std::mem::take(&mut self.slider_key);
+        // WM_KILLFOCUS 的异步通知可能还在队列里，失焦后只能撤销标注。
+        // SAFETY: GetFocus 只读取本线程的键盘焦点，不查询其他应用的前台窗口。
+        let next = control
+            .filter(|_| unsafe { GetFocus() } == self.input)
+            .and_then(|(hit, paint)| Some((hit.clone(), Annotation::from_paint(paint)?)));
+        if self.control == next {
             return;
         }
-        // 只在焦点语义变化时更新 MSAA，不改输入窗标题，也不为每个 View 创建 HWND。
-        self.button = button.cloned();
+        let value_changed = matches!((&self.control, &next),
+            (Some((a, Annotation::Slider(_))), Some((b, Annotation::Slider(_)))) if a == b);
+        self.control = next;
         let client = OBJID_CLIENT.0 as u32;
         // SAFETY: 本线程持有输入窗和 COM 接口；服务在调用内复制字符串，导航退出前清除标注。
         unsafe {
-            let _ = props.ClearHwndProps(
-                self.input,
-                client,
-                CHILDID_SELF,
-                &[PROPID_ACC_NAME, PROPID_ACC_DESCRIPTION],
-            );
-            if let Some(button) = button {
-                let name = HSTRING::from(button.accessible_name.as_deref().unwrap_or("按钮"));
-                let mut description = String::from("按钮");
-                if button.selected {
-                    description.push_str("，已选中");
-                }
-                if let Some(hold) = button.hold {
-                    description.push_str(if hold.repeat_ms.is_some() {
-                        "，按住重复触发"
-                    } else {
-                        "，可长按"
-                    });
-                }
-                let _ =
-                    props.SetHwndPropStr(self.input, client, CHILDID_SELF, PROPID_ACC_NAME, &name);
-                let _ = props.SetHwndPropStr(
+            if !value_changed {
+                let _ = props.ClearHwndProps(
                     self.input,
                     client,
                     CHILDID_SELF,
-                    PROPID_ACC_DESCRIPTION,
-                    &HSTRING::from(description),
-                );
-                NotifyWinEvent(
-                    EVENT_OBJECT_FOCUS,
-                    self.input,
-                    OBJID_CLIENT.0,
-                    CHILDID_SELF as i32,
+                    &[PROPID_ACC_NAME, PROPID_ACC_DESCRIPTION, PROPID_ACC_VALUE],
                 );
             }
+            let Some((_, annotation)) = &self.control else {
+                return;
+            };
+            let (name, description) = annotation.text();
+            let set = |prop, value: &HSTRING| {
+                let _ = props.SetHwndPropStr(self.input, client, CHILDID_SELF, prop, value);
+            };
+            if !value_changed {
+                set(PROPID_ACC_NAME, &HSTRING::from(name));
+            }
+            let description = HSTRING::from(description);
+            set(PROPID_ACC_DESCRIPTION, &description);
+            if matches!(annotation, Annotation::Slider(_)) {
+                set(PROPID_ACC_VALUE, &description);
+            }
+            // 后台进度快照只更新查询值。方向键调值才通知读屏，不反复宣告获得焦点。
+            let event = if !value_changed {
+                EVENT_OBJECT_FOCUS
+            } else if slider_key {
+                EVENT_OBJECT_VALUECHANGE
+            } else {
+                return;
+            };
+            NotifyWinEvent(event, self.input, OBJID_CLIENT.0, CHILDID_SELF as i32);
         }
     }
 
@@ -505,7 +568,7 @@ impl KeyboardFocus {
 
 impl Drop for KeyboardFocus {
     fn drop(&mut self) {
-        self.describe_button(None);
+        self.describe_control(None);
         let _ = focusable(self.input, false);
         // SAFETY: 输入窗归本线程所有；先前 HWND 随时可能失效或被复用，归还前复核可见性及 PID。
         unsafe {
@@ -576,6 +639,44 @@ pub(super) mod tests {
             lParam: LPARAM(((key.vk() << 16) | key.modifiers()) as isize),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn msaa_keeps_button_actions_and_ignores_style_and_subpercent_changes() {
+        use island_core::view::{Button, ButtonHold, Progress};
+        use std::num::NonZeroU16;
+
+        let button = |plain, ms| {
+            Annotation::from_paint(Paint::Button(Button {
+                accessible_name: Some("调高音量".into()),
+                selected: true,
+                plain,
+                hold: Some(ButtonHold {
+                    long_press: true,
+                    repeat_ms: NonZeroU16::new(ms),
+                }),
+                ..Default::default()
+            }))
+            .unwrap()
+        };
+        assert_eq!(button(false, 100), button(true, 200));
+        assert_eq!(
+            button(true, 100).text(),
+            ("调高音量", "按钮，已选中，按住重复触发".into())
+        );
+        assert_eq!(button(false, 0).text().1, "按钮，已选中，可长按");
+        let slider = |value| {
+            Annotation::from_paint(Paint::Slider(Progress {
+                value,
+                color: None,
+                binding: None,
+            }))
+            .unwrap()
+        };
+        assert_eq!(slider(0.5), slider(0.504));
+        assert_eq!(slider(0.506).text().1, "51%");
+        assert_eq!(slider(-0.01).text().1, "0%");
+        assert_eq!(slider(1.01).text().1, "100%");
     }
 
     #[test]

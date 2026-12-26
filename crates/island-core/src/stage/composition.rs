@@ -154,14 +154,19 @@ impl<M: TextMeasurer> Stage<M> {
             }
         };
         let prune = expanded.as_deref();
+        let context = layout::Context {
+            text: &self.measurer,
+            theme: self.theme.as_ref(),
+            accent: self.accent(owner),
+        };
         let layout = Arc::new(match form {
             Form::Expanded(tier) => {
                 let scroll = self.content.scroll(owner).map(|s| &s.item);
                 if let Some(root) = self.pin.as_ref().and_then(|pin| pin.root.as_deref()) {
-                    layout::transient_root(root, limits, &self.measurer, scroll)
+                    layout::transient_root(root, limits, context, scroll)
                 } else {
                     let metrics = LayoutMetrics::get(self.theme.as_deref()).tier(tier);
-                    layout::expanded_with_scroll(v, tier, limits, &self.measurer, scroll, metrics)
+                    layout::expanded_with_scroll(v, tier, limits, context, scroll, metrics)
                 }
             }
             Form::Compact(kind, limit) => layout::compact_with_metrics(
@@ -169,7 +174,7 @@ impl<M: TextMeasurer> Stage<M> {
                 f32::from_bits(limit),
                 kind,
                 prune,
-                &self.measurer,
+                context,
                 metrics,
             ),
             Form::Minimal => layout::narrow(
@@ -178,7 +183,7 @@ impl<M: TextMeasurer> Stage<M> {
                 layout::Slot::Minimal,
                 metrics.minimal_height,
                 prune,
-                &self.measurer,
+                context,
                 metrics,
             ),
             Form::Vertical(limit) => layout::narrow(
@@ -187,7 +192,7 @@ impl<M: TextMeasurer> Stage<M> {
                 layout::Slot::CompactVertical,
                 f32::from_bits(limit),
                 prune,
-                &self.measurer,
+                context,
                 metrics,
             ),
             // Header 未声明图标或图片不可读时，沿用偏好卡片的通用插件符号。
@@ -201,7 +206,7 @@ impl<M: TextMeasurer> Stage<M> {
                 layout::Slot::Minimal,
                 metrics.minimal_height,
                 prune,
-                &self.measurer,
+                context,
                 metrics,
             ),
             Form::Overflow(_) | Form::Selector => unreachable!("宿主更多入口共用固定布局"),
@@ -216,7 +221,7 @@ impl<M: TextMeasurer> Stage<M> {
             Owner::Activity(id) => self.arbiter.activity(id).and_then(|a| a.accent),
             Owner::Alert(id) => self.arbiter.alert(id).and_then(|(a, _)| a.accent),
         }
-        .unwrap_or(Color::ACCENT_DEFAULT)
+        .unwrap_or_else(|| Color::semantic(crate::theme::palette::Role::Accent))
     }
 
     /// 换屏或改变缩放时，首帧就要按新坐标系恢复 Placement，从旧坐标插值会穿过其他 Blob
@@ -611,7 +616,11 @@ impl<M: TextMeasurer> Stage<M> {
                 layout::Slot::Minimal,
                 s.rect.height,
                 Some(&layout),
-                &self.measurer,
+                layout::Context {
+                    text: &self.measurer,
+                    theme: self.theme.as_ref(),
+                    accent: s.accent,
+                },
                 &metrics,
             ));
         }
@@ -1034,6 +1043,16 @@ impl<M: TextMeasurer> Stage<M> {
         self.sync_content(wheel, None, None);
     }
 
+    fn slider_grid_shape(&self) -> Option<(usize, usize)> {
+        let hit = &self.slider.as_ref()?.hit;
+        let (_, path) = hit.slider.as_ref()?;
+        let pager = self.content.pager(hit.blob)?;
+        if hit.owner.as_ref() != Some(&pager.owner) || path.slot != pager.layout.path.slot {
+            return None;
+        }
+        pager.layout.grid_shape()
+    }
+
     pub(super) fn sync_content(
         &mut self,
         wheel: Option<Anchor>,
@@ -1052,7 +1071,14 @@ impl<M: TextMeasurer> Stage<M> {
             return;
         }
         self.update_auto_hide();
+        let grid = self.slider_grid_shape();
         self.compose(wheel, handoff_at, open_at);
+        // 换列或改变每页容量后，静止指针可能落到另一项；仅缩放格子仍按实时轨道续接。
+        if let Some(old) = grid
+            && self.slider_grid_shape().is_some_and(|new| new != old)
+        {
+            self.slider_input(&Input::CaptureLost);
+        }
         self.reconcile_interaction();
         self.update_auto_hide();
     }
@@ -1306,7 +1332,6 @@ impl<M: TextMeasurer> Stage<M> {
                     owner: &p.owner,
                     layout: &p.layout,
                     center,
-                    accent: p.accent,
                 });
             }
         }

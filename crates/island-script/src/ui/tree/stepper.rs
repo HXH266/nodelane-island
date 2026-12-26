@@ -1,4 +1,4 @@
-use super::{Action, Callback, Element, Kind, Options, Snapshot};
+use super::{Action, Callback, Element, Kind, Options, Snapshot, Target};
 use island_core::{
     layout::{Identity, Slot, ViewPath},
     view::{
@@ -134,7 +134,7 @@ pub(in crate::ui) fn stepper(
     }
     let opts = Options(Some(opts));
     let element = lua.create_any_userdata(Element {
-        common: opts.common()?,
+        common: opts.common(Target::View)?,
         placed: true,
         kind: Kind::Stepper(Stepper {
             label: label(index),

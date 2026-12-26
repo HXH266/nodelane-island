@@ -86,6 +86,10 @@ git clone https://github.com/Wy2926/nodelane-island-plugin.git ..\island-plugins
 
 插件沿用 `@api 1`。[临时岛](docs/plugin-api/publication.md#transient)的指针旁胶囊和[画布循环滚动](docs/plugin-api/views/canvas.md#循环滚动)要求 `@min_host 0.2.0`。使用[全幅背景](docs/plugin-api/views/canvas.md#全幅背景)或[滚动正文](docs/plugin-api/views/content.md#滚动正文)时声明 `@min_host 0.3.0`。使用[胶囊主体背景](docs/plugin-api/views/canvas.md#主体背景)或临时岛的可选锚点、直接展开和单根 View 时声明 `@min_host 0.4.10`。
 
+使用[颜色引用与局部底面](docs/plugin-api/views/index.md#颜色与局部底面)、模板图、[`plain` 按钮](docs/plugin-api/views/controls.md#按钮)或[主题色板与适配规则](docs/plugin-api/theme.md#色板与适配规则)时声明 `@min_host 0.4.15`。业务插件只声明内容及颜色用途，宿主按主题和系统外观解析。
+
+使用[整框按钮](docs/plugin-api/views/controls.md#整框按钮)、[网格分页](docs/plugin-api/views/navigation.md#网格分页)、[主题 `controls.button.bounds`](docs/plugin-api/theme-controls.md#整框按钮外观) 或 [HLSL 输入 `expanded_shape_mask`](docs/plugin-api/theme.md#动态输入与外观参数)时声明 `@min_host 0.4.16`，仍用 `@api 1`。省略 `coverage` 和 `grid` 时沿用普通按钮和手排页。
+
 插件可用 [`island.notifications.watch`](docs/plugin-api/notifications.md) 接收指定应用的 Windows 通知变化。自 `0.4.7` 起也可订阅所有应用，自动跳过已有专属适配或指定接收方的来源。在「已安装插件」的插件设置中可切换接收范围。实验性监听不拦截系统横幅。
 
 </details>

@@ -200,12 +200,7 @@ fn system(window: &Window, settings: Option<&UISettings>, cx: &mut App) -> Color
     };
     let accent = settings
         .and_then(|s| s.GetColorValue(kind).ok())
-        .map(|v| Color {
-            r: v.R,
-            g: v.G,
-            b: v.B,
-            a: 255,
-        });
+        .map(|v| Color::rgba(u32::from_be_bytes([v.R, v.G, v.B, 255])));
     let colors = Colors::new(dark, accent);
     colors.apply(cx);
     colors

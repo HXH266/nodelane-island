@@ -4,6 +4,7 @@
 //! [`ActivitySnapshot`](crate::activity::ActivitySnapshot) or
 //! [`AlertSnapshot`](crate::activity::AlertSnapshot). Images arrive already decoded.
 
+use crate::theme::palette::{Role, SurfaceId, Usage};
 use std::{collections::BTreeMap, num::NonZeroU16, sync::Arc};
 
 /// Stable identity of a View node. Nodes with equal Keys in two consecutive trees—or across
@@ -74,6 +75,10 @@ pub struct Color {
     pub g: u8,
     pub b: u8,
     pub a: u8,
+    // 保留原色供内置外观使用；同一 RGBA 在文字、图表、徽标上可有不同的画刷。
+    pub role: Role,
+    pub usage: Usage,
+    pub surface: SurfaceId,
 }
 
 impl Color {
@@ -95,7 +100,15 @@ impl Color {
     /// Parses `0xRRGGBBAA`.
     pub const fn rgba(value: u32) -> Self {
         let [r, g, b, a] = value.to_be_bytes();
-        Self { r, g, b, a }
+        Self {
+            r,
+            g,
+            b,
+            a,
+            role: Role::Raw,
+            usage: Usage::Auto,
+            surface: SurfaceId::Root,
+        }
     }
 
     /// Parses `0xRRGGBB` as opaque.
@@ -215,6 +228,11 @@ pub struct Common {
     pub shrink: bool,
     /// From 0 to 1.
     pub opacity: f32,
+    /// 栈的强调色和底面只传给子树，不影响同一胶囊中的其他单元。
+    pub tint: Option<Color>,
+    pub surface: SurfaceId,
+    /// 仅模板图像使用。原图和头像不经过主题画刷。
+    pub template: Option<Color>,
 }
 
 impl Default for Common {
@@ -226,6 +244,9 @@ impl Default for Common {
             layout_priority: 0.,
             shrink: true,
             opacity: 1.0,
+            tint: None,
+            surface: SurfaceId::Root,
+            template: None,
         }
     }
 }
@@ -253,8 +274,19 @@ pub struct View {
     pub kind: ViewKind,
 }
 
-/// 右侧每页保留一枚指示点，限制短呈现的密度与同时预排的页数。
+/// 手排页和独立页码的上限。
 pub const MAX_PAGES: u8 = 8;
+
+/// 自适应分页限制的是原始项数，最窄时每页仍能放一项。
+pub const MAX_GRID_ITEMS: usize = 32;
+
+/// 正文网格的最小格宽、格高和两轴共用的间距，单位均为 DIP。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Grid {
+    pub min_w: f32,
+    pub min_h: f32,
+    pub spacing: f32,
+}
 
 /// 正文排版、单行输入校验和系统粘贴共用同一组硬换行符。
 pub const NEWLINES: [char; 7] = [
@@ -383,7 +415,9 @@ pub enum ViewKind {
     ZStack(Stack),
     /// 同一 Expanded 内只切换这一组内容，其余 Slot 保持原位。
     Pager {
+        /// 声明网格时按原顺序保存子项，宿主只在布局时分行、分页。
         pages: Vec<View>,
+        grid: Option<Grid>,
         /// 从 0 开始的首显页下标，不改变页面顺序。
         initial_page: u8,
         /// Compact 图元 Key 到页根 Key，命中有效目标时优先于首显页。
@@ -464,6 +498,10 @@ pub enum ViewKind {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Button {
     pub accent: Option<Color>,
+    /// 跳过常态底色和默认按钮前景，保留交互反馈。
+    pub plain: bool,
+    /// 命中、反馈和焦点以完整矩形为准，与是否绘制常态底色无关。
+    pub bounds: bool,
     pub disabled: bool,
     pub loading: bool,
     pub selected: bool,
@@ -1118,6 +1156,7 @@ impl View {
     pub fn pager(pages: Vec<View>) -> Self {
         Self::new(ViewKind::Pager {
             pages,
+            grid: None,
             initial_page: 0,
             open_from: Default::default(),
             notify: false,
@@ -1231,7 +1270,10 @@ mod tests {
                 r: 0xEB,
                 g: 0xEB,
                 b: 0xF5,
-                a: 0xB8
+                a: 0xB8,
+                role: Role::Raw,
+                usage: Usage::Auto,
+                surface: SurfaceId::Root,
             }
         );
         let tabular: Vec<_> = [

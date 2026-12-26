@@ -23,7 +23,7 @@ M / L / XL 可传 [`header_height`](index.md#展开体顶行高度) 调整顶行
 
 模板参数 `background` 是图标底色。若要添加[全幅背景](canvas.md#全幅背景)，在返回视图前给模板结果赋值，例如 `views.expanded.background = sky`；给 `views.background` 赋值则为收起胶囊添加[主体背景](canvas.md#主体背景)，两者可复用同一份画布。
 
-任意 Slot 都能替换。也可直接使用 `p.color`、`p.gap`、`p.size` 令牌和下列构件：
+任意 Slot 都能替换。`p.color` 各项仍是十六进制字符串。宿主 0.4.15 起，模板的颜色参数也接受[颜色引用](index.md#颜色与局部底面)，例如 `p.badge("Warning", island.ui.color.warning)`。也可直接使用 `p.gap`、`p.size` 和下列构件：
 
 - `p.badge(icon, tint, key?, background?)`：带底色的符号，默认底色取 `tint` 透明度的 20%。
 - `p.titles(title, subtitle?)`：标题和可选的副标题。
@@ -37,7 +37,7 @@ M / L / XL 可传 [`header_height`](index.md#展开体顶行高度) 调整顶行
 | `p.metric { key, value, unit, style?, color? }` | 有限数字和单位，颜色用于数字。数字字符串如 `"9.0"` 可保留小数位，不含空白或控制字符。默认 `metric`，大号 `kpi` 宜放 `center` |
 | `p.progress_row { key, value, color? }` | 进度条和右对齐整数百分比。值在 `[0, 1]` 内，四舍五入，只有 1 显示 100%。右侧固定预留 36 DIP |
 | `p.countdown { key, remaining, style?, color? }` | 有限秒数向上取整，显示 `m:ss` 或 `h:mm:ss`，不按天回绕。负数归零。默认 `metric`，可用 `kpi` 或 `caption` |
-| `p.chip { key, text, icon?, color? }` | 单行状态标签，默认 `p.color.secondary`，过长尾部省略。不能含 ASCII 控制字符或 Unicode 换行符 |
+| `p.chip { key, text, icon?, color? }` | 单行状态标签，使用 `neutral` 局部底面，图文默认 `ui.color.text.secondary`。过长尾部省略，不能含 ASCII 控制字符或 Unicode 换行符 |
 
 Key 和文案要非空白。刷新或迁移同一行时复用 Key；不同行用不同 Key，避开模板的 `icon`、`title`、`sub`。`p.metric` 的数字固定用 `numeric`，单位用 `fade`。需要直接换字时，改用 [`ui.text` 的 `transition = "none"`](content.md#文字)。
 

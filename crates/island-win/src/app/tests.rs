@@ -41,6 +41,56 @@ fn check_surface_hit(app: &App, point: Point, hit: bool) -> Result<(), Error> {
 }
 
 #[test]
+fn appearance_broadcasts_are_coalesced_and_text_scale_reaches_layouts() -> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let mut app = App::new(true)?;
+    let start = Instant::now();
+    let (tx, rx) = mailbox::channel(&app.monitor_point)?;
+    let (signal, changes) = mpsc::sync_channel(1);
+    app.appearance_changed = Some(signal);
+    for msg in [
+        WM_THEMECHANGED,
+        WM_SYSCOLORCHANGE,
+        WM_DWMCOLORIZATIONCOLORCHANGED,
+        WM_SETTINGCHANGE,
+    ] {
+        // SAFETY: 只给夹具自己的顶层窗发两次同一通知，不修改桌面设置。
+        unsafe {
+            SendMessageW(app.render_window.0, msg, None, None);
+            SendMessageW(app.render_window.0, msg, None, None);
+        }
+        app.messages(&rx, start, &mut |_| {})?;
+        changes.try_recv().unwrap();
+        assert!(changes.try_recv().is_err());
+    }
+
+    let mut env = appearance::snapshot();
+    env.text_scale_percent = 100;
+    tx.send(Input::ThemeEnvironment(env))?;
+    tx.send(Input::Theme(Some(Arc::new(island_core::theme::Theme {
+        shader: Some([0].into()),
+        palette: Some(Arc::default()),
+        ..Default::default()
+    }))))?;
+    app.messages(&rx, start, &mut |_| {})?;
+    let size = |app: &App| {
+        app.layouts
+            .measure("Hello", TextStyle::Label, 500., 1)
+            .height
+    };
+    let before = size(&app);
+    env.text_scale_percent = 150;
+    tx.send(Input::ThemeEnvironment(env))?;
+    app.messages(&rx, start, &mut |_| {})?;
+    assert_eq!(size(&app), before * 1.5);
+    tx.send(Input::Theme(None))?;
+    app.messages(&rx, start, &mut |_| {})?;
+    assert_eq!(size(&app), before);
+    assert!(changes.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
 fn rejected_theme_shader_does_not_keep_the_compositor_awake() -> Result<(), Error> {
     use island_core::{geometry::Polygon, theme::Theme};
 

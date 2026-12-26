@@ -2,8 +2,10 @@ use super::{Layers, created, finish_draw};
 use crate::native::Projection;
 use island_core::{
     Stage, TextMeasurer,
+    arbiter::Owner,
     geometry::bucket_pixels,
     scene::{BlobId, Cluster, FocusRing, Frame, MAX_CLUSTER_BLOBS, SceneBlob},
+    theme::palette::Usage,
     view::Rect,
 };
 use std::time::{Duration, Instant};
@@ -53,7 +55,7 @@ pub(super) enum Pass {
     Menu = 2,
 }
 
-#[repr(C)]
+#[repr(C, align(16))]
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Constants {
     count: u32,
@@ -68,7 +70,13 @@ pub(super) struct Constants {
     edges: [Edge; MAX_CLUSTER_BLOBS - 1],
     pub theme: ThemeInputs,
 }
-const _: () = assert!(size_of::<Constants>() == 32 + 8 * 80 + 7 * 16 + 80 + 8 * 48);
+const _: () = {
+    // Scene 只在末尾追加整组 16 字节，旧主题字节码仍按原偏移读取。
+    let prefix = 32 + 8 * 80 + 7 * 16 + 80 + 8 * 48 + 32;
+    assert!(std::mem::offset_of!(Constants, theme.alert_mask) == prefix);
+    assert!(std::mem::offset_of!(Constants, theme.expanded_shape_mask) == prefix + 4);
+    assert!(size_of::<Constants>() == prefix + 16);
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -93,6 +101,14 @@ pub(super) struct ThemeInputs {
     motion: [[f32; 4]; MAX_CLUSTER_BLOBS],
     velocity: [[f32; 4]; MAX_CLUSTER_BLOBS],
     taskbar_px: [[f32; 4]; MAX_CLUSTER_BLOBS],
+    base: [f32; 4],
+    light: u32,
+    high_contrast: u32,
+    reduce_transparency: u32,
+    has_palette: u32,
+    alert_mask: u32,
+    expanded_shape_mask: u32,
+    padding: [u32; 2],
 }
 
 impl ThemeInputs {
@@ -103,6 +119,22 @@ impl ThemeInputs {
     }
 
     pub fn new(stage: &Stage<impl TextMeasurer>, scale: f32, offset: (f32, f32)) -> Self {
+        let Some(theme) = stage.theme() else {
+            return Self::default();
+        };
+        // 内置合成同样需要色板；没有自定义程序时，不让指针、时间等输入触发重绘。
+        let base = theme.base();
+        let appearance = Self {
+            base: [base.r, base.g, base.b, 255].map(|v| f32::from(v) / 255.),
+            light: theme.is_light().into(),
+            high_contrast: theme.high_contrast.into(),
+            reduce_transparency: theme.reduce_transparency.into(),
+            has_palette: theme.palette.is_some().into(),
+            ..Default::default()
+        };
+        if theme.shader.is_none() {
+            return appearance;
+        }
         let (time, pointer, reduced) = stage.theme_inputs();
         Self {
             time,
@@ -116,7 +148,7 @@ impl ThemeInputs {
             menu: stage.menu_open().into(),
             navigating: stage.navigating().into(),
             editing: stage.editing().into(),
-            ..Default::default()
+            ..appearance
         }
     }
 }
@@ -131,6 +163,7 @@ impl Constants {
     ) -> Self {
         let mut result = Self {
             count: c.blobs().len() as u32,
+            theme: ThemeInputs::new(stage, scale, offset),
             ..Default::default()
         };
         // An explicit edge joins the silhouettes even when its smoothing width is zero.
@@ -156,10 +189,13 @@ impl Constants {
             result.groups += 1;
         }
         result.layers = result.groups;
+        let theme = stage.theme().map(AsRef::as_ref);
+        let shader = theme.is_some_and(|t| t.shader.is_some());
+        let palette = theme.filter(|t| t.palette.is_some());
         for (slot, &i) in c.blobs().iter().enumerate() {
             let b = &frame.blobs[i];
-            // 前景共用液桥分量。背景逐 Blob 追加切片，0 表示没有背景。
-            let has_background = stage.has_background(&b.id);
+            // 纯色板无需为不可见的装饰分配切片；自定义合成和后处理仍可直接采样背景。
+            let has_background = (palette.is_none() || shader) && stage.has_background(&b.id);
             let background = if has_background { result.layers } else { 0 };
             result.layers += u32::from(has_background);
             let contour = b.contour;
@@ -174,6 +210,8 @@ impl Constants {
             let center = [x - offset.0, top - offset.1 + half[1]];
             let shadow =
                 |s: island_core::scene::Shadow| [s.offset_y * scale, s.sigma * scale, s.opacity];
+            let stroke = b.stroke.resolve(palette, Usage::Stroke);
+            let alpha = f32::from(stroke.a) / 255.;
             result.blobs[slot] = Blob {
                 center,
                 half,
@@ -182,24 +220,25 @@ impl Constants {
                 opacity: b.opacity,
                 group: result.blobs[slot].group,
                 stroke: [
-                    f32::from(b.stroke.r) / 255.,
-                    f32::from(b.stroke.g) / 255.,
-                    f32::from(b.stroke.b) / 255.,
-                    b.stroke_alpha.0,
+                    f32::from(stroke.r) / 255.,
+                    f32::from(stroke.g) / 255.,
+                    f32::from(stroke.b) / 255.,
+                    b.stroke_alpha.0 * alpha,
                 ],
-                bottom: b.stroke_alpha.1,
+                bottom: b.stroke_alpha.1 * alpha,
                 key: shadow(b.shadows.key),
                 contact: shadow(b.shadows.contact),
                 background,
             };
         }
-        if stage.theme().is_some_and(|t| t.shader.is_some()) {
-            result.theme = ThemeInputs::new(stage, scale, offset);
+        if shader {
             let t = &mut result.theme;
             for (slot, &i) in c.blobs().iter().enumerate() {
-                let id = frame.blobs[i].id;
-                let state = stage.theme_motion(id);
-                t.expanded |= u32::from(matches!(id, BlobId::Expanded(_))) << slot;
+                let b = &frame.blobs[i];
+                let state = stage.theme_motion(b.id);
+                t.expanded |= u32::from(matches!(b.id, BlobId::Expanded(_))) << slot;
+                t.alert_mask |= u32::from(matches!(b.owner, Some(Owner::Alert(_)))) << slot;
+                t.expanded_shape_mask |= u32::from(b.uses_expanded_shape) << slot;
                 t.hovered |= u32::from(state.hovered) << slot;
                 t.pressed |= u32::from(state.pressed) << slot;
                 t.dragging |= u32::from(state.dragging) << slot;
@@ -270,6 +309,43 @@ impl Constants {
             a.center = b.center;
         }
         self == *other
+    }
+}
+
+#[test]
+fn alert_mask_distinguishes_peek_and_expanded_alerts_from_activities() {
+    use island_core::{
+        activity::{
+            InterruptionLevel::{Banner, Peek, Prominent},
+            Presentation::Compact,
+        },
+        layout::Monospace,
+        prefs::PreviewResponse,
+        stage::preview,
+        theme::Theme,
+    };
+
+    let sample = PreviewResponse {
+        views: Default::default(),
+        accent: None,
+    };
+    let theme = Some(
+        Theme {
+            shader: Some([0].into()),
+            ..Default::default()
+        }
+        .into(),
+    );
+    for level in [None, Some(Peek), Some(Banner), Some(Prominent)] {
+        let stage =
+            preview::settled_with_theme(&sample, Compact, level, Monospace, theme.clone()).unwrap();
+        let f = stage.frame();
+        let inputs = Constants::from_cluster(f, &f.clusters[0], 1., (0., 0.), &stage).theme;
+        match level {
+            None => assert_eq!(inputs.alert_mask, 0),
+            Some(Peek) => assert_eq!((inputs.alert_mask, inputs.expanded), (1, 0)),
+            Some(_) => assert!(inputs.alert_mask != 0 && inputs.alert_mask == inputs.expanded),
+        }
     }
 }
 

@@ -2,6 +2,7 @@ use super::{Action, install, views};
 use island_core::{
     activity::{ActivityViews, ExpandedSize},
     layout::{self, CompactKind, Identity, Monospace, NodeId, Slot},
+    theme::palette::{Role, SurfaceId, Usage},
     view::*,
 };
 use mlua::{Function, Lua, Result, Table};
@@ -118,6 +119,235 @@ fn all_slots_and_view_options_survive_snapshotting() -> Result<()> {
     );
     assert_eq!(views(lua.create_table()?)?.0, ActivityViews::default());
     Ok(())
+}
+
+#[test]
+fn color_references_survive_snapshotting_without_leaking_between_nodes() -> Result<()> {
+    let lua = vm()?;
+    let (v, _) = views(lua.load(r##"
+        local C = ui.color
+        local opts = {usage="series"}
+        local series = C.adaptive("#1A2b3C80", opts)
+        opts.usage = "fill"
+        local fixed = C.fixed("#FFFFFF00")
+        local label = ui.text({{text="abc", color=C.text.secondary, progress=.5}},
+                              {color=C.text.primary, fill_color=C.focus})
+        local chart = ui.canvas(8, 8, function(g)
+            local stops = {{0, series}, {.5, fixed}, {1, "#FFFFFF"}}
+            local gradient = g:linear_gradient(0,0,8,0,stops)
+            assert(not pcall(ui.text, "bad", {color=gradient}))
+            assert(not pcall(g.radial_gradient, g, 4,4,3, {{0, C.icon}, {1, gradient}}))
+            g:line(0,0,8,8,{color=series})
+            g:rect(0,0,8,8,{color=gradient})
+            g:rect(0,0,8,8,{color=g:radial_gradient(4,4,3,{{0, C.icon}, {1, C.text.disabled}})})
+        end)
+        return {
+            compact={leading=ui.hstack{surface="destructive", tint=C.positive, label},
+                trailing=ui.vstack{surface="accent", tint="#123456", label},
+                vertical=ui.zstack{surface="warning", tint=C.adaptive("#ABCDEF"), label}},
+            minimal=ui.progress(.5, {color=C.warning, track=C.divider}),
+            expanded={center=ui.button(label, function() end, {style="plain", accent=C.destructive}),
+                bottom=chart},
+        }
+    "##).eval()?)?;
+    let row = v.compact_leading.unwrap();
+    assert_eq!(row.common.surface, SurfaceId::Destructive);
+    assert_eq!(row.common.tint, Some(Color::semantic(Role::Positive)));
+    let column = v.compact_trailing.unwrap();
+    assert_eq!(column.common.surface, SurfaceId::Accent);
+    assert_eq!(column.common.tint, Some(Color::rgb(0x123456)));
+    let overlay = v.compact_vertical.unwrap();
+    assert_eq!(overlay.common.surface, SurfaceId::Warning);
+    assert_eq!(
+        overlay.common.tint,
+        Some(Color {
+            role: Role::Adaptive,
+            ..Color::rgb(0xabcdef)
+        })
+    );
+    let ViewKind::ProgressBar(bar) = v.minimal.unwrap().kind else {
+        panic!()
+    };
+    assert_eq!(bar.progress.color, Some(Color::semantic(Role::Warning)));
+    assert_eq!(bar.track, Color::semantic(Role::Divider));
+    let ViewKind::Button { child, options, .. } = v.expanded.center.unwrap().kind else {
+        panic!()
+    };
+    assert!(options.plain && options.enabled());
+    assert_eq!(options.accent, Some(Color::semantic(Role::Destructive)));
+    assert_eq!(child.common, Common::default());
+    let ViewKind::Text(label) = child.kind else {
+        panic!()
+    };
+    assert_eq!(label.color, Some(Color::semantic(Role::Primary)));
+    assert_eq!(label.fill_color, Some(Color::semantic(Role::Focus)));
+    assert_eq!(label.spans[0].color, Some(Color::semantic(Role::Secondary)));
+    let ViewKind::Canvas(canvas) = v.expanded.bottom.unwrap().kind else {
+        panic!()
+    };
+    let [
+        CanvasOp::Line {
+            color: CanvasBrush::Solid(line),
+            ..
+        },
+        CanvasOp::Rect {
+            color: CanvasBrush::Gradient(linear),
+            ..
+        },
+        CanvasOp::Rect {
+            color: CanvasBrush::Gradient(radial),
+            ..
+        },
+    ] = &*canvas.ops
+    else {
+        panic!()
+    };
+    assert_eq!(
+        *line,
+        Color {
+            role: Role::Adaptive,
+            usage: Usage::Series,
+            ..Color::rgba(0x1a2b3c80)
+        }
+    );
+    assert_eq!(linear.stops[0].1, *line);
+    assert_eq!(
+        linear.stops[1].1,
+        Color {
+            role: Role::Fixed,
+            ..Color::rgba(0xffffff00)
+        }
+    );
+    assert_eq!(linear.stops[2].1, Color::TEXT_PRIMARY);
+    assert_eq!(radial.stops[0].1, Color::semantic(Role::Icon));
+    assert_eq!(radial.stops[1].1, Color::semantic(Role::Disabled));
+    Ok(())
+}
+
+#[test]
+fn colors_reject_non_seeds_foreign_userdata_and_misplaced_options() -> Result<()> {
+    vm()?
+        .load(
+            r##"
+        local C = ui.color
+        assert(type(C.text.tertiary) == "userdata")
+        assert(not pcall(function() C.text.tertiary.a = 1 end))
+        assert(not pcall(function() return C.accent .. "80" end))
+        for _, bad in ipairs {"#FFF", "#1234567Z", false, 42, {}, C.accent} do
+            assert(not pcall(C.adaptive, bad))
+            assert(not pcall(C.fixed, bad))
+        end
+        for _, usage in ipairs {"text", "icon", "series", "fill", "stroke", "decoration"} do
+            assert(ui.spinner {color=C.adaptive("#FFFFFF", {usage=usage})})
+        end
+        for _, usage in ipairs {"auto", "chart", true, 2} do
+            assert(not pcall(C.adaptive, "#FFFFFF", {usage=usage}))
+        end
+        local label = ui.text("abc")
+        assert(not pcall(ui.text, "bad", {color=label}))
+        assert(not pcall(ui.text, "bad", {color={role="primary"}}))
+        assert(not pcall(ui.text, "bad", {surface="accent"}))
+        assert(not pcall(ui.ring, .5, {tint=C.positive}))
+        assert(not pcall(ui.symbol, "Check", {rendering="template"}))
+        assert(not pcall(ui.symbol, "Check", {badge=true}))
+        assert(not pcall(ui.symbol, "Check", {color=C.icon, badge=false}))
+        assert(not pcall(ui.zstack, {surface="surface", label}))
+        assert(not pcall(ui.hstack, {tint=label, label}))
+        assert(not pcall(ui.button, label, function() end, {style="bad"}))
+    "##,
+        )
+        .exec()
+}
+
+#[test]
+fn automatic_badge_keeps_opacity_when_inheriting_a_stack_tint() -> Result<()> {
+    let lua = vm()?;
+    let (v, _) = views(
+        lua.load(
+            r##"
+        local C = ui.color
+        return {expanded={center=ui.hstack{tint=C.fixed("#12345680"),
+            ui.symbol("Info", {color=C.accent, badge=true})}}}
+    "##,
+        )
+        .eval()?,
+    )?;
+    let layout = layout::expanded(&v, ExpandedSize::M, 500., &Monospace);
+    let layout::Paint::Symbol(icon) = &layout.primitives[0].paint else {
+        panic!()
+    };
+    let tint = Color {
+        role: Role::Fixed,
+        ..Color::rgba(0x12345680)
+    };
+    assert_eq!(icon.color, Some(tint));
+    assert_eq!(icon.badge, Some(Color { a: 26, ..tint }));
+    Ok(())
+}
+
+#[test]
+fn automatic_badge_keeps_its_alpha_under_opaque_icon_rules() -> Result<()> {
+    use island_core::theme::{Theme, palette::Palette};
+
+    let lua = vm()?;
+    let (v, _) = views(
+        lua.load(
+            r##"
+        local C = ui.color
+        local icon = C.adaptive("#62D9FF", {usage="icon"})
+        local tint = C.adaptive("#62D9FF80", {usage="icon"})
+        return {expanded={center=ui.hstack{tint=tint,
+            ui.symbol("Info", {color=icon, badge=true}),
+            ui.symbol("Info", {color=C.accent, badge=true}),
+            ui.symbol("Info", {color=icon, badge=C.adaptive("#62D9FF33", {usage="icon"})})}}}
+    "##,
+        )
+        .eval()?,
+    )?;
+    let mut palette = Palette::default();
+    let scheme = palette.light.get_or_insert_default();
+    scheme.surface.fill = Color::rgb(0xF6F9FF);
+    let rules = &mut scheme.rules[SurfaceId::Root as usize];
+    rules[Usage::Icon as usize].opaque = true;
+    rules[Usage::Icon as usize].min_contrast = Some(7.);
+    // 即使填充也要求不透明，自动底色仍保留 20% 衰减；手动底色继续服从主题。
+    rules[Usage::Fill as usize].opaque = true;
+    let theme = Theme {
+        palette: Some(palette.into()),
+        system_light: true,
+        ..Default::default()
+    };
+    let layout = layout::expanded(&v, ExpandedSize::M, 500., &Monospace);
+    for (index, alpha) in [51, 26, 255].into_iter().enumerate() {
+        let layout::Paint::Symbol(icon) = &layout.primitives[index].paint else {
+            panic!()
+        };
+        let fg = icon.color.unwrap();
+        assert_eq!(fg.usage, Usage::Icon);
+        assert_eq!(fg.resolve(Some(&theme), Usage::Icon).a, 255);
+        let bg = icon.badge.unwrap().resolve(Some(&theme), Usage::Fill);
+        assert_eq!(bg.a, alpha);
+    }
+    Ok(())
+}
+
+#[test]
+fn color_references_reach_controls_and_document_views() -> Result<()> {
+    vm()?.load(r#"
+        local C = ui.color
+        local function change() end
+        local opts = {color=C.text.tertiary}
+        assert(ui.slider(.5, change, opts))
+        assert(ui.toggle(false, change, opts))
+        assert(ui.ring(.5, opts) and ui.gauge(.5, opts))
+        assert(ui.stepper(1, change, {key="step", min=0, max=2, step=1, color=C.positive}))
+        assert(ui.segmented("a", change, {key="g", color=C.accent, {key="a",label="A"}, {key="b",label="B"}}))
+        for _, series in ipairs {ui.sparkline, ui.waveform, ui.equalizer} do
+            assert(series({0, 1}, opts))
+        end
+        assert(ui.scroll_text("正文", {key="body", color=C.text.primary}))
+        assert(ui.text_editor("正文", {key="edit", color=C.text.secondary, readonly=true}))
+    "#).exec()
 }
 
 #[test]
@@ -1036,6 +1266,7 @@ fn button_options_are_strict_and_an_inert_parent_revokes_nested_actions() -> Res
         local child, click = ui.text("调节"), function() return "click" end
         for _, opts in ipairs {
             {loading=1}, {selected="no"}, {disabled=0}, {on_long_press=true},
+            {coverage=true}, {coverage="plain"}, {coverage="card"}, {style="bounds"},
             {accessible_name=42}, {accessible_name="　 "}, {accessible_name="a\0b"},
             {repeat_ms=49}, {repeat_ms=60001}, {repeat_ms=100.5}, {repeat_ms="100"},
             {repeat_ms=0/0}, {repeat_ms=math.huge},
@@ -1059,6 +1290,25 @@ fn button_options_are_strict_and_an_inert_parent_revokes_nested_actions() -> Res
     let hold = Action::Hold(b.hold.unwrap());
     let repeat = actions.get(&inner.id, &inner.path, hold, false).unwrap();
     assert_eq!(repeat.call::<String>(())?, "click");
+    for (opts, plain, bounds) in [
+        ("{}", false, false),
+        ("{style='plain'}", true, false),
+        ("{coverage='bounds'}", false, true),
+        ("{coverage='bounds', style='plain'}", true, true),
+    ] {
+        let (v, actions) = views(make.call(lua.load(opts).eval::<Table>()?)?)?;
+        let l = layout::expanded(&v, ExpandedSize::M, 500., &Monospace);
+        let outer = l.buttons().next().unwrap();
+        let layout::Paint::Button(button) = &outer.paint else {
+            unreachable!()
+        };
+        assert_eq!((button.plain, button.bounds), (plain, bounds));
+        assert_eq!(outer.radius == 0., bounds);
+        let click = actions
+            .get(&outer.id, &outer.path, Action::Button, false)
+            .unwrap();
+        assert_eq!(click.call::<String>(())?, "click");
+    }
     for opts in [
         "{disabled=true}",
         "{loading=true}",
@@ -1370,13 +1620,135 @@ fn pager_and_scroll_text_limits_are_checked_before_publication() -> Result<()> {
     assert_eq!(layout.primitives[7].page, Some(7));
     assert!(matches!(
         v.expanded.bottom.unwrap().kind,
-        ViewKind::Pager { initial_page: 0, open_from, notify: false, .. } if open_from.is_empty()
+        ViewKind::Pager { grid: None, initial_page: 0, open_from, notify: false, .. } if open_from.is_empty()
     ));
     let (v, _) = views(
         lua.load("{expanded={trailing=ui.page_indicator(2,3)}}")
             .eval()?,
     )?;
     assert_eq!(v.expanded.trailing, Some(View::page_indicator(1, 3)));
+    Ok(())
+}
+
+#[test]
+fn pager_grid_requires_dense_items_and_explicit_dip_metrics() -> Result<()> {
+    let lua = vm()?;
+    let (v, actions) = views(
+        lua.load(
+            r#"
+            local item = ui.text("x")
+            for _, bad in ipairs {
+                false, "grid", 1, {}, {min_w=1}, {min_h=1},
+                {min_w=1,min_h=1,gap=2}, {min_w=1,min_h=1,2},
+                setmetatable({}, {__index={min_w=1,min_h=1}}),
+            } do assert(not pcall(ui.pager, {grid=bad, item})) end
+            for _, bad in ipairs {false, "1", {}, -1, -1e-60, 1e60, math.huge, -math.huge, 0/0} do
+                for _, field in ipairs {"min_w", "min_h", "spacing"} do
+                    local g = {min_w=1, min_h=1}
+                    g[field] = bad
+                    assert(not pcall(ui.pager, {grid=g, item}), field)
+                end
+            end
+            for _, bad in ipairs {0, 1e-60} do
+                assert(not pcall(ui.pager, {grid={min_w=bad,min_h=1}, item}))
+                assert(not pcall(ui.pager, {grid={min_w=1,min_h=bad}, item}))
+            end
+            local grid = {min_w=1000.5, min_h=1000}
+            for _, bad in ipairs {
+                {}, {true}, {item, [0]=item}, {item, [-1]=item}, {item, [1.5]=item},
+                {[2]=item}, {item,nil,item,item}, {item, [1000]=item}, {item, [false]=item},
+                {item, key=1}, {item, key=" "}, {item, key="a\0b"}, {item, frame={w="fill"}},
+                {item, spacing=8}, {item, shrink=false}, {item, initial_page=1},
+                {item, open_from={}}, {item, on_change=function() end},
+            } do
+                bad.grid = grid
+                assert(not pcall(ui.pager, bad))
+            end
+            local args = {grid=grid, key="queue", padding={x=4,y=2}, opacity=.75}
+            for i = 32, 1, -1 do
+                args[i] = ui.button(item, function() return i end, {frame={w="fill",h=1000}})
+            end
+            setmetatable(args, {__index={frame={w=0},open_from={a="b"}}})
+            local pager = ui.pager(args)
+            args[33] = item
+            assert(not pcall(ui.pager, args))
+            grid.min_w, args[1], args.padding.x = 1, item, 0
+            return {expanded={size="xl",header_height=0,bottom=pager}}
+            "#,
+        )
+        .eval()?,
+    )?;
+    let pager = v.expanded.bottom.as_ref().unwrap();
+    assert_eq!(pager.common.key, Some("queue".into()));
+    assert_eq!(pager.common.padding, Insets::xy(4., 2.));
+    assert_eq!(pager.common.opacity, 0.75);
+    assert_eq!(pager.common.frame, Frame::default());
+    assert!(matches!(
+        &pager.kind,
+        ViewKind::Pager {
+            grid: Some(Grid { min_w: 1000.5, min_h: 1000., spacing: 0. }),
+            pages, initial_page: 0, open_from, notify: false, ..
+        } if pages.len() == MAX_GRID_ITEMS && open_from.is_empty()
+    ));
+    // 每页只放得下一项时，末页仍按第 32 个原始下标解析无 Key 按钮。
+    let layout = layout::expanded(&v, ExpandedSize::Xl, 1280., &Monospace);
+    assert_eq!(layout.buttons().count(), MAX_GRID_ITEMS);
+    for (i, b) in layout.buttons().enumerate() {
+        // 默认 XL 留白 24×20，网格再内缩 4×2；项目的 frame 不得撑大正文。
+        assert_eq!(b.rect, Rect::new(28., 22., 424., 216.));
+        assert_eq!(b.page, Some(i as u8));
+        assert_eq!(b.path.children.as_ref(), [i]);
+        let click = actions.get(&b.id, &b.path, Action::Button, false).unwrap();
+        assert_eq!(click.call::<usize>(())?, i + 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn pager_grid_requires_the_bottom_slot_and_nonempty_items() -> Result<()> {
+    let lua = vm()?;
+    lua.load(
+        r#"
+        grid = {min_w=100, min_h=56, spacing=8}
+        item = ui.text("one")
+        auto = ui.pager {grid=grid, item}
+        manual = ui.pager {[3]=item, frame={w="fill"}}
+        "#,
+    )
+    .exec()?;
+    for bad in [
+        "{minimal=auto}",
+        "{compact={leading=auto}}",
+        "{expanded={center=auto}}",
+        "{expanded={size='s',bottom=auto}}",
+        "{expanded={bottom=ui.vstack{auto}}}",
+        "{expanded={leading=manual,bottom=auto}}",
+        "{expanded={bottom=ui.pager{auto}}}",
+        "{expanded={bottom=ui.pager{grid=grid,manual}}}",
+        "{expanded={bottom=ui.pager{grid=grid,auto}}}",
+        "{expanded={bottom=ui.pager{grid=grid,item,ui.spacer()}}}",
+        "{expanded={bottom=ui.pager{grid=grid,ui.text('')}}}",
+        "{expanded={bottom=ui.pager{grid=grid,ui.list{key='a',{key='b',title='x'}}}}}",
+        "{expanded={bottom=ui.pager{grid=grid,ui.scroll_text('x',{key='x'})}}}",
+        "{expanded={bottom=ui.pager{grid=grid,ui.text_editor('x',{key='x',readonly=true})}}}",
+    ] {
+        assert!(views(lua.load(bad).eval()?).is_err(), "{bad}");
+    }
+    assert!(super::transient_views(lua.load("{expanded={root=auto}}").eval()?, false).is_err());
+    let table: Table = lua
+        .load("{compact={leading=item},expanded={bottom=auto}}")
+        .eval()?;
+    let (v, _) = views(table.clone())?;
+    assert!(matches!(
+        v.expanded.bottom.as_ref().unwrap().kind,
+        ViewKind::Pager {
+            grid: Some(Grid { spacing: 8., .. }),
+            ..
+        }
+    ));
+    assert!(super::validate_alert(&v).is_err());
+    super::transient_views(table, true)?;
+    views(lua.load("{expanded={center=manual}}").eval()?)?;
     Ok(())
 }
 

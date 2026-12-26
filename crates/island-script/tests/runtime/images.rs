@@ -4,7 +4,8 @@ use island_core::{
     arbiter::Owner,
     layout::{self, CompactKind, Identity, Monospace, NodeId},
     stage::StageEvent,
-    view::{Image, ImageFit, Size, View, ViewKind},
+    theme::palette::Role,
+    view::{Color, Image, ImageFit, Size, View, ViewKind},
 };
 use island_script::{PluginEvent, PluginHost};
 use std::{fs, sync::Arc};
@@ -175,7 +176,7 @@ fn image_fit_scales_uniformly_and_load_failure_is_opt_in() {
                 minimal=image(nil, {size={w=22,h=14}, corner=4, placeholder="#FF800080", fallback="good.png"}),
                 expanded={
                     leading=image({bytes="bad"}, {fit="cover", size=1.1, fallback="good.png"}),
-                    center=image("missing", {fallback="also-missing", placeholder="#FF800080"}),
+                    center=image("missing", {fallback="also-missing", placeholder=island.ui.color.fixed("#FF800080")}),
                     trailing=image("wide.png", {fit="cover", size=1.1, fallback="good.png"}),
                 },
             }
@@ -271,12 +272,13 @@ fn avatar_group_caps_work_before_loading_and_keeps_member_keys_and_round_bounds(
             assert(not pcall(ui.avatar_group, {}, {limit=n}))
         end
         assert(not pcall(ui.avatar_group, {}, {size=65}))
+        assert(not pcall(ui.avatar_group, {}, {rendering="template"}))
         assert(not pcall(island.alert, {view={
             compact={leading=ui.avatar_group({})}, expanded={center=ui.text("empty")}
         }}))
         local people = {
             {key="lin", src="good.png"}, {key="wei", src="missing", fallback="good.png"},
-            {placeholder="#123456"}, {src={bytes="bad"}}, {src=false},
+            {placeholder=ui.color.fixed("#123456")}, {src={bytes="bad"}}, {src=false},
         }
         assert(not pcall(ui.avatar_group, people, {limit=5}))
         local group = ui.avatar_group(people, {key="team"})
@@ -294,6 +296,9 @@ fn avatar_group_caps_work_before_loading_and_keeps_member_keys_and_round_bounds(
         panic!()
     };
     assert_eq!(members.len(), 4);
+    assert!(
+        matches!(&members[2].kind, ViewKind::Image(i) if *i.source.bgra == [0x56, 0x34, 0x12, 255])
+    );
     for member in &members[..2] {
         let ViewKind::Image(i) = &member.kind else {
             panic!()
@@ -415,16 +420,22 @@ fn image_source_survives_file_removal_and_shares_pixels_with_bytes_and_avatars()
         assert(not pcall(ui.image, ui.text("bad"), {placeholder="#123456"}))
         assert(asset:accent{contrast=1} == "#0000FF")
         assert(asset:accent{background="#777777", contrast=21, fallback="#AbCdEf80"} == "#AbCdEf80")
-        for _, opts in ipairs{{contrast=0.99}, {contrast=22}, {contrast=0/0},
+        for _, opts in ipairs{{background=ui.color.icon}, {fallback=ui.color.fixed("#123456")},
+                {contrast=0.99}, {contrast=22}, {contrast=0/0},
                 {contrast="4"}, {background="red"}, {fallback="bad"}} do
             assert(not pcall(asset.accent, asset, opts))
+        end
+        for _, opts in ipairs{{rendering="other"}, {rendering="template", color=asset},
+                {color=ui.color.icon}, {rendering="original", color="#FFFFFF"}} do
+            assert(not pcall(ui.image, asset, opts))
         end
         island.on("reuse", function(bytes)
             local copy = ui.image_source{bytes=bytes}
             island.activity {id="second", view=function()
                 return {
-                    compact={leading=ui.image(asset), trailing=ui.image(copy)},
-                    minimal=ui.image("asset.png", {fallback=asset, size=1.1}),
+                    compact={leading=ui.image(asset, {rendering="original"}),
+                             trailing=ui.image(copy, {rendering="template", color=ui.color.positive})},
+                    minimal=ui.image("asset.png", {fallback=asset, size=1.1, rendering="template"}),
                     expanded={center=ui.avatar_group{{src=asset},{src="gone",fallback=copy}},
                               leading=ui.image(copy, {size=1.1})}
                 }
@@ -445,8 +456,27 @@ fn image_source_survives_file_removal_and_shares_pixels_with_bytes_and_avatars()
     ));
     let second = published(&host);
     let raw = &image(&first.minimal).source;
+    assert_eq!(first.minimal.as_ref().unwrap().common.template, None);
+    assert_eq!(
+        second.compact_leading.as_ref().unwrap().common.template,
+        None
+    );
+    assert_eq!(
+        second.compact_trailing.as_ref().unwrap().common.template,
+        Some(Color::semantic(Role::Positive))
+    );
+    assert_eq!(
+        second.minimal.as_ref().unwrap().common.template,
+        Some(Color::semantic(Role::Accent))
+    );
     assert!(Arc::ptr_eq(raw, &image(&second.compact_leading).source));
     assert!(Arc::ptr_eq(raw, &image(&second.compact_trailing).source));
+    let row = layout::compact(&second, 500., CompactKind::Single, None, &Monospace);
+    assert!(matches!(row.primitives[0].paint, layout::Paint::Image(..)));
+    assert!(
+        matches!(&row.primitives[1].paint, layout::Paint::Template(source, ImageFit::Stretch, tint)
+        if Arc::ptr_eq(raw, source) && *tint == Color::semantic(Role::Positive))
+    );
     let small = &image(&second.minimal).source;
     assert_eq!((small.width, small.height), (3, 3));
     assert!(Arc::ptr_eq(small, &image(&second.expanded.leading).source));

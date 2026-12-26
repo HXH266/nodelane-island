@@ -1,5 +1,5 @@
 use crate::{mailbox::Sender, ui};
-use island_core::{SpringPreset, theme::Theme};
+use island_core::{SpringPreset, theme::Theme, view::Color};
 use mlua::{Error, Lua, Result, Table, Value};
 use std::{fmt::Write, path::Path, slice, sync::Arc};
 use windows::{
@@ -8,6 +8,7 @@ use windows::{
 };
 
 mod layout;
+mod palette;
 mod shape;
 mod typography;
 
@@ -85,6 +86,12 @@ fn compile(
     })?;
     let code = code.ok_or_else(|| Error::runtime("HLSL 编译器未返回字节码"))?;
     Ok(Arc::from(bytes(&code)))
+}
+
+fn color(t: &Table, name: &str) -> Result<Option<Color>> {
+    t.raw_get::<Option<mlua::LuaString>>(name)?
+        .map(|s| ui::color(&s.to_str()?))
+        .transpose()
 }
 
 fn number(t: &Table, name: &str, min: f32) -> Result<Option<f32>> {
@@ -187,11 +194,7 @@ fn parse_at(t: Table, source_dir: &Path) -> Result<Theme> {
         button_radius: number(&t, "button_radius", 0.)?,
         controls: controls::parse(&t)?.into(),
         control_scale: number(&t, "control_scale", f32::MIN_POSITIVE)?,
-        divider: t
-            .raw_get::<Option<String>>("divider")?
-            .as_deref()
-            .map(ui::color)
-            .transpose()?,
+        divider: color(&t, "divider")?,
         divider_width: number(&t, "divider_width", 0.)?,
         layout: layout::parse(&t)?,
         radius: number(&t, "radius", 0.)?,
@@ -217,6 +220,7 @@ fn parse_at(t: Table, source_dir: &Path) -> Result<Theme> {
             Arc::make_mut(&mut theme.colors).insert(ui::color(&from)?, ui::color(&to)?);
         }
     }
+    palette::parse(&t, &mut theme)?;
     if material.is_some() || composite.is_some() || !passes.is_empty() || theme.has_custom_shape() {
         theme.shader = Some(compile(
             &theme,

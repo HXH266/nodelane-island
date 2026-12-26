@@ -122,9 +122,8 @@ pub(crate) fn merge(lua: &Lua, base: &Table, patch: Option<&Table>) -> Result<Ta
 }
 
 fn accent(spec: &Table) -> Result<Option<Color>> {
-    spec.get::<Option<String>>("accent")?
-        .as_deref()
-        .map(ui::color)
+    spec.get::<Option<_>>("accent")?
+        .map(ui::color_value)
         .transpose()
 }
 

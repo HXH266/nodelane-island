@@ -919,11 +919,17 @@ fn shortcut_catalog_keeps_removed_bindings_and_rejects_stale_confirmation() -> R
         )?;
         let runtime = Arc::new(start_runtime(|_| true)?);
         let mut window = Window::connect(controls, runtime.clone())?;
-        let ready = until(&mut window, |s| s.environment.shortcuts.len() == 5);
+        let ready = until(&mut window, |s| s.environment.shortcuts.len() == 6);
         let rows = &ready.environment.shortcuts;
         assert_eq!(rows[0].key.as_ref(), PREFERENCES);
         assert_eq!(rows[1].key.as_ref(), "host.pause");
-        assert!(rows[..2].iter().all(|row| row.binding.is_none()));
+        assert_eq!(rows[2].key.as_ref(), "host.navigation");
+        assert_eq!(rows[2].label.as_ref(), "键盘导航");
+        assert!(
+            rows[..3]
+                .iter()
+                .all(|row| row.binding.is_none() && row.active.is_none())
+        );
         let live = rows
             .iter()
             .find(|r| r.plugin.as_deref() == Some("probe") && r.key.ends_with("/ready"))
@@ -966,7 +972,7 @@ fn shortcut_catalog_keeps_removed_bindings_and_rejects_stale_confirmation() -> R
             binding: "Ctrl+Alt+Q".parse()?,
             enabled: true,
         })))?;
-        let cleaned = until(&mut window, |s| s.environment.shortcuts.len() == 4);
+        let cleaned = until(&mut window, |s| s.environment.shortcuts.len() == 5);
         assert!(
             cleaned
                 .environment

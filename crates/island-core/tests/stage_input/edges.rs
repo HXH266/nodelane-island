@@ -137,6 +137,93 @@ fn dismissing_a_side_readout_does_not_cancel_a_pending_command() {
 }
 
 #[test]
+fn side_readouts_keep_compact_shapes_until_expansion_and_through_retirement() {
+    use island_core::{geometry::Polygon, theme::Theme};
+
+    // 上下相反的凹口；探针远离液桥，且都在回退圆角框内。
+    let notch = |edge: f32| {
+        Polygon::new(vec![
+            Point::new(0., edge),
+            Point::new(0.5, if edge == 0. { 0.35 } else { 0.65 }),
+            Point::new(1., edge),
+            Point::new(1., 1. - edge),
+            Point::new(0., 1. - edge),
+        ])
+        .unwrap()
+    };
+    let check = |h: &mut Host, shape: &Polygon, edge: f32| {
+        let b = h.blob(&CARD);
+        assert_eq!(b.shape.as_ref(), Some(shape));
+        let r = b.contour.rect();
+        let at = |v| Point::new(r.midpoint().x, r.y + v * r.height);
+        let cut = at(0.2 + 0.6 * edge);
+        let keep = at(0.8 - 0.6 * edge);
+        for (p, inside) in [(cut, false), (keep, true)] {
+            near(b.sdf(p), shape.sdf(b.contour, p));
+            assert_eq!(h.stage.frame().hit(p).map(|b| b.id), inside.then_some(CARD));
+            assert_eq!(h.stage.hit_test(p).map(|v| v.blob), inside.then_some(CARD));
+        }
+        h.stage.set_theme_shader_active(false);
+        assert_eq!(h.stage.hit_test(cut).unwrap().blob, CARD);
+        h.stage.set_theme_shader_active(true);
+        assert!(h.stage.hit_test(cut).is_none());
+        keep
+    };
+    let retire = |h: &mut Host, shape: &Polygon| {
+        assert!(h.stage.theme_motion(CARD).retiring);
+        h.stage.set_theme_shader_active(false);
+        h.tick();
+        assert!(h.blob(&CARD).shape.is_none());
+        h.stage.set_theme_shader_active(true);
+        for _ in 0..180 {
+            if let Some(b) = h.stage.frame().blobs.iter().find(|b| b.id == CARD) {
+                assert_eq!(b.shape.as_ref(), Some(shape));
+                assert!(!b.interactive);
+            }
+            h.tick();
+        }
+        assert!(h.stage.frame().blobs.iter().all(|b| b.id != CARD));
+    };
+    for pos in [DockPosition::LeftCenter, DockPosition::RightCenter] {
+        for reduced in [false, true] {
+            for edge in [0., 1.] {
+                let mut h = Host::new(reduced);
+                h.input(Input::DockPosition(pos));
+                h.input(with_peek(PluginPolicy::default()));
+                let compact = notch(edge);
+                let expanded = notch(1. - edge);
+                let theme = Theme {
+                    shape: Some(compact.clone()),
+                    expanded_shape: Some(expanded.clone()),
+                    ..Default::default()
+                };
+                h.input(Input::Theme(Some(theme.into())));
+                h.upsert(snapshot("minimal", 1));
+                h.ticks(180);
+                h.input(alert("peek", "brief"));
+                h.ticks(180);
+                assert_eq!(h.blob(&CARD).owner, Some(Owner::Alert(id("peek"))));
+                let keep = check(&mut h, &compact, edge);
+                h.click(keep);
+                retire(&mut h, &compact);
+
+                h.input(Input::Move(h.segment_center("minimal")));
+                h.ticks(180);
+                let item = id("minimal");
+                assert_eq!(h.stage.presentation(&item), Some(Presentation::Compact));
+                let keep = check(&mut h, &compact, edge);
+                h.click(keep);
+                h.ticks(180);
+                assert_eq!(h.stage.presentation(&item), Some(Presentation::Expanded));
+                check(&mut h, &expanded, 1. - edge);
+                h.input(Input::OutsideDown);
+                retire(&mut h, &expanded);
+            }
+        }
+    }
+}
+
+#[test]
 fn side_fallback_readout_and_expansion_keep_the_other_slots_still() {
     for (pos, reduced) in [
         (DockPosition::LeftCenter, false),

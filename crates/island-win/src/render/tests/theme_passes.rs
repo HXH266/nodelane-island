@@ -53,25 +53,33 @@ fn texture(bytes: &[u8]) -> Arc<DecodedImage> {
 }
 
 fn solid_shader() -> Result<Arc<[u8]>> {
-    use windows::{Win32::Graphics::Direct3D::Fxc::D3DCompile, core::s};
-    let source = b"Texture2DArray<float4> content : register(t0);
-        float4 pixel() : SV_Target {
+    compile_composite(
+        "Texture2DArray<float4> content : register(t0);
+        float4 composite() : SV_Target {
             uint w,h,n;
             content.GetDimensions(w,h,n);
             return float4(n/255.,0,0,1);
-        }";
+        }",
+    )
+}
+
+fn compile_composite(source: &str) -> Result<Arc<[u8]>> {
+    use windows::{
+        Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_WARNINGS_ARE_ERRORS, D3DCompile},
+        core::s,
+    };
     let mut code = None;
     // SAFETY: 同步编译测试着色器，字节码在释放 blob 前复制到主题。
     unsafe {
         D3DCompile(
             source.as_ptr().cast(),
             source.len(),
-            s!("layers"),
+            s!("theme-tests"),
             None,
             None,
-            s!("pixel"),
+            s!("composite"),
             s!("ps_5_0"),
-            0,
+            D3DCOMPILE_WARNINGS_ARE_ERRORS,
             0,
             &mut code,
             None,
@@ -82,6 +90,241 @@ fn solid_shader() -> Result<Arc<[u8]>> {
                 .into(),
         )
     }
+}
+
+#[test]
+fn side_readout_pixels_keep_material_masks() -> std::result::Result<(), crate::Error> {
+    use island_core::{
+        DockPosition,
+        activity::{AlertSnapshot, ChannelPolicy, InterruptionLevel},
+        arbiter::PluginPolicy,
+        geometry::Polygon,
+    };
+    use std::fmt::Write;
+
+    // 仅展开轮廓有上沿凹口。材质用红、绿通道分别回读展开位和提醒位。
+    let shape = Polygon::new(vec![
+        Point::new(0., 0.),
+        Point::new(0.5, 0.35),
+        Point::new(1., 0.),
+        Point::new(1., 1.),
+        Point::new(0., 1.),
+    ])
+    .unwrap();
+    let mut source = String::from(
+        "#define ISLAND_THEME 1\n#define ISLAND_MATERIAL 1\n#define ISLAND_SHAPE 0u\n\
+         #define ISLAND_EXPANDED_SHAPE 5u\nstatic const uint2 island_vertices[] = {",
+    );
+    for p in shape.points() {
+        write!(source, "uint2({}u,{}u),", p.x.to_bits(), p.y.to_bits()).unwrap();
+    }
+    source.push_str(concat!(
+        "};\n",
+        include_str!("../../../../../sdk/hlsl/island.hlsl"),
+        "\nfloat4 material(IslandSurface s) {
+            if (!((expanded_mask | alert_mask) & (1u << s.slot))) return 0;
+            return float4((expanded_mask >> s.slot) & 1u, (alert_mask >> s.slot) & 1u, 0, 1) * s.mask;
+        }
+        float4 composite(float4 p : SV_Position) : SV_Target { return pixel(p); }"
+    ));
+    let theme = Theme {
+        shader: Some(compile_composite(&source)?),
+        expanded_shape: Some(shape),
+        ..Default::default()
+    };
+    let mut d = Desktop::new(1.5, false)?;
+    d.input(Input::Theme(Some(theme.clone().into())));
+    d.input(Input::DockPosition(DockPosition::LeftCenter));
+    let mut policy = PluginPolicy::default();
+    policy.channels.insert(
+        "alert".into(),
+        ChannelPolicy::Alert {
+            level: InterruptionLevel::Peek,
+            enabled: true,
+        },
+    );
+    d.input(Input::Configure("test".into(), policy));
+    let views = ActivityViews {
+        compact_leading: Some(View::text("42", TextStyle::Label)),
+        minimal: Some(View::symbol("Clock")),
+        ..Default::default()
+    };
+    let id = d.activity("timer", 1, views.clone());
+    d.settle();
+    let card = BlobId::Expanded(Anchor::Dock);
+    let sample = |d: &mut Desktop| -> Result<_> {
+        // Peek 只展示 1.5 秒，不能等到所有期限结束。
+        for _ in 0..140 {
+            d.advance(Duration::from_millis(8));
+        }
+        assert!(d.stage.is_settled());
+        let image = d.capture(None)?;
+        d.stage.set_theme_shader_active(d.gpu.has_theme_shader());
+        let r = d.blob(card).contour.rect();
+        let samples = [0.2, 0.8].map(|v| {
+            let p = Point::new(r.midpoint().x, r.y + v * r.height);
+            let color = d.pixel(&image, p);
+            assert_eq!(d.stage.hit_test(p).is_some(), color[3] == 255);
+            color
+        });
+        Ok((image, samples))
+    };
+    let peek_id = ActivityId::new("test", "peek");
+    let alert = AlertSnapshot::new(peek_id.clone(), views);
+    d.input(Input::Command(HostCommand::Alert(Box::new(alert))));
+    let (peek, alert) = sample(&mut d)?;
+    d.input(Input::Command(HostCommand::Dismiss(peek_id)));
+    d.settle();
+    let dock = BlobId::Anchor(Anchor::Dock);
+    d.input(Input::Move(d.blob(dock).contour.center));
+    let (readout, hover) = sample(&mut d)?;
+    d.input(Input::OpenActivity(id, false));
+    // 模拟设备恢复首帧：绘制后宿主才会通知核心重新启用多边形命中。
+    d.stage.set_theme_shader_active(false);
+    let (expanded, open) = sample(&mut d)?;
+    let invalid = Theme {
+        shader: Some(b"invalid".as_slice().into()),
+        ..theme
+    };
+    d.input(Input::Theme(Some(invalid.into())));
+    let (fallback, round) = sample(&mut d)?;
+    assert!(!d.gpu.has_theme_shader());
+    if let Some(dir) = std::env::var_os("ISLAND_EXPORT_THEME_FRAMES") {
+        crate::export_frames(
+            dir.into(),
+            vec![
+                ("side-peek", peek),
+                ("side-hover", readout),
+                ("side-expanded", expanded),
+                ("side-fallback", fallback),
+            ],
+        )?;
+    }
+    assert_eq!(alert, [[0, 255, 255, 255]; 2]);
+    assert_eq!(hover, [[0, 0, 255, 255]; 2]);
+    assert_eq!(open, [[0; 4], [0, 0, 255, 255]]);
+    assert_eq!(round[0][3], 255);
+    Ok(())
+}
+
+#[test]
+fn palette_fallback_and_material_preserve_ink() -> std::result::Result<(), crate::Error> {
+    use island_core::theme::palette::{Appearance, Pair, Palette, Scheme};
+    let mut d = Desktop::new(1.5, false)?;
+    let decor = Color::rgb(0x104080);
+    d.activity(
+        "palette",
+        1,
+        ActivityViews {
+            compact_leading: Some(View::text("08:18", TextStyle::Title)),
+            background: Some(View::canvas(
+                1.,
+                1.,
+                [CanvasOp::Rect {
+                    rect: Rect::new(0., 0., 1., 1.),
+                    corner: 0.,
+                    color: decor.into(),
+                }],
+            )),
+            ..Default::default()
+        },
+    );
+    let fill = Color::rgb(0xf6f8fc);
+    let on_fill = Color::rgb(0x10141c);
+    let mut theme = Theme {
+        appearance: Appearance::Light,
+        palette: Some(Arc::new(Palette {
+            light: Some(Scheme {
+                surface: Pair { fill, on_fill },
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let render = |d: &mut Desktop, theme: &Theme| {
+        d.input(Input::Theme(Some(Arc::new(theme.clone()))));
+        d.settle();
+        d.capture(None)
+    };
+    let solid = render(&mut d, &theme)?;
+    let r = d.blob(BlobId::Anchor(Anchor::Dock)).contour.rect();
+    let sample = Point::new(r.midpoint().x, r.y + 3.);
+    assert_eq!(d.pixel(&solid, sample), bgra(fill));
+    let pixels = solid.bgra.as_chunks::<4>().0;
+    assert!(pixels.iter().all(|p| p[..3].iter().all(|&v| v <= p[3])));
+    assert_eq!(d.gpu.pool[d.gpu.order[0]].last.unwrap().layers, 1);
+    let counts = (d.gpu.presents, d.gpu.rasterizations);
+    assert!(!d.advance(Duration::from_millis(250)));
+    d.gpu.draw(&d.stage, None)?;
+    assert_eq!((d.gpu.presents, d.gpu.rasterizations), counts);
+
+    // 只有自定义轮廓或后处理也会生成着色器；没有材质时仍须使用根底色。
+    theme.shader = Some(shader());
+    assert!(render(&mut d, &theme)?.bgra == solid.bgra);
+    theme.shader = Some(b"invalid shader".as_slice().into());
+    let failed = render(&mut d, &theme)?;
+    assert!(!d.gpu.has_theme_shader());
+    assert_eq!(d.gpu.pool[d.gpu.order[0]].last.unwrap().layers, 1);
+    assert!(solid.bgra == failed.bgra);
+
+    // 用同一份字节码检查环境切换、背景只合成一次，以及透明材质不影响正文抗锯齿。
+    theme.shader = Some(compile_composite(concat!(
+        "#define ISLAND_THEME 1\n#define ISLAND_MATERIAL 1\n",
+        include_str!("../../../../../sdk/hlsl/island.hlsl"),
+        "\nfloat4 material(IslandSurface s) {
+            if (!theme_light || any(s.base != theme_base)) return 0;
+            if (theme_reduce_transparency) return s.base * s.mask;
+            if (theme_high_contrast) return s.background * 0.5;
+            return 0;
+        }
+        float4 composite(float4 p : SV_Position) : SV_Target {
+            return pixel(p);
+        }"
+    ))?);
+    let clear = render(&mut d, &theme)?;
+    assert!(d.gpu.has_theme_shader());
+    let ink = read_first_layer(&d)?;
+    assert!(clear.bgra.as_chunks::<4>().0.contains(&bgra(on_fill)));
+    for y in clear.top..clear.top + clear.height as i32 {
+        for x in clear.left..clear.left + clear.width as i32 {
+            assert_eq!(pixel(&clear, x, y), pixel(&ink, x, y));
+        }
+    }
+    theme.high_contrast = true;
+    let half = render(&mut d, &theme)?;
+    assert_eq!(d.pixel(&half, sample), [64, 32, 8, 128]);
+    theme.reduce_transparency = true;
+    let opaque = render(&mut d, &theme)?;
+    assert_eq!(d.pixel(&opaque, sample), bgra(fill));
+
+    // 旧主题即使材质完全透明，宿主仍叠加原背景。
+    let legacy = render(
+        &mut d,
+        &Theme {
+            shader: theme.shader,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(d.pixel(&legacy, sample), bgra(decor));
+
+    // 后处理可改写整帧，仍能直接读取正文和装饰两张切片。
+    theme.shader = Some(shader());
+    theme.passes = [solid_shader()?].into();
+    let post = render(&mut d, &theme)?;
+    assert_eq!(d.pixel(&post, sample), [0, 0, 2, 255]);
+    if let Some(dir) = std::env::var_os("ISLAND_EXPORT_THEME_FRAMES") {
+        crate::export_frames(
+            dir.into(),
+            vec![
+                ("palette-legacy", legacy),
+                ("palette-fallback", failed),
+                ("palette-material", half),
+                ("palette-clear", clear),
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 #[test]

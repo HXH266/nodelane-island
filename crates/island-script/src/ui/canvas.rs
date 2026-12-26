@@ -1,5 +1,5 @@
 use super::{
-    options::{Finite, Options, axis, color, number, read_array},
+    options::{Finite, Options, axis, color_value, number, read_array},
     tree::leaf,
 };
 use island_core::view::{
@@ -89,11 +89,10 @@ fn width(opts: &Options, allow_zero: bool) -> Result<f32> {
 fn brush(opts: &Options) -> Result<CanvasBrush> {
     Ok(match opts.get("color")? {
         None => Color::TEXT_PRIMARY.into(),
-        Some(Value::String(s)) => color(&s.to_str()?)?.into(),
-        Some(Value::UserData(g)) => {
+        Some(Value::UserData(g)) if g.is::<Arc<CanvasGradient>>() => {
             CanvasBrush::Gradient(g.borrow::<Arc<CanvasGradient>>()?.clone())
         }
-        _ => return Err(Error::runtime("expected a color or canvas gradient")),
+        Some(value) => color_value(value)?.into(),
     })
 }
 
@@ -111,7 +110,7 @@ fn gradient(lua: &Lua, kind: GradientKind, stops: Table) -> Result<AnyUserData> 
             ));
         }
         previous = t as f32;
-        Ok((previous, color(&stop.raw_get::<String>(2)?)?))
+        Ok((previous, color_value(stop.raw_get(2)?)?))
     })?;
     lua.create_any_userdata(Arc::new(CanvasGradient {
         kind,

@@ -2,6 +2,7 @@ use super::support::{Fixture, Gate, next};
 use island_core::{
     activity::{ExpandedSize, HostCommand, InterruptionLevel},
     prefs::*,
+    theme::palette::Role,
     view::{Color, View, ViewKind},
 };
 use island_script::{
@@ -213,7 +214,13 @@ fn curated_page_preserves_all_controls_real_views_and_the_latest_actions() {
     assert_eq!(items[0].meter.as_ref().unwrap().markers, [75., 95.]);
     assert_eq!(items[0].quick_actions[0].label, "同步");
     assert_eq!(templates[0].id, "cli");
-    assert_eq!(preview.accent, Some(Color::rgb(0xff8800)));
+    assert_eq!(
+        preview.accent,
+        Some(Color {
+            role: Role::Fixed,
+            ..Color::rgb(0xff8800)
+        })
+    );
     assert_eq!(text(&preview.views.compact_trailing), "70%");
     assert_eq!(preview.views.expanded.size, ExpandedSize::L);
     assert!(matches!(
@@ -442,6 +449,7 @@ fn config_writer_receives_typed_intents_on_the_plugin_thread_and_hot_settings_re
         &f,
         r#"==Settings==
 low = { type="number", label="Low", default=10, min=0 }
+ink = { type="color", label="Ink", default='#123456' }
 accounts = { type="custom", label="Accounts", default=[] }
 exact = { type="number", label="Exact", default=9223372036854775807 }
 float = { type="number", label="Float", default=1.5 }
@@ -459,6 +467,7 @@ float = { type="number", label="Float", default=1.5 }
                 assert(ctx.session == s and merged.low == 10)
                 assert(c.set("low", value) == 20 and c.get("low") == 20 and merged.low == 20)
                 assert(not pcall(c.set, "low", -1) and c.get("low") == 20)
+                assert(not pcall(c.set, "ink", island.ui.color.positive) and c.get("ink") == '#123456')
                 local accounts = c.get("accounts")
                 assert(#accounts == 0)
                 accounts[1] = { name = "work", slot = "account.1", ids = { 1, 3 }, active = true }
@@ -469,6 +478,7 @@ float = { type="number", label="Float", default=1.5 }
                 c.set("float", 2)
                 local cycle = {}; cycle.self = cycle
                 assert(not pcall(c.set, "accounts", cycle))
+                assert(not pcall(c.set, "accounts", {{color=island.ui.color.positive}}))
                 assert(not pcall(c.set, "accounts", { [1] = "a", [3] = "b" }))
                 assert(not pcall(c.set, "accounts", { [1] = "a", name = "b" }))
                 assert(c.reset("low") == 10 and c.get("low") == 10)
@@ -682,6 +692,9 @@ fn preview_returns_real_activity_and_alert_slots_without_mounting_a_page_or_publ
                     return { view = { compact = { leading = ui.text("peek") }, expanded = { bottom = bottom } } }
                 end
                 if r.channel == "invalid" then return { view = { minimal = "fake" } } end
+                if r.channel == "invalid-accent" then
+                    return { accent = ui.text("bad"), view = { minimal = ui.text("valid") } }
+                end
                 if r.kind == "activity" then
                     assert(r.channel == "now" and r.level == nil)
                     return { accent = '#12345680', view = {
@@ -691,7 +704,9 @@ fn preview_returns_real_activity_and_alert_slots_without_mounting_a_page_or_publ
                     } }
                 end
                 assert(r.kind == "alert" and r.channel == "device")
-                return { view = { compact = { trailing = ui.text("connected") }, expanded = { center = ui.text(r.level) } } }
+                return { accent = ui.color.positive, view = {
+                    compact = { trailing = ui.text("connected") }, expanded = { center = ui.text(r.level) },
+                } }
             end,
         }
     "#,
@@ -720,6 +735,7 @@ fn preview_returns_real_activity_and_alert_slots_without_mounting_a_page_or_publ
         .unwrap();
         assert_eq!(text(&alert.views.compact_trailing), "connected");
         assert_eq!(text(&alert.views.expanded.center), expected);
+        assert_eq!(alert.accent, Some(Color::semantic(Role::Positive)));
     }
     assert_eq!(
         preview(activity("no-view")),
@@ -729,7 +745,7 @@ fn preview_returns_real_activity_and_alert_slots_without_mounting_a_page_or_publ
     let unavailable = Err(PreviewUnavailable::Failed(
         "无法获取插件预览，请查看诊断".into(),
     ));
-    for channel in ["bad", "empty", "invalid"] {
+    for channel in ["bad", "empty", "invalid", "invalid-accent"] {
         assert_eq!(preview(activity(channel)), unavailable);
     }
     assert!(preview(activity("reader")).is_ok());
@@ -746,12 +762,10 @@ fn preview_returns_real_activity_and_alert_slots_without_mounting_a_page_or_publ
     assert!(host.try_recv().is_none(), "预览失败不应打扰桌面");
     let info = &host.diagnostics().plugins[0];
     assert_eq!(info.health, PluginHealth::Running);
-    assert_eq!(info.recent_log.len(), 5);
-    for (entry, kind) in info
-        .recent_log
-        .iter()
-        .zip(["Activity", "Activity", "Activity", "Alert", "Alert"])
-    {
+    assert_eq!(info.recent_log.len(), 6);
+    for (entry, kind) in info.recent_log.iter().zip([
+        "Activity", "Activity", "Activity", "Activity", "Alert", "Alert",
+    ]) {
         assert_eq!(entry.level, island_script::LogLevel::Warning);
         assert!(entry.message.contains(kind) && entry.message.contains("预览失败"));
         assert!(!entry.message.contains("private-preview") && !entry.message.contains("traceback"));

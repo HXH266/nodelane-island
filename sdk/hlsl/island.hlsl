@@ -24,6 +24,13 @@ cbuffer Scene : register(b0) {
     float2 theme_size_px, theme_origin_px;
     float4 theme_motion[8], theme_velocity[8];
     float4 theme_taskbar_px[8];
+    float4 theme_base;
+    uint theme_light, theme_high_contrast, theme_reduce_transparency, theme_has_palette;
+    // 第 i 位表示 blobs[i] 属于 Alert，同时覆盖收起的 peek 和展开提醒。
+    uint alert_mask;
+    // 侧边 Compact 读数保留 expanded_mask 的材质位，但使用胶囊轮廓。
+    uint expanded_shape_mask;
+    uint2 scene_padding;
 };
 Texture2DArray<float4> content : register(t0);
 static const uint FOCUS_RING = 1, MENU = 2;
@@ -74,7 +81,7 @@ float3 contour(float2 p, Blob b, float edge) {
 }
 float3 contour(float2 p, Blob b, float edge, uint slot) {
 #ifdef ISLAND_SHAPE
-    bool expanded = (expanded_mask & (1u << slot)) != 0;
+    bool expanded = (expanded_shape_mask & (1u << slot)) != 0;
     uint first = expanded ? ISLAND_SHAPE : 0u;
     uint n = expanded ? ISLAND_EXPANDED_SHAPE : ISLAND_SHAPE;
     [branch] if (n != 0u) {
@@ -127,27 +134,26 @@ struct IslandSurface {
     float2 position, uv, size, normal;
     float distance_dip, mask, shadow;
     uint slot;
-    float4 background;
+    float4 background, base;
 };
 float4 material(IslandSurface s);
 #endif
 
 float4 pixel(float4 position : SV_Position) : SV_Target {
-    // These top-level visuals are outside the cluster silhouette mask.
+    float3 distances[8], strokes[8];
+    float opacities[8];
+    float3 paper = theme_has_palette ? theme_base.rgb : 0;
+    float4 result = 0;
+    // 焦点环和菜单独立于簇轮廓。共用返回值，避免 composite 调用 pixel 时 FXC 误报 X4000。
     if (raster_pass == FOCUS_RING) {
         Blob ring = blobs[0];
         float d = distance_px(contour(position.xy - ring.center, ring, 0));
         float alpha = coverage(abs(d) - focus_width * 0.5) * ring.opacity * ring.stroke.a;
-        return float4(ring.stroke.rgb, 1) * alpha;
-    }
-    if (raster_pass == MENU) {
+        result = float4(ring.stroke.rgb, 1) * alpha;
+    } else if (raster_pass == MENU) {
         // Composite the menu (including its text) at group opacity.
-        return content.Load(int4(position.xy, 0, 0)) * blobs[0].opacity;
-    }
-    float3 distances[8], strokes[8];
-    float opacities[8];
-    float4 result = 0;
-    [loop] for (uint group=0; group<groups; ++group) {
+        result = content.Load(int4(position.xy, 0, 0)) * blobs[0].opacity;
+    } else [loop] for (uint group=0; group<groups; ++group) {
         float nearest=1e20, opacity=0, base=0, shade=0;
         float3 stroke=0, field=0;
         float4 decor=0;
@@ -185,7 +191,8 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
             }
             shade = s + shade*(1-s);
             float t = saturate(0.5 + p.y / max(2*b.half_size.y,1e-4));
-            strokes[i] = b.stroke.rgb * lerp(b.stroke.a,b.bottom,t) * b.opacity;
+            // 描边按相对底色的差值参与液桥插值，避免浅色底叠加后超过预乘上限。
+            strokes[i] = (b.stroke.rgb - paper) * lerp(b.stroke.a,b.bottom,t) * b.opacity;
             // 贴合处不留亮线，侧边和朝向工作区的圆角仍保留内描边。
             strokes[i] *= 1 - saturate(edge * (b.half_size.x < b.half_size.y ? d.y : d.z));
             opacities[i] = b.opacity;
@@ -229,11 +236,14 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
         s.shadow = shade;
         s.slot = slot;
         s.background = decor*(1-occupied);
+        s.base = theme_base;
         float4 surface = material(s);
-        surface = s.background + surface*(1-s.background.a);
+        // 色板主题由材质独占背景合成，材质可完全透明；旧主题保留原叠放顺序。
+        if (!theme_has_palette) surface = s.background + surface*(1-s.background.a);
         float4 layer = ink*cover + surface*(1-ink_a);
 #else
-        float3 surface = stroke*rim + decor.rgb*(1-occupied);
+        // 未提供材质或 GPU 加载失败时，装饰背景不能盖住与正文配对的实色底面。
+        float3 surface = stroke*rim + (theme_has_palette ? paper*fill : decor.rgb*(1-occupied));
         float4 layer = float4(ink.rgb*cover + surface*(1-ink_a), ink_a + fill*(1-ink_a));
         layer.a += shade*(1-layer.a);
 #endif

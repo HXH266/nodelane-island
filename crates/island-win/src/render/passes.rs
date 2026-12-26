@@ -55,7 +55,10 @@ fn desc((width, height): (u32, u32)) -> D3D11_TEXTURE2D_DESC {
     }
 }
 
-fn upload(device: &ID3D11Device, src: &DecodedImage) -> Result<ID3D11ShaderResourceView> {
+pub(super) fn upload(
+    device: &ID3D11Device,
+    src: &DecodedImage,
+) -> Result<ID3D11ShaderResourceView> {
     let pitch = src.width.checked_mul(4).ok_or(E_INVALIDARG)?;
     if pitch == 0
         || src.height == 0

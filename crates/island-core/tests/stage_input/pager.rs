@@ -1,10 +1,11 @@
 use super::*;
 use island_core::{
+    activity::ExpandedSize,
     stage::NavigationKey,
-    theme::Theme,
+    theme::{ExpandedMetrics, Theme},
     view::{
         ContentTransition::{Instant, Numeric},
-        ViewKind,
+        Grid, MAX_GRID_ITEMS, ViewKind,
     },
 };
 
@@ -66,6 +67,271 @@ fn indicator(h: &Host) -> Option<f32> {
     result
 }
 
+fn print_queue(count: usize) -> ActivitySnapshot {
+    let mut a = snapshot("queue", 1);
+    let jobs = (1..=count)
+        .map(|i| {
+            let label = i.to_string();
+            View::button(View::text(&label, TextStyle::Label)).key(label.as_str())
+        })
+        .collect();
+    let mut pager = View::pager(jobs).key("jobs");
+    let ViewKind::Pager { grid, .. } = &mut pager.kind else {
+        unreachable!()
+    };
+    *grid = Some(Grid {
+        min_w: 100.,
+        min_h: 56.,
+        spacing: 8.,
+    });
+    let v = &mut a.views.expanded;
+    v.size = ExpandedSize::Xl;
+    v.header_height = Some(0.);
+    v.bottom = Some(pager);
+    a
+}
+
+fn queue_theme(width: f32, height: f32) -> Input {
+    let mut t = Theme::default();
+    t.layout.xl = ExpandedMetrics {
+        width: Some(width),
+        height: Some(height),
+        padding_x: Some(24.),
+        padding_y: Some(20.),
+        ..Default::default()
+    };
+    Input::Theme(Some(t.into()))
+}
+
+fn jobs(h: &Host) -> Vec<usize> {
+    let mut visible = Vec::new();
+    h.stage.draw_commands(|c| {
+        if c.interactive && matches!(c.paint, Paint::Button(_)) {
+            let hit = h.stage.hit_test(c.rect.midpoint()).unwrap();
+            assert_eq!(hit.button.unwrap(), (c.node.clone(), c.path.clone()));
+            visible.push(c.path.children[0]);
+        }
+    });
+    visible
+}
+
+fn assert_job(h: &mut Host, key: &str, children: &[usize]) {
+    let mut events = h.stage.drain_events();
+    let Some(StageEvent::Click {
+        owner, node, path, ..
+    }) = events.next()
+    else {
+        panic!("应激活指定任务")
+    };
+    assert_eq!(owner, Owner::Activity(id("queue")));
+    assert_eq!(node, NodeId::Stable(Identity::Key(key.into())));
+    assert_eq!(path.slot, Slot::Bottom);
+    assert_eq!(path.children.as_ref(), children);
+    assert!(events.next().is_none());
+}
+
+#[test]
+fn grid_reflows_one_snapshot_and_keeps_the_fifth_job_focused() {
+    for reduced in [false, true] {
+        for theme_first in [false, true] {
+            let mut h = Host::new(reduced);
+            if theme_first {
+                h.input(queue_theme(368., 160.));
+            }
+            h.upsert(print_queue(9));
+            if !theme_first {
+                h.input(queue_theme(368., 160.));
+            }
+            h.input(Input::OpenActivity(id("queue"), false));
+            h.ticks(180);
+            h.input(Input::BeginNavigation);
+            for _ in 0..4 {
+                h.input(Input::Key(NavigationKey::Tab));
+            }
+            assert_eq!(jobs(&h), [0, 1, 2, 3, 4, 5]);
+            for (width, page, visible) in [(268., 0.5, 4..8), (368., 0., 0..6)] {
+                h.input(queue_theme(width, 160.));
+                // 同一份快照在重排时就应确定焦点与目标页，无需等到动效结束再换页。
+                let focused = h.stage.focused_button().unwrap();
+                assert_eq!(focused.accessible_name.as_deref(), Some("5"));
+                assert_eq!(indicator(&h), Some(page));
+                h.input(Input::Key(NavigationKey::Enter));
+                assert_job(&mut h, "5", &[4]);
+                h.ticks(180);
+                near(h.blob(&CARD).contour.rect().width, width);
+                assert_eq!(jobs(&h), visible.collect::<Vec<_>>());
+                let point = h.stage.focus_ring().unwrap().contour.center;
+                h.input(Input::Key(NavigationKey::Enter));
+                assert_job(&mut h, "5", &[4]);
+                h.click(point);
+                assert_job(&mut h, "5", &[4]);
+            }
+            h.input(Input::Key(NavigationKey::PageDown));
+            h.ticks(180);
+            assert_eq!(jobs(&h), [6, 7, 8]);
+            assert_eq!(h.ticks(144), 0);
+            assert_eq!(h.stage.next_deadline(), None);
+        }
+    }
+}
+
+#[test]
+fn grid_focus_follows_a_nested_key_when_its_original_path_changes() {
+    let mut h = Host::new(true);
+    h.input(queue_theme(268., 160.));
+    let queue = |reorder| {
+        let mut a = print_queue(9);
+        let ViewKind::Pager { pages, .. } = &mut a.views.expanded.bottom.as_mut().unwrap().kind
+        else {
+            unreachable!()
+        };
+        for item in pages.iter_mut() {
+            *item = View::hstack(0., vec![item.clone()]);
+        }
+        if reorder {
+            pages.swap(0, 8);
+        }
+        a
+    };
+    h.upsert(queue(false));
+    h.input(Input::OpenActivity(id("queue"), false));
+    h.ticks(180);
+    h.input(Input::BeginNavigation);
+    h.upsert(queue(true));
+    h.ticks(180);
+    assert_eq!(jobs(&h), [8]);
+    assert_eq!(indicator(&h), Some(1.));
+    h.input(Input::Key(NavigationKey::Enter));
+    assert_job(&mut h, "1", &[8, 0]);
+
+    // 新代即使复用全部 Key，也不能把上一代的焦点页当作首显页。
+    let mut fresh = queue(true);
+    let pager = fresh.views.expanded.bottom.as_mut().unwrap();
+    let ViewKind::Pager { generation, .. } = &mut pager.kind else {
+        unreachable!()
+    };
+    *generation += 1;
+    h.upsert(fresh);
+    h.ticks(180);
+    assert_eq!(jobs(&h), [0, 1, 2, 3]);
+    h.input(Input::Key(NavigationKey::Enter));
+    assert_job(&mut h, "9", &[0, 0]);
+}
+
+#[test]
+fn grid_reflow_drops_stale_presses_drags_and_half_wheel_steps() {
+    let mut h = Host::new(false);
+    h.input(queue_theme(368., 160.));
+    h.upsert(print_queue(9));
+    h.input(Input::OpenActivity(id("queue"), false));
+    h.ticks(180);
+    let p = control_at(&h, 0);
+    h.input(left_down(p));
+    h.input(queue_theme(268., 160.));
+    assert!(!h.stage.pointer_captured());
+    h.input(Input::Up(p));
+    h.ticks(180);
+    let p = control_at(&h, 0);
+    let up = Point::new(p.x, p.y - 38.);
+    h.input(left_down(p));
+    h.input(Input::Move(up));
+    assert!(h.stage.capturing());
+    h.input(queue_theme(368., 160.));
+    assert!(!h.stage.pointer_captured());
+    h.input(Input::Up(up));
+    h.ticks(180);
+    let point = h.blob(&CARD).contour.center;
+    let half = Input::Wheel { point, delta: -60 };
+    h.input(half.clone());
+    h.input(queue_theme(268., 160.));
+    h.input(half.clone());
+    h.ticks(180);
+    assert_eq!(jobs(&h), [0, 1, 2, 3]);
+    h.input(half);
+    h.ticks(180);
+    assert_eq!(jobs(&h), [4, 5, 6, 7]);
+    // 没有键盘焦点时，原页首个仍在的任务 5 回到宽版第一页。
+    h.input(queue_theme(368., 160.));
+    h.ticks(180);
+    assert_eq!(jobs(&h), [0, 1, 2, 3, 4, 5]);
+    assert!(h.stage.drain_events().next().is_none());
+}
+
+fn control_at(h: &Host, index: usize) -> Point {
+    let mut center = None;
+    h.stage.draw_commands(|c| {
+        if c.interactive && matches!(c.paint, Paint::Button(_)) && c.path.children[0] == index {
+            center = Some(c.rect.midpoint());
+        }
+    });
+    center.unwrap()
+}
+
+#[test]
+fn grid_only_reserves_missing_page_margin_after_exceeding_one_page() {
+    let mut h = Host::new(true);
+    let mut theme = Theme::default();
+    theme.layout.xl = ExpandedMetrics {
+        width: Some(223.),
+        height: Some(160.),
+        padding_x: Some(6.),
+        padding_y: Some(20.),
+        ..Default::default()
+    };
+    h.input(Input::Theme(Some(theme.into())));
+    // 右侧已有 6 + 3，单页 208 恰好两列；第五项出现后补足到 18，只剩 199。
+    for (count, visible, right) in [(4, 4, 9.), (5, 2, 18.)] {
+        let mut a = print_queue(count);
+        let pager = a.views.expanded.bottom.as_mut().unwrap();
+        pager.common.padding.right = 3.;
+        let ViewKind::Pager { pages, .. } = &mut pager.kind else {
+            unreachable!()
+        };
+        pages.fill(View::slider(0.5, None));
+        h.upsert(a);
+        h.input(Input::OpenActivity(id("queue"), false));
+        h.ticks(180);
+        let card = h.blob(&CARD).contour.rect();
+        let mut tracks = Vec::new();
+        h.stage.draw_commands(|c| {
+            if matches!(c.paint, Paint::Slider(_)) && c.interactive {
+                let hit = h.stage.hit_test(c.rect.midpoint()).unwrap();
+                assert_eq!(hit.slider.unwrap(), (c.node.clone(), c.path.clone()));
+                tracks.push(c.rect);
+            }
+        });
+        assert_eq!(tracks.len(), visible);
+        near(tracks[0].x - card.x, 6.);
+        near(card.right() - tracks[1].right(), right);
+        assert_eq!(indicator(&h).is_some(), count > 4);
+    }
+}
+
+#[test]
+fn grid_all_32_jobs_remain_reachable_in_a_viewport_smaller_than_one_cell() {
+    let mut h = Host::new(true);
+    h.input(queue_theme(128., 90.));
+    h.upsert(print_queue(MAX_GRID_ITEMS));
+    h.input(Input::OpenActivity(id("queue"), false));
+    h.ticks(180);
+    h.input(Input::BeginNavigation);
+    for i in 0..MAX_GRID_ITEMS {
+        assert_eq!(jobs(&h), [i]);
+        near(indicator(&h).unwrap(), i as f32 / 31.);
+        h.input(Input::Key(NavigationKey::Enter));
+        assert_job(&mut h, &(i + 1).to_string(), &[i]);
+        h.input(Input::Key(NavigationKey::PageDown));
+        h.ticks(180);
+    }
+    assert_eq!(jobs(&h), [31]);
+    h.stage.draw_commands(|c| {
+        if let Paint::PageIndicator { count, .. } = c.paint {
+            assert_eq!(*count, 32);
+            near(c.rect.height, 58.);
+        }
+    });
+}
+
 fn control(h: &Host, key: &str) -> Point {
     let mut result = None;
     h.stage.draw_commands(|c| {
@@ -110,6 +376,20 @@ fn compact_center(h: &Host, slot: Slot) -> Point {
         }
     });
     point.unwrap()
+}
+
+#[test]
+fn a_stack_surface_does_not_turn_its_key_into_a_page_route() {
+    let mut a = mapped_pages(&["first", "second", "third"]);
+    let mut group = View::hstack(0., vec![View::symbol("Clock")]).key("dial");
+    group.common.surface = island_core::theme::palette::SurfaceId::Neutral;
+    a.views.compact_leading = Some(group);
+    let mut h = Host::new(true);
+    h.upsert(a);
+    h.ticks(180);
+    h.click(compact_center(&h, Slot::CompactLeading));
+    h.ticks(180);
+    control(&h, "first");
 }
 
 #[test]

@@ -1,8 +1,15 @@
 //! 按需渲染静止的 Island，返回原生预乘 BGRA 像素。
-use super::{Constants, Layers, Pipeline, Pixels, Stage, TextLayouts, created, device_loss};
-use island_core::{
-    activity::InterruptionLevel, prefs::PreviewResponse, stage::preview, view::Rect,
+use super::{
+    Constants, Layers, Pipeline, Pixels, Stage, TextLayouts, created, device_loss, passes,
 };
+use island_core::{
+    activity::InterruptionLevel,
+    prefs::PreviewResponse,
+    stage::preview,
+    theme::Theme,
+    view::{DecodedImage, Rect},
+};
+use std::sync::Arc;
 use windows::{
     Win32::{
         Foundation::{E_INVALIDARG, E_UNEXPECTED},
@@ -14,6 +21,8 @@ use windows::{
 pub struct PreviewRenderer {
     layouts: TextLayouts,
     pipeline: Option<Pipeline>,
+    theme: Option<Arc<Theme>>,
+    desktop: Option<Arc<DecodedImage>>,
 }
 
 impl PreviewRenderer {
@@ -21,6 +30,17 @@ impl PreviewRenderer {
         Ok(Self {
             layouts: TextLayouts::new()?,
             pipeline: None,
+            theme: None,
+            desktop: None,
+        })
+    }
+
+    /// 只使用调用方提供的模拟底图。预览绝不启动桌面复制，也不读取其他窗口。
+    pub fn with_theme(theme: Arc<Theme>, desktop: Option<Arc<DecodedImage>>) -> Result<Self> {
+        Ok(Self {
+            desktop: desktop.filter(|_| theme.backdrop),
+            theme: Some(theme),
+            ..Self::new()?
         })
     }
 
@@ -36,7 +56,13 @@ impl PreviewRenderer {
             return Err(E_INVALIDARG.into());
         }
         self.layouts.next_frame();
-        let stage = preview::settled(response, presentation, level, self.layouts.clone());
+        let stage = preview::settled_with_theme(
+            response,
+            presentation,
+            level,
+            self.layouts.clone(),
+            self.theme.clone(),
+        );
         self.layouts.check()?;
         let stage = stage.ok_or(E_UNEXPECTED)?;
         match self.render(&stage, scale, max_height) {
@@ -74,12 +100,20 @@ impl PreviewRenderer {
             ((bounds.right() * scale).ceil() - origin.0) as u32,
             (bounds.height * scale).round() as u32,
         );
-        let constants = Constants::from_cluster(frame, cluster, scale, origin, stage);
+        let mut constants = Constants::from_cluster(frame, cluster, scale, origin, stage);
         // 只交还成功完成读回的设备。发生设备丢失时，重试会从同一份静止帧重建。
         let mut gpu = match self.pipeline.take() {
             Some(gpu) => gpu,
-            None => Pipeline::new(self.layouts.clone(), scale)?,
+            None => {
+                let mut pipeline = Pipeline::new(self.layouts.clone(), scale)?;
+                pipeline.set_theme(stage.theme())?;
+                pipeline.upload_uniforms()?;
+                pipeline
+            }
         };
+        constants.theme.size = [size.0 as f32, size.1 as f32];
+        constants.theme.origin = origin.into();
+        constants.theme.revision = gpu.uniform_revision;
         gpu.painter.prune_caches();
         // SAFETY: 当前上下文尚未开始绘制，内容层与 SDF 使用相同的物理像素密度。
         unsafe { gpu.painter.dc.SetDpi(96. * scale, 96. * scale) };
@@ -92,6 +126,16 @@ impl PreviewRenderer {
             &layers,
             None,
         )?;
+        let mut targets = passes::Targets::default();
+        let program = gpu.program(constants.pass);
+        if let Some(p) = program {
+            p.prepare(&gpu, &mut targets, size, constants.pass)?;
+        }
+        let desktop = self
+            .desktop
+            .as_deref()
+            .map(|image| passes::upload(&gpu.device, image))
+            .transpose()?;
         // SAFETY: 内容层已结束绘制，复用不再作为模糊输入的临时位图作为合成目标。
         // 读回前解绑，避免立即上下文继续持有本次预览的纹理。
         let texture: ID3D11Texture2D = unsafe {
@@ -101,7 +145,15 @@ impl PreviewRenderer {
                 .cast::<ID3D11Texture2D>()?;
             let output =
                 created(|out| gpu.device.CreateRenderTargetView(&texture, None, Some(out)))?;
-            gpu.composite(size, &output, Some(&layers), &constants, None);
+            gpu.context.PSSetShaderResources(3, Some(&[desktop]));
+            gpu.composite(
+                size,
+                &output,
+                Some(&layers),
+                &constants,
+                program.map(|p| (p, &targets)),
+            );
+            gpu.context.PSSetShaderResources(3, Some(&[None]));
             gpu.context.OMSetRenderTargets(None, None);
             texture
         };

@@ -12,6 +12,7 @@ use island_core::{
         *,
     },
     stage::{HidePolicy, WindowMode},
+    theme::palette::{Role, SurfaceId, Usage},
     view::*,
 };
 use std::sync::Arc;
@@ -694,7 +695,34 @@ record!(
 );
 record!(Size, width, height);
 record!(Rect, x, y, width, height);
-record!(Color, r, g, b, a);
+variants!(
+    Role,
+    Raw,
+    Adaptive,
+    Fixed,
+    Primary,
+    Secondary,
+    Tertiary,
+    Disabled,
+    Icon,
+    Divider,
+    Focus,
+    Accent,
+    Positive,
+    Warning,
+    Destructive
+);
+variants!(Usage, Auto, Text, Icon, Series, Fill, Stroke, Decoration);
+variants!(
+    SurfaceId,
+    Root,
+    Neutral,
+    Accent,
+    Positive,
+    Warning,
+    Destructive
+);
+record!(Color, r, g, b, a, role, usage, surface);
 record!(Insets, left, top, right, bottom);
 variants!(Width, Intrinsic, Fit, Fixed(v), Fill);
 record!(Frame, width, height, min, max);
@@ -705,9 +733,13 @@ record!(
     frame,
     layout_priority,
     shrink,
-    opacity
+    opacity,
+    tint,
+    surface,
+    template
 );
 record!(View, common, kind);
+record!(Grid, min_w, min_h, spacing);
 variants!(
     ViewKind,
     HStack(v),
@@ -715,6 +747,7 @@ variants!(
     ZStack(v),
     Pager {
         pages,
+        grid,
         open_from,
         generation,
         notify,
@@ -790,6 +823,8 @@ record!(
 record!(
     Button,
     accent,
+    plain,
+    bounds,
     disabled,
     loading,
     selected,
@@ -797,6 +832,34 @@ record!(
     hold
 );
 record!(ButtonHold, long_press, repeat_ms);
+
+#[test]
+fn preview_button_coverage_round_trips_independently_of_plain() -> std::io::Result<()> {
+    for (plain, bounds) in [(false, false), (true, false), (false, true), (true, true)] {
+        let button = Button {
+            plain,
+            bounds,
+            selected: true,
+            accessible_name: Some("选择图层".into()),
+            hold: Some(ButtonHold {
+                long_press: true,
+                repeat_ms: None,
+            }),
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        Output::default().send(&mut bytes, &button, super::MAX_SNAPSHOT, false)?;
+        let decoded: Button = super::read(
+            &mut bytes.as_slice(),
+            super::MAX_SNAPSHOT,
+            &[],
+            &mut Vec::new(),
+        )?;
+        assert_eq!(decoded, button);
+    }
+    Ok(())
+}
+
 variants!(Align, Start, Center, End);
 record!(Stack, spacing, align, children);
 variants!(ContentTransition, Numeric, Fade, Instant);

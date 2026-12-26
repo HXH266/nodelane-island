@@ -1,13 +1,24 @@
 use super::*;
 use island_core::{
-    theme::{Theme, controls::States},
+    layout::ViewPath,
+    scene::BlobId,
+    theme::controls::{ButtonAppearance, States},
     view::Canvas,
 };
+
+struct ButtonEdge {
+    blob: BlobId,
+    owner: Owner,
+    path: ViewPath,
+    region: Region,
+    strokes: [(f32, D2D1_COLOR_F); 3],
+}
 
 #[derive(Default)]
 pub(super) struct Cache {
     theme: Weak<Theme>,
     brushes: HashMap<usize, ID2D1ImageBrush>,
+    edges: Vec<ButtonEdge>,
 }
 
 impl Cache {
@@ -19,6 +30,131 @@ impl Cache {
 }
 
 impl Painter {
+    pub(super) fn button_edge(
+        &mut self,
+        c: &DrawCommand<'_>,
+        region: Region,
+        bounds: bool,
+        style: &ButtonAppearance,
+    ) {
+        let r = region.rect;
+        let width = (style.border_width.unwrap_or(1.5) * c.scale).min(r.width.min(r.height) * 0.5);
+        // 显式边线独立响应选中动画，关闭选中描边不应把它一起关掉。
+        let selected = if width > 0. || bounds && style.edge.is_some() {
+            c.button_state.max(0.)
+        } else {
+            0.
+        };
+        let feedback = if bounds {
+            c.button_feedback * (1. + c.button_state.min(0.))
+        } else {
+            0.
+        };
+        if selected == 0. && feedback == 0. {
+            return;
+        }
+        let tint = style.border.map_or_else(
+            || {
+                self.layouts
+                    .tint(Color::on_surface(c.accent.surface), Usage::Text)
+            },
+            |tint| self.layouts.control(tint),
+        );
+        let alpha = if style.border.is_some() { 1. } else { 0.8 };
+        let border = color(tint, c.opacity * selected * alpha);
+        if !bounds {
+            // SAFETY: 普通按钮仍在内容之前绘制选中内描边，画刷属于当前设备。
+            unsafe {
+                self.dc.DrawRoundedRectangle(
+                    &rounded(r.outset(-width * 0.5), (c.radius - width * 0.5).max(0.)),
+                    self.brush(border),
+                    width,
+                    None,
+                );
+            }
+            return;
+        }
+        let (outer, inner) = match style.edge {
+            // 显式透明也跳过旧主题换色，避免被映射回不透明色。
+            Some(edge) if edge.a == 0 => Default::default(),
+            Some(edge) => {
+                // 反馈弹簧在悬停时为 1，按下时为 2；按下或选中取完整主题色。
+                let strength = selected.max(feedback * 0.5);
+                (
+                    color(self.layouts.control(edge), c.opacity * strength),
+                    D2D1_COLOR_F::default(),
+                )
+            }
+            // 满幅子图可能盖住底色或与描边同色，缺省时保留明暗双线。
+            None => (
+                color(Color::TEXT_PRIMARY, (border.a + c.opacity * feedback) * 0.3),
+                color(
+                    Color::ISLAND_BG,
+                    border.a * 0.5 + c.opacity * feedback * 0.2,
+                ),
+            ),
+        };
+        let line = c.scale * selected.max(feedback).min(1.);
+        let strokes = [(width * selected, border), (line, outer), (line, inner)];
+        if !strokes.iter().any(|(width, ink)| *width > 0. && ink.a > 0.) {
+            return;
+        }
+        self.control_cache.edges.push(ButtonEdge {
+            blob: *c.blob,
+            owner: c.owner.clone(),
+            path: c.path.clone(),
+            region,
+            strokes,
+        });
+    }
+
+    pub(in crate::render) fn finish_buttons(
+        &mut self,
+        next: Option<&DrawCommand<'_>>,
+        layers: &Layers,
+        index: usize,
+    ) -> Result<()> {
+        // 图元按树序到达。先结束当前子树再画兄弟节点，避免选中描边穿过上层遮挡。
+        while let Some(edge) = self.control_cache.edges.last() {
+            if next.is_some_and(|c| {
+                c.blob == &edge.blob
+                    && c.owner == &edge.owner
+                    && c.path.slot == edge.path.slot
+                    && c.path.children.len() > edge.path.children.len()
+                    && c.path.children.starts_with(&edge.path.children)
+            }) {
+                break;
+            }
+            let edge = self.control_cache.edges.pop().expect("栈顶按钮仍在");
+            self.clipped(edge.region, layers, index, |p| {
+                let mut r = edge.region.rect;
+                // SAFETY: 延迟描边复用当前内容层，先撤掉最后一个子项的局部变换。
+                unsafe {
+                    p.dc.SetTransform(&Matrix3x2::identity());
+                    for (width, ink) in edge.strokes {
+                        // 整框描边在内容之上，极大的主题线宽也须为正文保留空间。
+                        let width = width.min(r.width.min(r.height) * 0.25);
+                        if width > 0. && ink.a > 0. {
+                            p.dc.DrawRectangle(
+                                &rect(r.outset(-width * 0.5)),
+                                p.brush(ink),
+                                width,
+                                None,
+                            );
+                            r = r.outset(-width);
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::render) fn discard_button_edges(&mut self) {
+        self.control_cache.edges.clear();
+    }
+
     fn record(&mut self, canvas: &Canvas, c: &DrawCommand<'_>) -> Result<ID2D1ImageBrush> {
         let bounds = Rect::new(0., 0., canvas.width, canvas.height);
         // 单独录制一次，避免把当前页的裁剪、淡入透明度和变换录进其他控件共用的画刷。
@@ -108,7 +244,7 @@ impl Painter {
                 }
                 _ => {
                     let color = match surface {
-                        Some(Surface::Color(color)) => *color,
+                        Some(Surface::Color(color)) => self.layouts.control(*color),
                         _ => fallback,
                     };
                     self.dc
@@ -127,6 +263,19 @@ impl Painter {
         states: &States,
         opacity: f32,
     ) -> Result<()> {
+        // plain 和分段选项没有常态按钮底，主题未指定反馈时仍保留内置悬停、按下层。
+        if states.hover.is_none() && states.pressed.is_none() {
+            if c.button_feedback > 0.
+                && (matches!(c.paint, Paint::Choice(_))
+                    || matches!(c.paint, Paint::Button(b) if b.plain))
+            {
+                let tint = self
+                    .layouts
+                    .tint(Color::on_surface(c.accent.surface), Usage::Text);
+                self.part(c, r, radius, None, tint, 0.06 * c.button_feedback * opacity)?;
+            }
+            return Ok(());
+        }
         // 两层按同一反馈弹簧依次叠入，快速移出或反向时无需再记录画布。
         for (surface, t) in [
             (&states.hover, c.button_feedback.min(1.)),

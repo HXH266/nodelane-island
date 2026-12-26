@@ -16,6 +16,7 @@ use island_core::{
     Stage, TextMeasurer,
     layout::Paint,
     scene::{Anchor, BlobId, Cluster, Frame, MAX_CLUSTER_BLOBS},
+    theme::palette::Role,
     view::{Color, Rect},
 };
 use navigation::{MenuCache, Overlay};
@@ -528,16 +529,21 @@ impl Renderer {
                 {
                     layers.scratch.take();
                 }
-                let same = s
-                    .members
-                    .iter()
-                    .eq(c.blobs().iter().map(|&j| &frame.blobs[j].id));
+                let mut same = s.members.len() == c.blobs().len();
+                let mut revisions = [0; MAX_CLUSTER_BLOBS];
+                for (slot, &j) in c.blobs().iter().enumerate() {
+                    let blob = &frame.blobs[j];
+                    same &= s.members.get(slot) == Some(&blob.id);
+                    revisions[slot] = blob.content_revision;
+                }
+                // 两次提交之间可能推进多帧。静止锚点的文字避让也要核对上次实际绘制的版本。
+                let same_content = same && s.revisions == revisions;
                 let overlay =
                     stats.zip(overlay_blob.and_then(|j| c.blobs().binary_search(&j).ok()));
                 let overlay_changed = s.has_overlay != overlay.is_some();
                 let projection = project(c.bounds.midpoint().x);
                 let scale = projection.scale;
-                if same
+                if same_content
                     && s.projection == projection
                     && !overlay_changed
                     && s.last.is_some()
@@ -596,13 +602,16 @@ impl Renderer {
                 let mut constants = Constants::from_cluster(frame, c, scale, raster, stage);
                 if self.pipeline.custom.is_some() {
                     constants.theme.finish(s, self.pipeline.uniform_revision);
+                } else if constants.layers > constants.groups
+                    && stage.theme().is_some_and(|t| t.palette.is_some())
+                {
+                    // 主题带有字节码，但本设备加载失败；与纯色板一样跳过装饰切片。
+                    constants.layers = constants.groups;
+                    for blob in &mut constants.blobs {
+                        blob.background = 0;
+                    }
                 }
-                let mut revisions = [0; MAX_CLUSTER_BLOBS];
-                for (slot, &j) in c.blobs().iter().enumerate() {
-                    revisions[slot] = frame.blobs[j].content_revision;
-                }
-                let reuse = same
-                    && s.revisions == revisions
+                let reuse = same_content
                     && overlay.is_none()
                     && !overlay_changed
                     && s.last
@@ -782,7 +791,7 @@ impl Painter {
                         let blob = &stage.frame().blobs[j];
                         let id = &blob.id;
                         stage.segment_surfaces(id, |rect, alpha| {
-                            self.segment(rect, Color::TEXT_PRIMARY, alpha, origin)
+                            self.segment(rect, Color::semantic(Role::Primary), alpha, origin)
                         });
                         if let Some(theme) = stage.theme()
                             && let Some(color) = theme.divider
@@ -826,6 +835,10 @@ impl Painter {
                 {
                     return;
                 }
+                result = self.finish_buttons(Some(&cmd), layers, target);
+                if result.is_err() {
+                    return;
+                }
                 let slot = c
                     .blobs()
                     .iter()
@@ -833,7 +846,10 @@ impl Painter {
                     .expect("绘制命令属于当前簇");
                 let b = &constants.blobs[slot];
                 let layer = if cmd.path.slot.is_background() {
-                    debug_assert_ne!(b.background, 0);
+                    // 纯色板省略背景切片，不能把装饰误画到第 0 层正文。
+                    if b.background == 0 {
+                        return;
+                    }
                     b.background
                 } else {
                     b.group
@@ -844,6 +860,12 @@ impl Painter {
                 }
                 result = self.command(cmd, origin, layers, target);
             });
+            if result.is_ok() {
+                result = self.finish_buttons(None, layers, target);
+            }
+            if result.is_err() {
+                self.discard_button_edges();
+            }
             if result.is_ok()
                 && let Some(editor) = &self.editor
                 && let Some(slot) = c

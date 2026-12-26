@@ -18,16 +18,35 @@ pub struct States {
 
 #[derive(Clone, Debug, Default)]
 pub struct ButtonStyle {
-    pub states: States,
     pub height: Option<f32>,
     pub radius: Option<f32>,
+    pub normal: ButtonAppearance,
+    /// 主题快照已补齐继承项；整框只换外观，不另设布局度量。
+    pub bounds: Option<Box<ButtonAppearance>>,
+}
+
+impl ButtonStyle {
+    pub fn appearance(&self, bounds: bool) -> &ButtonAppearance {
+        if bounds && let Some(style) = &self.bounds {
+            return style;
+        }
+        &self.normal
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ButtonAppearance {
+    pub states: States,
     pub selected: Option<Surface>,
     pub disabled: Option<Surface>,
     pub loading: Option<Surface>,
     pub foreground: Option<Color>,
+    pub selected_foreground: Option<Color>,
     pub disabled_foreground: Option<Color>,
     pub border: Option<Color>,
     pub border_width: Option<f32>,
+    /// 仅整框按钮使用。缺省补明暗双线，显式透明关闭额外边线。
+    pub edge: Option<Color>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -39,6 +58,7 @@ pub struct SegmentedStyle {
     pub fill: Option<Surface>,
     pub disabled: Option<Surface>,
     pub foreground: Option<Color>,
+    pub selected_foreground: Option<Color>,
     pub disabled_foreground: Option<Color>,
 }
 

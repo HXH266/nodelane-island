@@ -568,6 +568,42 @@ mod tests {
     }
 
     #[test]
+    fn preview_pager_keeps_manual_pages_and_unpaginated_grid_items() -> io::Result<()> {
+        use island_core::{
+            prefs::PreviewResponse,
+            view::{Grid, MAX_GRID_ITEMS, TextStyle, View, ViewKind},
+        };
+
+        let grid = Grid {
+            min_w: 100.,
+            min_h: 56.,
+            spacing: 8.5,
+        };
+        for (grid, count) in [(None, 2), (Some(grid), MAX_GRID_ITEMS)] {
+            let mut preview = PreviewResponse {
+                views: Default::default(),
+                accent: None,
+            };
+            // 偏好进程按自己的内框重排，管道必须传完所有子项，不能按手排页数截断。
+            preview.views.expanded.bottom = Some(View::new(ViewKind::Pager {
+                pages: (1..=count)
+                    .map(|i| View::text(&i.to_string(), TextStyle::Label))
+                    .collect(),
+                grid,
+                initial_page: u8::from(grid.is_none()),
+                open_from: Default::default(),
+                notify: grid.is_none(),
+                generation: 42,
+            }));
+            let mut bytes = Vec::new();
+            Output::default().send(&mut bytes, &preview, MAX_SNAPSHOT, false)?;
+            let got: PreviewResponse = read(&mut bytes.as_slice(), MAX_SNAPSHOT, &[], &mut vec![])?;
+            assert_eq!(got, preview);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn preview_clock_bindings_share_one_sample_and_arrive_frozen() {
         use island_core::clock::{Clock, ProgressBinding};
         let clock = Clock::new(Duration::ZERO, 0., 2.).unwrap();
@@ -756,6 +792,7 @@ mod tests {
         use island_core::{
             activity::ChannelId,
             prefs::{PrefsNode, PreviewResponse, Subpage},
+            theme::palette::{Role, SurfaceId, Usage},
             view::{
                 CanvasBrush, CanvasGradient, CanvasOp, Color, GradientKind, Rect, TextStyle, View,
                 ViewKind,
@@ -782,12 +819,20 @@ mod tests {
             rect: Rect::new(0., 0., 48., 26.),
             ops: [tile].into(),
         };
-        let body = View::new(ViewKind::ScrollText {
+        let mut body = View::new(ViewKind::ScrollText {
             content: "预览🙂\r\n\n".repeat(300).into(),
             style: TextStyle::Caption,
-            color: Some(Color::rgba(0x12345678)),
+            color: Some(Color {
+                role: Role::Adaptive,
+                usage: Usage::Text,
+                ..Color::rgba(0x12345678)
+            }),
             generation: 42,
         });
+        // 预览跨进程传的是未解析的 View；同色值的引用不能在传输时丢掉用途。
+        body = View::hstack(0., vec![body]);
+        body.common.surface = SurfaceId::Warning;
+        body.common.tint = Some(Color::semantic(Role::Accent));
         preview.views.expanded.background = Some(View::canvas(48., 26., [tile]).key("reader"));
         preview.views.expanded.bottom = Some(body.key("reader"));
         let previews =

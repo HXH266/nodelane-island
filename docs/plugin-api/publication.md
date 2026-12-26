@@ -28,13 +28,13 @@ act:set { pct = 19 }
 - `id` 在插件内唯一，默认 `main`，不能使用保留前缀 `\0island/transient/`（`\0` 是 NUL）。`channel` 默认 `default`。`priority` 默认为 50，限制到 0–100，用户可覆盖。超过精简触发长度时，宿主优先将低优先级 Activity 收窄为 Minimal。未提供 `minimal` 时跳过密度精简，空间不足时仍可折叠。
 - 宿主自动提供「展开或收起」[快捷命令](commands.md)。同一活动保持稳定的 `id`，以便结束再发布、换布局或重载后沿用用户绑定。
 - [侧边竖排](views/index.md#侧边竖排)使用 `compact.vertical`，无可见内容时依次回退到 `minimal` 和插件图标。鼠标在精简单元上停稳后向内显示横向 Compact，报告 `compact`；开启「鼠标停留时展开」后直接进入 Expanded。插件仍只处理三种呈现。
-- 三种发布均可用 `accent` 指定强调色，如 `"#0A84FF"`。
+- 三种发布和预览均可用 `accent` 指定强调色，如 `"#0A84FF"`。宿主 0.4.15 起也可传[颜色引用](views/index.md#颜色与局部底面)，例如 `accent = ui.color.adaptive(cover:accent())`，或用栈的 `tint` 只改变局部强调色。
 - `@min_host 0.4.13` 起，Activity 可用 `expanded.size = { tier = "l", w = 560, h = 320 }` [自定义展开体尺寸](views/index.md#自定义展开体尺寸)。
 - 读 `act.state` 获取当前状态。`act:set(patch)` 浅合并后重新求值 `view`；`act:finish()` 结束 Activity。
 - 在内容或活跃状态变化时更新。`view` 在插件线程根据状态构建[不可变快照](views/index.md)，不做阻塞操作。
 - `active` 是 Activity 的 `view(state)` 返回表中的可选布尔值，每次省略均为 `false`。宿主不读取 `state` 中的同名字段。类型错误时更新失败，保留原状态、快照和动作。
 - `on_demand` 下，`active = true` 自动参与 Dock 排序，不会自动展开，也不随临时单元归还。转为 `false` 后恢复按需唤出；若用户正展开该项，先保留为临时单元，按[原规则归还](../design/visual-and-motion.md#31-dock-按需唤出与更多)。`always`、`off`、Hidden 和已脱离的位置仍优先。
-- `island.on("presentation", function(id, p) ... end)` 在呈现改变时收到 `compact`、`minimal`、`expanded` 或 `nil`（不可见）。不同胶囊内的 Activity 可同时为 `expanded`，请按 `id` 记录。各胶囊的[更多](../design/visual-and-motion.md#31-dock-按需唤出与更多)中可见的行也会收到 `compact`。热重载接管时新代会收到当前呈现。
+- `island.on("presentation", function(id, p) ... end)` 在呈现改变时收到 `compact`、`minimal`、`expanded` 或 `nil`（不可见）。同一批输入中收起又重开，最终呈现未变时，可能收不到中间的 `compact`。该事件不能证明某一版内容已绘制到屏幕。不同胶囊内的 Activity 可同时为 `expanded`，请按 `id` 记录。各胶囊的[更多](../design/visual-and-motion.md#31-dock-按需唤出与更多)中可见的行也会收到 `compact`。热重载接管时新代会收到当前呈现。
 
 ### 展开已有活动
 
@@ -111,7 +111,9 @@ a:update { view = warning(10) }
 
 ### 响铃时机
 
-声音由 [Alert 渠道](header.md#提醒声音)决定。宿主在提醒首次可见时开始播放，默认只响一次。排队、过期或被抑制的提醒不响；更新内容和换组不会重新开始播放。强提醒获准全屏穿透时仍遵循声音设置。
+声音由 [Alert 渠道](header.md#提醒声音)决定。每条提醒只在首显时请求响铃，默认只响一次。排队、过期或被抑制的提醒不响；更新内容、换组或抢占后恢复均不重复触发。强提醒获准全屏穿透时仍遵循声音设置。
+
+首显以成功提交的桌面帧为准，只计本条提醒已就绪且可见的图元。使用[异形轮廓](theme-shape.md)时，宿主按所属胶囊或展开体的实际轮廓与裁剪后的图元范围求交。含空格的普通单行文字会复核非空白字格；缺少精确字格或图元复杂时按范围判断，不逐像素检查。偏好卡预览不计首显，完全被裁掉的提醒仍按原规则超时。
 
 渠道声明 `loop = true` 时，宿主循环播放同一段声音，不延长提醒的停留时间。提醒结束、撤回、被抢占、切换渠道或插件卸载时停播；暂停、熄屏或静音也会停止循环。恢复时不补播。偏好卡内预览静音，「试发」走真实仲裁，「试听」只播放一次。
 
@@ -183,7 +185,7 @@ anchor = { pivot_x = 0 }                 -- 左沿固定在工作区中线，向
 
 其他锚点按工作区边距、锚点及净距扣除空间。指针或外部矩形上下均放不下胶囊时才允许覆盖锚点。`"fit"` 下，滑块、进度条等弹性布局使用可用宽度，可用 `max_w` 限制。
 
-`size` 控制外形，View 的 `frame` 控制其在内部的排版。[分页器或短列表](views/navigation.md)和[滚动正文](views/content.md#滚动正文)可直接作为根；分页器与滚动正文互斥。滚动正文会自动避开圆角，已有内边距计入避让距离。试验版还允许在单根布局中放一个[单行编辑框](views/content.md#临时岛单行输入试验)。
+`size` 控制外形，View 的 `frame` 控制其在内部的排版。[手排分页器或短列表](views/navigation.md)和[滚动正文](views/content.md#滚动正文)可直接作为根；分页器与滚动正文互斥。[网格分页](views/navigation.md#网格分页)仅限 M / L / XL 分栏的 `expanded.bottom`。滚动正文会自动避开圆角，已有内边距计入避让距离。试验版还允许在单根布局中放一个[单行编辑框](views/content.md#临时岛单行输入试验)。
 
 ### 更新与关闭
 

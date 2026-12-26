@@ -229,6 +229,8 @@ pub struct SceneBlob {
     pub id: BlobId,
     pub owner: Option<Owner>,
     pub contour: Contour,
+    /// 按呈现选择展开轮廓。即使回退到圆角也保留选形，供设备恢复首帧使用。
+    pub uses_expanded_shape: bool,
     /// 自定义外形沿用实时布局框，液桥宽度和吸附阈值仍由原轮廓驱动。
     pub shape: Option<Polygon>,
     /// 仅锚点本体可在这段实测空隙内接收工作区外的输入。
@@ -239,7 +241,7 @@ pub struct SceneBlob {
     pub opacity: f32,
     pub shadows: Shadows,
     pub stroke: Color,
-    /// Top/bottom opacity of the inset stroke.
+    /// 内描边的上下强度，合成时再乘解析后的颜色透明度。
     pub stroke_alpha: (f32, f32),
     pub interactive: bool,
     /// Changes when local View content needs repainting, independent of Blob translation.
@@ -308,6 +310,7 @@ pub(crate) struct Body {
     pub bridge_motion: BridgeMotion,
     pub drop_target: bool,
     pub in_expansion: bool,
+    pub uses_expanded_shape: bool,
     pub dirty: bool,
     pub content_revision: u64,
     pub bridge: Bridge,
@@ -360,6 +363,7 @@ impl Body {
             bridge_motion: BridgeMotion::Resting,
             drop_target: false,
             in_expansion: false,
+            uses_expanded_shape: false,
             dirty: true,
             content_revision: 0,
             bridge: Bridge::default(),
@@ -495,8 +499,7 @@ impl Body {
         }
         let hover = self.outline.value.clamp(0., 1.);
         let (stroke, stroke_alpha) = if let Some(accent) = self.stroke {
-            let alpha = f32::from(accent.a) / 255.;
-            (accent, (0.60 * alpha, 0.30 * alpha))
+            (accent, (0.60, 0.30))
         } else {
             (
                 Color::TEXT_PRIMARY,
@@ -508,6 +511,7 @@ impl Body {
             id: self.id,
             owner: self.owner.clone(),
             contour,
+            uses_expanded_shape: self.uses_expanded_shape,
             shape: None,
             taskbar_slot: self.taskbar_slot,
             raster_x: contour.center.x,

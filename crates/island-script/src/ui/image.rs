@@ -158,7 +158,8 @@ pub(crate) fn theme_textures(dir: &Path, rows: Table) -> Result<Vec<Arc<DecodedI
 impl UserData for ImageSource {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("accent", |_, this, opts: Options| {
-            let background = opts.color("background")?.unwrap_or(Color::ISLAND_BG);
+            // 取色发生在插件线程，没有可用于解析引用的主题或底面。
+            let background = opts.raw_color("background")?.unwrap_or(Color::ISLAND_BG);
             let contrast = opts
                 .get("contrast")?
                 .map(super::options::number)
@@ -213,7 +214,10 @@ fn dominant(image: &DecodedImage) -> Option<Color> {
             let [r, g, b] = [r, g, b].map(|v| ((v * 255 + a / 2) / a) as u8);
             // 灰阶图没有可靠色相；兼顾颜色覆盖面积和鲜艳度，避免一粒噪点主导色板。
             let chroma = r.max(g).max(b) - r.min(g).min(b);
-            (chroma >= 16).then_some((a * u32::from(chroma), Color { r, g, b, a: 255 }))
+            (chroma >= 16).then_some((
+                a * u32::from(chroma),
+                Color::rgba(u32::from_be_bytes([r, g, b, 255])),
+            ))
         })
         .max_by_key(|(score, _)| *score)
         .map(|(_, c)| c)
@@ -241,7 +245,7 @@ fn contrasting(c: Color, background: Color, contrast: f32) -> Option<Color> {
     let mix = |t: u32| {
         let [r, g, b] =
             [c.r, c.g, c.b].map(|v| ((u32::from(v) * (255 - t) + edge * t + 127) / 255) as u8);
-        Color { r, g, b, a: 255 }
+        Color { r, g, b, ..c }
     };
     let (mut lo, mut hi) = (0, 255);
     while hi - lo > 1 {
@@ -355,20 +359,21 @@ pub(super) fn layer(
 }
 
 fn placeholder(color: Color) -> Arc<DecodedImage> {
-    // 纯色占位复用同一图像管线；预乘后的单像素可按比例放大到任意尺寸。
+    // shortcut: 原图和头像的占位只保留种子像素，若需随主题重绘，须给 Image 增加占位画刷。
     let premultiply = |v: u8| ((u16::from(v) * u16::from(color.a) + 127) / 255) as u8;
+    let bgra = [
+        premultiply(color.b),
+        premultiply(color.g),
+        premultiply(color.r),
+        color.a,
+    ];
     Arc::new(DecodedImage {
         natural: (1, 1),
         width: 1,
         height: 1,
-        source_hash: source_hash(("placeholder", color)),
+        source_hash: source_hash(("placeholder", bgra)),
         opaque: color.a == 255,
-        bgra: Box::new([
-            premultiply(color.b),
-            premultiply(color.g),
-            premultiply(color.r),
-            color.a,
-        ]),
+        bgra: Box::new(bgra),
     })
 }
 
