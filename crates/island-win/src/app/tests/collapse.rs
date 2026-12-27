@@ -247,6 +247,73 @@ fn desktop_fixture<G>(
 }
 
 #[test]
+fn dropping_files_on_the_dock_opens_one_preview_for_local_packages() -> Result<(), Error> {
+    use windows::Win32::{System::Memory::*, UI::Shell::DROPFILES};
+
+    desktop_fixture(
+        vec![],
+        |app, _| {
+            let mut now = Duration::ZERO;
+            settle(&mut app.stage, &mut now);
+            app.draw(false, now)?;
+            let center = app.stage.frame().blobs[0].contour.center;
+            let mut pt = app.display.screen(center);
+            let input = app.input_window.0;
+            let rect = app.input_window.rect()?;
+            let (x, y) = (rect.left, rect.top);
+            assert!(app.input_at(pt) && !app.input_at(POINT { x, y }));
+            pt.x -= x;
+            pt.y -= y;
+            // SAFETY: 只读取私有桌面上两个窗口的拖放注册。
+            let accepts =
+                |w| unsafe { GetWindowLongPtrW(w, GWL_EXSTYLE) as u32 & WS_EX_ACCEPTFILES.0 != 0 };
+            assert!(accepts(input) && !accepts(app.render_window.0));
+
+            let (_tx, rx) = mailbox::channel(&app.monitor_point)?;
+            let start = Instant::now() - now;
+            let drop_files = |app: &mut App, paths: &[&str]| {
+                let names: Vec<_> = format!("{}\0\0", paths.join("\0")).encode_utf16().collect();
+                // SAFETY: 同线程投递，GMEM_FIXED 的句柄就是头和双 NUL 路径表的地址。
+                // 投递失败由 Owned 释放，成功后交给接收方 DragFinish。
+                unsafe {
+                    let size = size_of::<DROPFILES>() + size_of_val(names.as_slice());
+                    let block = Owned::new(GlobalAlloc(GMEM_FIXED, size)?);
+                    let data = block.0.cast::<DROPFILES>();
+                    data.write(DROPFILES {
+                        pFiles: size_of::<DROPFILES>() as u32,
+                        pt,
+                        fWide: true.into(),
+                        ..Default::default()
+                    });
+                    data.add(1)
+                        .cast::<u16>()
+                        .copy_from_nonoverlapping(names.as_ptr(), names.len());
+                    let handle = WPARAM(block.0 as usize);
+                    PostMessageW(Some(input), WM_DROPFILES, handle, LPARAM(0))?;
+                    std::mem::forget(block);
+                }
+                app.messages(&rx, start, &mut |_| {})
+            };
+            let first = r"C:\插件\时钟.island";
+            let last = r"C:\音乐.ISLAND";
+            let mixed = [first, r"C:\其他.txt", r"\\server\share\a.island", last];
+            drop_files(app, &mixed)?;
+            drop_files(app, &[r"C:\其他.txt", "relative.island"])?;
+            let target = PreferencesTarget::Import(vec![first.into(), last.into()]);
+            let preview = StageEvent::Menu(MenuAction::Preferences(target));
+            assert!(app.stage.drain_events().eq([preview]));
+
+            // 岛内按压仍持有捕获时，迟到的拖放不能打断原手势。
+            app.pointer_message(&mouse(app, WM_LBUTTONDOWN, center), now)?;
+            drop_files(app, &[first])?;
+            assert!(app.captured.is_some() && !app.stage.preferences_pending());
+            app.pointer_message(&mouse(app, WM_LBUTTONUP, center), now)
+        },
+        |_| {},
+    )
+}
+
+#[test]
 fn untracked_dock_releases_on_demand_after_leave_even_if_the_pixel_still_hits() -> Result<(), Error>
 {
     desktop_fixture(

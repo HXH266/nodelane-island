@@ -497,6 +497,7 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
         }
         Command::Store(Action::Detail(id)) => {
             let store = Arc::make_mut(&mut s.store);
+            store.imports.clear();
             store.detail = store.items.iter().find(|i| i.id == *id).cloned();
             // 列表只有首图，打开详情后再带上无法读取的第二张。
             if let Some(item) = &mut store.detail
@@ -519,14 +520,35 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
             });
             item.more_history = false;
         }
-        Command::Store(Action::Import(path)) => {
+        Command::Store(Action::Import(paths)) => {
             let store = Arc::make_mut(&mut s.store);
-            let mut item = store.items.last().unwrap().clone();
-            item.source = path.file_name().unwrap().to_string_lossy().into_owned();
-            item.sources.clear();
-            item.downloads = None;
-            item.published = None;
-            store.detail = Some(item);
+            store
+                .install_results
+                .retain(|ticket, _| !ticket.starts_with("local:"));
+            let mut items = paths.iter().map(|path| {
+                let source = path.file_name().unwrap().to_string_lossy().into_owned();
+                let name = path.file_stem().unwrap().to_string_lossy();
+                // 复用商店样例的版本和安装状态，本地票据与在线票据分开。
+                match store.items.iter().find(|i| i.name == name) {
+                    Some(item) => Item {
+                        ticket: format!("local:{}", item.ticket),
+                        source,
+                        sources: vec![],
+                        downloads: None,
+                        published: None,
+                        ..item.clone()
+                    },
+                    None => Item {
+                        name: source.clone(),
+                        source,
+                        status: Status::Incompatible,
+                        error: Some("无法验证插件包签名".into()),
+                        ..Default::default()
+                    },
+                }
+            });
+            store.detail = if paths.len() == 1 { items.next() } else { None };
+            store.imports = items.collect();
         }
         Command::Store(Action::AutoUpdate(on)) => Arc::make_mut(&mut s.store).auto_update = *on,
         Command::Store(Action::PluginAutoUpdate(id, enabled)) => {
@@ -567,7 +589,11 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
             };
         }
         Command::InstallUpdate(_) => s.environment.update = AppUpdate::Installing,
-        Command::Store(Action::CloseDetail) => Arc::make_mut(&mut s.store).detail = None,
+        Command::Store(Action::CloseDetail) => {
+            let store = Arc::make_mut(&mut s.store);
+            store.detail = None;
+            store.imports.clear();
+        }
         Command::Store(Action::SaveSource { source, .. }) => {
             let store = Arc::make_mut(&mut s.store);
             if source.url == "https://offline.example.org" {
@@ -614,10 +640,34 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
             store.items = catalog().store.items.clone();
             store.more = false;
         }
-        Command::Store(Action::InstallSelected(tickets)) => {
+        Command::Store(Action::InstallSelected(tickets) | Action::InstallLocal(tickets)) => {
             let store = Arc::make_mut(&mut s.store);
-            // 首批仅回执受理，下一次提交或搜索时再返回下载结果。
             let first = store.installing.is_empty() && store.install_results.is_empty();
+            let mut finish = |item: &mut Item| {
+                if item.error.is_none() {
+                    item.installed = Some(item.version.clone());
+                    item.status = Status::Installed;
+                    store.managed.insert(item.id.clone());
+                }
+                store
+                    .install_results
+                    .insert(item.ticket.clone(), item.error.clone().map_or(Ok(()), Err));
+            };
+            // 本地整批回执，两项首次失败，重试成功。
+            if matches!(command, Command::Store(Action::InstallLocal(_))) {
+                for item in &mut store.imports {
+                    if tickets.contains(&item.ticket) {
+                        item.error = match (item.id.as_str(), &item.error) {
+                            ("timer", None) => Some("写入安装记录失败，请重试".into()),
+                            ("clock", None) => Some("无法读取插件包".into()),
+                            _ => None,
+                        };
+                        finish(item);
+                    }
+                }
+                return;
+            }
+            // 在线首批仅回执受理，下一次提交或搜索时再返回下载结果。
             if tickets
                 .iter()
                 .any(|t| !store.items.iter().any(|i| i.ticket == *t))
@@ -641,13 +691,8 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
                     item.error = Some(format!("{}：下载失败，请稍后重试", item.name));
                 } else {
                     item.error = None;
-                    item.installed = Some(item.version.clone());
-                    item.status = Status::Installed;
-                    store.managed.insert(item.id.clone());
                 }
-                store
-                    .install_results
-                    .insert(item.ticket.clone(), item.error.clone().map_or(Ok(()), Err));
+                finish(item);
             }
             s.plugins = catalog()
                 .plugins

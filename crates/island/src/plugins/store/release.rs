@@ -96,6 +96,13 @@ impl Candidate {
         self.incompatible.is_none() && version(installed).is_ok_and(|n| n < self.number)
     }
 
+    pub fn listing(&self) -> Option<&feed::Release> {
+        // 搜索命中可能比实际兼容版本新，只取选中版本的直链。
+        self.versions
+            .iter()
+            .find_map(|(n, r)| (*n == self.number).then_some(r))
+    }
+
     pub fn older(&self) -> &[([u32; 3], feed::Release)] {
         // 回退到兼容版时，更高的版本也不能当成该版的历史。
         &self.versions[self.versions.partition_point(|(n, _)| *n >= self.number)..]

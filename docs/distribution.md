@@ -174,3 +174,5 @@ python .\scripts\update-manifest.py --setup ".\dist\Island-$version-windows-x64-
 脚本核对文件名、安装包 PE 的 `FileVersion` / `ProductVersion`、大小和[内置公钥](../crates/island/update-key.hex)。ZIP 须通过应用发行签名或 Windows 签名目录校验；脚本在临时目录复用 `switch-package.ps1` 核验版本和逐文件摘要。每份产物分别计算 SHA-256 并用 Ed25519 签名，生成安装包同目录的 `latest.json`。仅发布安装版时可省略 `--zip`，ZIP 客户端不会收到安装包。
 
 先把清单包含的更新包按原名上传到 `https://island.nodelane.net/releases/<版本>/` 并逐一回读核对大小和摘要，再原子替换 `https://island.nodelane.net/updates/latest.json`。已发布的更新包不原地覆盖。用户操作见[应用升级](design/updates-and-store.md#应用升级)。
+
+分地区提供下载时，可在响应的每个 `targets` 条目增加 `downloadUrl` 指向同一文件的镜像。保留原站文件和已签名的 `url`，旧版宿主仍可更新。无需兼容旧版时，可用 `--setup-url`、`--zip-url` 将其他稳定直链直接签入 `url`；修改 `url` 须重新签名。

@@ -68,6 +68,8 @@ def main():
     mode.add_argument("--setup", type=Path)
     mode.add_argument("--sign-zip-manifest", type=Path, help="仅为打包脚本暂存的 ZIP 发行清单签名")
     parser.add_argument("--zip", type=Path, help="同版 Windows x64 正式 ZIP")
+    parser.add_argument("--setup-url", help="为 --setup 指定直链，默认使用官网地址")
+    parser.add_argument("--zip-url", help="为 --zip 指定直链，省略 --zip 时忽略")
     parser.add_argument("--key", required=True, type=Path, help="应用专用 Ed25519 原始 32 字节种子文件")
     parser.add_argument("--notes", default="")
     args = parser.parse_args()
@@ -91,11 +93,11 @@ def main():
         path.write_bytes((json.dumps(manifest, indent=2) + "\n").encode())
         return
     setup = args.setup.resolve(strict=True)
-    packages = {"windows-x64": (setup, "-setup.exe")}
+    packages = {"windows-x64": (setup, "-setup.exe", args.setup_url)}
     if args.zip:
-        packages["windows-x64-zip"] = (args.zip.resolve(strict=True), ".zip")
+        packages["windows-x64-zip"] = (args.zip.resolve(strict=True), ".zip", args.zip_url)
     originals = {}
-    for path, suffix in packages.values():
+    for path, suffix, _ in packages.values():
         originals[path] = path.stat()
         if path.name != f"Island-{version}-windows-x64{suffix}" or not 0 < originals[path].st_size <= 128 << 20:
             parser.error("更新包名称、版本或大小不符")
@@ -110,7 +112,7 @@ def main():
         parser.error("安装包 FileVersion / ProductVersion 与 workspace 不符")
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     targets = {}
-    for target, (path, _) in packages.items():
+    for target, (path, _, link) in packages.items():
         original = originals[path]
         size = original.st_size
         with path.open("rb") as file:
@@ -123,7 +125,7 @@ def main():
         current = path.stat()
         if (size, original.st_mtime_ns) != (current.st_size, current.st_mtime_ns):
             parser.error("检查期间更新包已变化")
-        url = f"https://island.nodelane.net/releases/{version}/{path.name}"
+        url = link or f"https://island.nodelane.net/releases/{version}/{path.name}"
         # 两个目标分别签名，安装版的签名原文与旧客户端保持一致。
         payload = ["app", 1, "stable", version, timestamp, args.notes, target, url, size, digest]
         message = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()

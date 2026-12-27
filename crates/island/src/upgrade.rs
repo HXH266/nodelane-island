@@ -59,21 +59,19 @@ impl Kind {
         format!("Island-{version}-windows-x64{suffix}")
     }
 
-    pub fn url(self, version: &str) -> String {
-        format!(
-            "https://island.nodelane.net/releases/{version}/{}",
-            self.filename(version)
-        )
-    }
-
-    pub fn parse(self, bytes: &[u8], current: &str, key: &str) -> Result<AppUpdate> {
+    pub fn parse(
+        self,
+        bytes: &[u8],
+        current: &str,
+        key: &str,
+    ) -> Result<(AppUpdate, Option<String>)> {
         let manifest: Manifest = serde_json::from_slice(bytes).context("更新清单格式无效")?;
         ensure!(
             manifest.schema == 1 && manifest.channel == "stable",
             "不支持的更新协议或渠道"
         );
         let Some(release) = manifest.latest else {
-            return Ok(AppUpdate::Unpublished);
+            return Ok((AppUpdate::Unpublished, None));
         };
         // 旧清单只有安装包。ZIP 版绝不能回退到安装程序，也不能套用另一目标的签名。
         let (target, value) = match self {
@@ -81,12 +79,10 @@ impl Kind {
                 "windows-x64",
                 release.targets.setup.context("缺少安装版更新目标")?,
             ),
-            Self::Zip => {
-                let Some(zip) = release.targets.zip else {
-                    return Ok(AppUpdate::Unpublished);
-                };
-                ("windows-x64-zip", zip)
-            }
+            Self::Zip => match release.targets.zip {
+                Some(zip) => ("windows-x64-zip", zip),
+                None => return Ok((AppUpdate::Unpublished, None)),
+            },
         };
         // 只解释当前发行类型；另一目标的字段变化不影响本版验签。
         let Target::Valid(package) = value else {
@@ -101,12 +97,9 @@ impl Kind {
                 .is_ok_and(|d| d.offset.is_some()),
             "发布时间无效"
         );
-        // 完整匹配规范地址，同时锁定 HTTPS、同源、版本目录和文件名，不接受 URL 别名。
         ensure!(
-            number.iter().all(|&n| n <= u16::MAX.into())
-                && package.url == self.url(&version)
-                && (1..=128 << 20).contains(&package.size),
-            "更新包地址、版本或大小无效"
+            number.iter().all(|&n| n <= u16::MAX.into()) && (1..=128 << 20).contains(&package.size),
+            "更新包版本或大小无效"
         );
         hex::<32>(&package.sha256)?;
         // 与 scripts/update-manifest.py 共用紧凑 UTF-8 JSON 数组，签名不依赖对象键顺序。
@@ -118,23 +111,24 @@ impl Kind {
             release.published_at,
             &release.notes,
             target,
-            package.url,
+            &package.url,
             package.size,
             &package.sha256,
         ))?;
         verify_signature(key, &message, &package.signature).context("更新清单签名无效")?;
         if number <= package::version(current)? {
-            return Ok(AppUpdate::Current);
+            return Ok((AppUpdate::Current, None));
         }
+        // 分流只改变取包位置；签名原文、目标、大小和摘要不变，旧宿主仍用 url。
+        let url = package.download_url.unwrap_or(package.url);
         let installer = Installer {
             version,
             size: package.size,
             sha256: package.sha256,
         };
-        Ok(AppUpdate::Available(
-            installer,
-            release.notes.into(),
-            UpdateStage::Offered,
+        Ok((
+            AppUpdate::Available(installer, release.notes.into(), UpdateStage::Offered),
+            Some(url),
         ))
     }
 }
@@ -175,6 +169,8 @@ enum Target {
 #[derive(Deserialize)]
 struct Package {
     url: String,
+    #[serde(rename = "downloadUrl")]
+    download_url: Option<String>,
     size: u64,
     sha256: String,
     signature: String,

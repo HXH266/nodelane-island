@@ -2,7 +2,7 @@ mod categories;
 
 pub(super) use categories::{THEME, theme_tag};
 
-use super::{Command, Panel, panel::Page, sources::Sources, ui::*};
+use super::{Command, Panel, Target, panel::Page, sources::Sources, ui::*};
 use gpui::{prelude::*, *};
 use gpui_component::{
     Disableable, ElementExt,
@@ -116,6 +116,10 @@ impl Market {
 
     pub fn open(&self) -> bool {
         self.layer.is_some()
+    }
+
+    pub fn store_open(&self) -> bool {
+        matches!(self.layer, Some((Layer::Store, _)))
     }
 
     pub fn searched(&mut self, query: &str, sort: Sort) {
@@ -266,7 +270,7 @@ impl Panel {
         cx.notify();
     }
 
-    fn show_store(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn show_store(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
         if self.post(Command::Store(action), cx).is_some() {
             self.market.layer = Some((Layer::Store, DrawerState::open(w, cx)));
             self.market.shot = 0;
@@ -277,7 +281,12 @@ impl Panel {
     pub fn close_drawer(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some((layer, state)) = self.market.layer.take() {
             match layer {
-                Layer::Store => self.send(Command::Store(Action::CloseDetail), cx),
+                Layer::Store => {
+                    // 正常换批已取走目标，手动关闭时只撤销尚未发出的导入。
+                    self.target
+                        .take_if(|(target, _)| matches!(target, Target::Import(_)));
+                    self.send(Command::Store(Action::CloseDetail), cx);
+                }
                 Layer::Sources => self.market.sources = Sources::default(),
             }
             state.restore(&self.focus, w, cx);
@@ -293,43 +302,50 @@ impl Panel {
     }
 
     // 鼠标按下图片按钮不会转移 GPUI 的键盘焦点，方向键由整层详情接收。
-    pub fn gallery_key(&mut self, key: &Keystroke, cx: &mut Context<Self>) {
-        if !matches!(self.market.layer, Some((Layer::Store, _)))
-            || key.modifiers.modified()
-            || key.is_ime_in_progress()
+    pub fn drawer_key(&mut self, key: &Keystroke, cx: &mut Context<Self>) {
+        let Some((Layer::Store, state)) = &self.market.layer else {
+            return;
+        };
+        if key.modifiers.modified() || key.is_ime_in_progress() {
+            return;
+        }
+        let catalog = &self.snapshot.store;
+        if let Some(item) = &catalog.detail
+            && item.screenshots.len() > 1
         {
+            let count = item.screenshots.len();
+            let delta = match key.key.as_str() {
+                "left" => count - 1,
+                "right" => 1,
+                _ => return,
+            };
+            self.set_shot((self.market.shot + delta) % count, cx);
+        } else if !catalog.imports.is_empty() {
+            // 只读行没有 Tab 停靠点；抽屉的滚动条不绑定键盘，沿用它的滚动句柄。
+            let scroll = &state.scroll;
+            let by = |dy| scroll.set_offset(scroll.offset() + point(Pixels::ZERO, dy));
+            match key.key.as_str() {
+                "up" => by(typography::BODY_LINE),
+                "down" => by(-typography::BODY_LINE),
+                "pageup" => by(scroll.bounds().size.height),
+                "pagedown" => by(-scroll.bounds().size.height),
+                "home" => scroll.set_offset(Default::default()),
+                "end" => scroll.scroll_to_bottom(),
+                _ => return,
+            }
+            cx.notify();
+        } else {
             return;
         }
-        let Some(item) = &self.snapshot.store.detail else {
-            return;
-        };
-        let count = item.screenshots.len();
-        if count < 2 {
-            return;
-        }
-        let delta = match key.key.as_str() {
-            "left" => count - 1,
-            "right" => 1,
-            _ => return,
-        };
         cx.stop_propagation();
-        self.set_shot((self.market.shot + delta) % count, cx);
     }
 
     pub fn install_error_bar(&self, cx: &Context<Self>) -> Option<Div> {
-        let ticket = self.install_errors.front()?;
-        let reason = self
-            .snapshot
-            .store
-            .install_results
-            .get(ticket)?
-            .as_ref()
-            .err()?;
+        let (ticket, reason) = self.install_errors.front()?;
+        let catalog = &self.snapshot.store;
         // 匹配的详情已有就地错误。在源管理等其他浮层中仍须让失败提示可见、可关闭。
-        if matches!(self.market.layer, Some((Layer::Store, _)))
-            && self
-                .snapshot
-                .store
+        if self.market.store_open()
+            && catalog
                 .detail
                 .as_ref()
                 .is_some_and(|item| item.ticket == *ticket && item.error.is_some())
@@ -356,37 +372,32 @@ impl Panel {
     ) -> Option<gpui_base::Sheet> {
         let (layer, state) = self.market.layer.as_ref()?;
         let c = self.colors;
+        let catalog = &self.snapshot.store;
         let loading = matches!(
             self.store_request,
             Some((_, Action::Detail(_) | Action::Import(_)))
         );
-        let mut drawer = match layer {
-            Layer::Sources => self.source_drawer(cx),
-            Layer::Store => match &self.snapshot.store.detail {
-                Some(item) if !loading => self.store_drawer(item, cx),
-                _ => {
-                    let error = self
-                        .snapshot
-                        .store
+        let mut drawer = match (layer, loading, &catalog.detail) {
+            (Layer::Sources, ..) => self.source_drawer(cx),
+            (_, false, Some(item)) => self.store_drawer(item, cx),
+            (_, false, None) if !catalog.imports.is_empty() => self.import_drawer(w, cx),
+            _ => {
+                let status = if loading {
+                    caption(c, "正在读取插件信息…")
+                } else {
+                    let error = catalog
                         .error
                         .as_deref()
-                        .or(self.error.as_deref());
-                    let status = if loading {
-                        caption(c, "正在读取插件信息…")
-                    } else {
-                        info_bar(
-                            c,
-                            Severity::Error,
-                            error.unwrap_or("插件详情已不可用").to_owned(),
-                        )
-                    };
-                    Drawer {
-                        title: "插件详情",
-                        body: column().child(status),
-                        footer: None,
-                    }
+                        .or(self.error.as_deref())
+                        .unwrap_or("插件详情已不可用");
+                    info_bar(c, Severity::Error, error.to_owned())
+                };
+                Drawer {
+                    title: "插件详情",
+                    body: column().child(status),
+                    footer: None,
                 }
-            },
+            }
         };
         // 完成和撤销按钮必须位于当前焦点层内。
         let error = self.install_error_bar(cx);
@@ -415,16 +426,6 @@ impl Panel {
             },
             cx,
         ))
-    }
-
-    pub fn open_package(
-        &mut self,
-        path: std::path::PathBuf,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.market.tab = INSTALLED;
-        self.show_store(Action::Import(path), w, cx);
     }
 
     pub fn plugins(&mut self, width: Pixels, cx: &Context<Self>) -> Div {
@@ -894,10 +895,11 @@ impl Panel {
             label.push_str(text);
         }
         // 错误占用摘要的两行，完整原因仍可在详情查看，不把操作挤出卡片。
+        let showing = self.install_errors.front().map(|(ticket, _)| ticket);
         let error = item
             .error
             .as_ref()
-            .filter(|_| self.install_errors.front() != Some(&item.ticket));
+            .filter(|_| showing != Some(&item.ticket));
         let link = tile_link(c, "details", label)
             .disabled(self.store_busy())
             .flex_1()

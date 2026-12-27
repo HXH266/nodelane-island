@@ -461,7 +461,7 @@ fn candidates(
             listed.extend(
                 releases
                     .into_iter()
-                    .filter_map(|r| Some((version(&r.version).ok()?, r))),
+                    .filter_map(|r| Some((version(&r.entry.version).ok()?, r))),
             );
             listed.sort_unstable_by_key(|v| Reverse(v.0));
             listed.dedup_by_key(|v| v.0);
@@ -478,9 +478,10 @@ fn candidates(
             let Ok(found) = result else { continue };
             let (id, downloads) = &batch[i];
             while found.last().is_none_or(|c| c.incompatible.is_some()) {
-                let Some((_, release)) = remaining[i].next() else {
+                let Some((_, listing)) = remaining[i].next() else {
                     break;
                 };
+                let release = &listing.entry;
                 // NuShelf 版本不可覆盖，只有注册页仍列出的版本才可复用验签结果。
                 let cached = cache
                     .get(id)

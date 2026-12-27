@@ -3,7 +3,6 @@
 mod tests;
 
 use anyhow::{Context, Result, ensure};
-use island::feed::{public_download, public_file};
 use island::upgrade::{
     Kind, MAX_INDEX, PUBLIC_KEY, attempt, folder, host_dir, publish, registered, verified_file,
     verify, zip,
@@ -14,6 +13,7 @@ use island_core::{
     stage::Input,
     view::{Align, Color, Size, Stack, TextStyle, View, ViewKind, Width},
 };
+use island_http::Network;
 use island_script::package;
 use island_win::{InputSender, launch_and_wait_ready, named_objects::Event};
 use std::{
@@ -185,6 +185,8 @@ type Job = Box<dyn FnOnce(&Service) -> Result<()> + Send>;
 #[derive(Default)]
 struct State {
     update: AppUpdate,
+    // 下载直链只留在宿主，偏好进程仍只回传已展示的发行信息。
+    download_url: Option<String>,
     zip_index: Option<Arc<[u8]>>,
     epoch: u64,
     workers: u8,
@@ -274,9 +276,12 @@ impl Service {
         }
         state.update = AppUpdate::Checking;
         self.start(&mut state, move |service| {
-            let data = public_file(INDEX, MAX_INDEX).context("无法获取更新清单")?;
+            let data = Network::System
+                .bytes(INDEX, MAX_INDEX)
+                .context("无法获取更新清单")?;
             let kind = service.kind;
-            let mut update = kind.parse(&data, env!("CARGO_PKG_VERSION"), PUBLIC_KEY)?;
+            let (mut update, download_url) =
+                kind.parse(&data, env!("CARGO_PKG_VERSION"), PUBLIC_KEY)?;
             if let AppUpdate::Available(setup, notes, stage) = &mut update
                 && let Ok((dir, _locks)) = folder(false)
             {
@@ -297,6 +302,7 @@ impl Service {
                 }
             }
             let mut state = service.lock();
+            state.download_url = download_url;
             state.zip_index = (kind == Kind::Zip).then(|| data.into());
             state.update = update;
             Ok(())
@@ -318,29 +324,29 @@ impl Service {
     fn receive(&self, id: u64, installer: &Installer) -> Result<()> {
         let mut sample = Instant::now();
         let mut previous = 0;
-        let bytes = public_download(
-            &self.kind.url(&installer.version),
-            installer.size,
-            |received| {
-                let mut state = self.lock();
-                let stage = state.downloading(id).context("下载已取消")?;
-                // libcurl 空闲时也会检查取消，只有数据增加时才更新界面。
-                let elapsed = sample.elapsed();
-                if received > previous && elapsed >= Duration::from_millis(250) {
-                    *stage = UpdateStage::Downloading {
-                        id,
-                        received,
-                        bytes_per_second: ((received - previous) as f64 / elapsed.as_secs_f64())
-                            as u64,
-                    };
-                    drop(state);
-                    previous = received;
-                    sample = Instant::now();
-                    self.changed.signal()?;
-                }
-                Ok(())
-            },
-        )?;
+        let url = self.lock().download_url.clone().context("缺少更新包地址")?;
+        let bytes =
+            Network::System
+                .prepare(&url, installer.size)?
+                .download(|received| -> Result<()> {
+                    let mut state = self.lock();
+                    let stage = state.downloading(id).context("下载已取消")?;
+                    // libcurl 空闲时也会检查取消，只有数据增加时才更新界面。
+                    let elapsed = sample.elapsed();
+                    if received > previous && elapsed >= Duration::from_millis(250) {
+                        *stage = UpdateStage::Downloading {
+                            id,
+                            received,
+                            bytes_per_second: ((received - previous) as f64 / elapsed.as_secs_f64())
+                                as u64,
+                        };
+                        drop(state);
+                        previous = received;
+                        sample = Instant::now();
+                        self.changed.signal()?;
+                    }
+                    Ok(())
+                })?;
         self.finish_download(id, installer, &bytes)
     }
 

@@ -1162,7 +1162,7 @@ fn imported_package_hot_reloads_after_install_and_unloads_on_uninstall() -> Resu
         let runtime = Arc::new(start_runtime(|_| true)?);
         let mut window = Window::connect(controls, runtime.clone())?;
         pack("1.0.0", "", 1)?;
-        window.dispatch(Command::Store(Action::Import(path.clone())))?;
+        window.dispatch(Command::Store(Action::Import(vec![path.clone()])))?;
         let first = until(&mut window, |s| s.store.detail.is_some());
         assert!(first.plugins.is_empty());
         let item = first.store.detail.as_ref().unwrap();
@@ -1179,7 +1179,7 @@ fn imported_package_hot_reloads_after_install_and_unloads_on_uninstall() -> Resu
         let origin = installed.plugins[0].origin.clone();
         for (v, body) in [("1.1.0", "error('初始化失败')"), ("1.2.0", "")] {
             pack(v, body, 2)?;
-            window.dispatch(Command::Store(Action::Import(path.clone())))?;
+            window.dispatch(Command::Store(Action::Import(vec![path.clone()])))?;
             let preview = until(&mut window, |s| {
                 s.store.detail.as_ref().is_some_and(|d| d.version == v)
             });
@@ -1207,7 +1207,7 @@ fn imported_package_hot_reloads_after_install_and_unloads_on_uninstall() -> Resu
             s.plugins.first().is_some_and(|p| !p.health.running())
         });
         pack("1.3.0", "error('停用时不得运行')", 2)?;
-        window.dispatch(Command::Store(Action::Import(path.clone())))?;
+        window.dispatch(Command::Store(Action::Import(vec![path.clone()])))?;
         let saved = until(&mut window, |s| {
             s.store
                 .detail

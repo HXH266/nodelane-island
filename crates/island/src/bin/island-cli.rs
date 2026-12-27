@@ -8,7 +8,9 @@ mod tests;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use args::{Command, Target};
-use island::feed::{self, Feed, Portal};
+use island::feed::{Feed, Portal};
+use island_core::prefs::store::StoreImage;
+use island_http::Network;
 use island_script::{Credentials, package, publisher};
 use std::{
     fs::{self, File},
@@ -75,11 +77,8 @@ fn run(command: Command) -> Result<()> {
                     .is_some_and(|s| s.eq_ignore_ascii_case("png")),
                 "请选择 PNG 截图"
             );
-            let (_, png) = package::read_locked(
-                &input,
-                island_core::prefs::store::StoreImage::MAX_SCREENSHOT,
-            )?
-            .context("请选择独立的 PNG 文件")?;
+            let (_, png) = package::read_locked(&input, StoreImage::MAX_SCREENSHOT)?
+                .context("请选择独立的 PNG 文件")?;
             // 原图上传后立即公开，先独占创建清单，避免输出路径冲突时已经发出截图。
             let upload = || portal.screenshot(&token, &png, &alt);
             if let Some(path) = output {
@@ -247,7 +246,9 @@ fn pack(input: &Path, key: Option<&Path>) -> Result<Vec<u8>> {
         signing_seed()?
     };
     Ok(package::pack(input, &seed, |url| {
-        feed::screenshot(url).map_err(|error| error.to_string())
+        Network::System
+            .bytes(url, StoreImage::MAX_SCREENSHOT)
+            .map_err(|error| error.to_string())
     })?)
 }
 

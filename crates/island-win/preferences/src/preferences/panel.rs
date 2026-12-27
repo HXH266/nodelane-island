@@ -18,7 +18,7 @@ use gpui_component::{
 use island_core::{
     activity::ChannelId,
     prefs::{
-        store::Action,
+        store::{Action, Catalog},
         window::{AppUpdate, Open},
     },
 };
@@ -83,7 +83,8 @@ pub(super) struct Panel {
     pub submitted: HashSet<u64>,
     tracking_channels: bool,
     pub error: Option<Arc<str>>,
-    pub install_errors: VecDeque<String>,
+    // 换批时宿主会释放上一批本地结果，未关闭的提示须保留原票据和原因。
+    pub install_errors: VecDeque<(String, SharedString)>,
     pub store_request: Option<(u64, Action)>,
     install_requests: Vec<Action>,
     check_request: Option<u64>,
@@ -95,6 +96,11 @@ pub(super) struct Panel {
     message: Option<(String, Task<()>)>,
     #[cfg(test)]
     pub sample: Option<super::tests::Sample>,
+}
+
+fn has_card(catalog: &Catalog, ticket: &str) -> bool {
+    let mut cards = catalog.items.iter().chain(&catalog.updates);
+    cards.any(|item| item.ticket == ticket)
 }
 
 impl Panel {
@@ -276,7 +282,11 @@ impl Panel {
                 if blocked {
                     return None;
                 }
-                Some(action.clone())
+                Some(match action {
+                    // 路径随原命令发出，窗口只跟踪读取状态。
+                    Action::Import(_) => Action::Import(Vec::new()),
+                    _ => action.clone(),
+                })
             }
             _ => None,
         };
@@ -300,9 +310,12 @@ impl Panel {
             cx.notify();
         }
         if let Some(action) = request {
-            if !action.install_tickets().is_empty() {
-                // 全局提示只跟随本次安装；其他票据的错误仍由各自的卡片展示。
-                self.install_errors.clear();
+            let tickets = action.install_tickets();
+            if !tickets.is_empty() {
+                // 重试覆盖旧回执，有卡片的错误就地展示，其余提示仍须逐条关闭。
+                self.install_errors.retain(|(ticket, _)| {
+                    !tickets.contains(ticket) && !has_card(&self.snapshot.store, ticket)
+                });
             }
             self.message = None;
             if matches!(action, Action::Refresh | Action::RefreshAll) {
@@ -366,25 +379,26 @@ impl Panel {
     }
 
     pub fn pick(&mut self, kind: Pick, w: &Window, cx: &mut Context<Self>) {
-        if self.picking || matches!(kind, Pick::Package) && self.store_busy() {
+        if self.picking {
             return;
         }
         self.picking = true;
         cx.notify();
         cx.spawn_in(w, async move |weak, cx| {
-            let result = pick_file(kind.clone()).await;
+            let result = pick_files(kind.clone()).await;
             let _ = weak.update_in(cx, |p, w, cx| {
                 p.picking = false;
-                match (kind, result) {
-                    (Pick::Sound(id), Ok(Some(path))) if p.snapshot.config_error.is_none() => {
-                        p.send(Command::ImportSound(id, path), cx)
+                cx.notify();
+                let paths = result.unwrap_or_else(|error| {
+                    p.error = Some(error.into());
+                    Vec::new()
+                });
+                match (kind, paths.as_slice()) {
+                    (Pick::Package, [_, ..]) => p.refresh(Some(Target::Import(paths)), w, cx),
+                    (Pick::Sound(id), [path]) if p.snapshot.config_error.is_none() => {
+                        p.send(Command::ImportSound(id, path.clone()), cx)
                     }
-                    (Pick::Package, Ok(Some(path)))
-                        if p.page == Page::Plugins && p.detail.is_none() =>
-                    {
-                        p.open_package(path, w, cx)
-                    }
-                    (Pick::Application(mode), Ok(Some(path)))
+                    (Pick::Application(mode), [path])
                         if p.page == Page::Environment && p.snapshot.config_error.is_none() =>
                     {
                         // 白名单跨安装目录生效，偏好进程只向宿主传文件名。
@@ -393,13 +407,35 @@ impl Panel {
                             None => p.error = Some("无法读取应用文件名".into()),
                         }
                     }
-                    (_, Err(error)) => p.error = Some(error.into()),
                     _ => {}
                 }
-                cx.notify();
             });
         })
         .detach();
+    }
+
+    // Windows 只在进入时给路径，交给 GPUI 持有并在取消时释放。
+    fn package_drop(cx: &Context<Self>) -> impl IntoElement {
+        let mut drop = Interactivity::new();
+        drop.on_drop(cx.listener(|p, files: &ExternalPaths, w, cx| {
+            if let Some(target) = crate::native::dropped_packages(files.paths()) {
+                p.refresh(Some(target), w, cx);
+            }
+        }));
+        canvas(
+            |bounds, w, _| w.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hit, w, cx| {
+                // Tab 或浮层会抑制悬停。只为本次松手恢复命中，on_drop 仍按类型分发。
+                drop.on_mouse_up_out(MouseButton::Left, move |_, w, cx| {
+                    if cx.has_active_drag() {
+                        w.capture_pointer(hit.id);
+                    }
+                });
+                drop.paint(None, None, bounds, Some(&hit), w, cx, |_, _, _| {});
+            },
+        )
+        .absolute()
+        .inset_0()
     }
 
     pub fn action(
@@ -571,8 +607,13 @@ impl Panel {
                 .collect();
             for action in actions {
                 let catalog = &self.snapshot.store;
-                let installed =
-                    |ticket: &String| matches!(catalog.install_results.get(ticket), Some(Ok(())));
+                let results = &catalog.install_results;
+                let installed = |ticket: &String| matches!(results.get(ticket), Some(Ok(())));
+                let tickets = action.install_tickets();
+                // 本地失败已在预览中逐项提示；关闭或换批后才需要窗口提示。
+                let preview = self.market.store_open()
+                    && !catalog.imports.is_empty()
+                    && self.target.is_none();
                 let success = match action {
                     Action::Install(ticket) => {
                         let item = catalog
@@ -585,13 +626,13 @@ impl Panel {
                             .chain(&previous.detail)
                             .chain(&previous.items)
                             .find(|i| i.ticket == ticket);
-                        match catalog.install_results.get(&ticket) {
+                        match results.get(&ticket) {
                             Some(Ok(())) => Some(item.map_or_else(
                                 || "插件已安装".into(),
                                 |i| format!("已安装 {} {}", i.name, i.version),
                             )),
-                            Some(Err(_)) => {
-                                self.install_errors.push_back(ticket);
+                            Some(Err(reason)) => {
+                                self.install_errors.push_back((ticket, reason.into()));
                                 None
                             }
                             _ => None,
@@ -615,9 +656,12 @@ impl Panel {
                     }
                     Action::RemoveSource(_) => Some("已移除插件源".into()),
                     // 部分失败时保留底栏和卡片错误，不能用完成通知盖过重试提示。
-                    Action::InstallSelected(tickets) if tickets.iter().all(installed) => {
+                    Action::InstallSelected(_) | Action::InstallLocal(_)
+                        if tickets.iter().all(installed) =>
+                    {
                         // 下载期间可能另有勾选或提交，旧批次完成不能关闭新选择。
-                        if !self.installing_selected()
+                        if matches!(action, Action::InstallSelected(_))
+                            && !self.installing_selected()
                             && self
                                 .market
                                 .welcome
@@ -628,23 +672,21 @@ impl Panel {
                         }
                         Some(format!("已安装 {} 个插件", tickets.len()))
                     }
-                    Action::UpdateAll(tickets) if tickets.iter().all(installed) => {
+                    Action::UpdateAll(_) if tickets.iter().all(installed) => {
                         Some(format!("已更新 {} 个插件", tickets.len()))
                     }
-                    Action::InstallSelected(tickets) | Action::UpdateAll(tickets) => {
+                    Action::InstallLocal(_) if preview => None,
+                    Action::InstallSelected(tickets)
+                    | Action::InstallLocal(tickets)
+                    | Action::UpdateAll(tickets) => {
                         // 换搜索或移除来源后没有卡片的失败项，逐条提示，避免长列表挤占窗口。
-                        self.install_errors
-                            .extend(tickets.into_iter().filter(|ticket| {
-                                catalog
-                                    .install_results
-                                    .get(ticket)
-                                    .is_some_and(Result::is_err)
-                                    && !catalog
-                                        .items
-                                        .iter()
-                                        .chain(&catalog.updates)
-                                        .any(|i| i.ticket == *ticket)
-                            }));
+                        for ticket in tickets {
+                            if let Some(Err(reason)) = results.get(&ticket)
+                                && !has_card(catalog, &ticket)
+                            {
+                                self.install_errors.push_back((ticket, reason.into()));
+                            }
+                        }
                         None
                     }
                     _ => None,
@@ -994,12 +1036,13 @@ impl Render for Panel {
             .on_key_down(cx.listener(|p, e: &KeyDownEvent, w, cx| {
                 if e.keystroke.key == "escape" && !e.keystroke.modifiers.modified() {
                     p.back(w, cx);
-                } else if p.market.open() {
-                    p.gallery_key(&e.keystroke, cx);
+                } else {
+                    p.drawer_key(&e.keystroke, cx);
                 }
             }))
             .child(self.navigation(compact, nav_width, w, cx))
             .child(content)
             .children(drawer)
+            .child(Self::package_drop(cx))
     }
 }

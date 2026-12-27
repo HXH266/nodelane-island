@@ -6,8 +6,9 @@ mod portal;
 mod tests;
 mod transport;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use island_core::prefs::store::Sort;
+use island_script::package::MAX_PACKAGE;
 use serde::{Deserialize, de::DeserializeOwned};
 use url::Position;
 
@@ -15,7 +16,6 @@ pub use catalog::Cursor;
 use island_http::{Network, Response};
 pub use portal::{Portal, Submission};
 use transport::{address, authorized};
-pub use transport::{public_download, public_file, screenshot};
 
 const INDEX: &str = "/v3/index.json";
 const SEARCH: &str = "/v3/search";
@@ -23,13 +23,12 @@ const REGISTRATION: &str = "/v3/registration";
 const FLAT: &str = "/v3/flatcontainer";
 const PUBLISH: &str = "/api/v2/package";
 const ASSETS: &str = "/api/packages";
-const MIB: u64 = 1024 * 1024;
-const JSON_LIMIT: u64 = 4 * MIB;
-const PACKAGE_LIMIT: u64 = 64 * MIB;
+const JSON_LIMIT: u64 = 4 << 20;
 
 #[derive(Clone)]
 pub struct Feed {
     base: String,
+    flat: String,
     network: Network,
 }
 
@@ -52,10 +51,29 @@ pub struct Hit {
 
 #[derive(Deserialize)]
 pub struct Release {
+    #[serde(rename = "catalogEntry")]
+    pub entry: Entry,
+    #[serde(rename = "packageContent")]
+    package_content: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Entry {
     listed: bool,
     pub version: String,
+    package_content: Option<String>,
+    icon_url: Option<String>,
+    screenshot_urls: Option<Vec<Option<String>>>,
     #[serde(default, deserialize_with = "published")]
     pub published: Option<String>,
+}
+
+impl Release {
+    pub fn screenshot_url(&self, index: usize) -> Option<String> {
+        let urls = self.entry.screenshot_urls.as_ref()?;
+        urls.get(index)?.clone().filter(|url| !url.is_empty())
+    }
 }
 
 fn published<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
@@ -150,11 +168,15 @@ impl Feed {
         let service: Index = json(network.get(index, JSON_LIMIT)?)?;
         ensure!(service.version == "3.0.0", "不支持的服务索引版本");
         let base = index.strip_suffix(INDEX).expect("已规范化索引");
-        // 同站点的不同命名源也有独立归属。逐项核对固定端点，绝不直接请求索引给出的链接。
+        // 文件服务可独立部署。查询、归属和携带密钥的发布操作仍留在所选源。
+        let flat = service
+            .resources
+            .iter()
+            .find(|r| r.kind.split('/').next() == Some("PackageBaseAddress"))
+            .context("服务索引缺少 PackageBaseAddress")?;
         for (kind, path) in [
             ("SearchQueryService", SEARCH),
             ("RegistrationsBaseUrl", REGISTRATION),
-            ("PackageBaseAddress", FLAT),
             ("PackagePublish", PUBLISH),
         ] {
             let mut found = false;
@@ -172,6 +194,7 @@ impl Feed {
         }
         Ok(Self {
             base: base.to_owned(),
+            flat: flat.url.clone(),
             network,
         })
     }
@@ -224,23 +247,16 @@ impl Feed {
         struct Items<T> {
             items: Vec<T>,
         }
-        #[derive(Deserialize)]
-        struct Leaf {
-            #[serde(rename = "catalogEntry")]
-            entry: Release,
-        }
-
         if response.status == 404 {
             return Ok(Vec::new());
         }
         // NuShelf 每 64 版内嵌一页；页 @id 是 #page/... 锚点，不是要再请求的 URL。
-        let index: Items<Items<Leaf>> = json(response)?;
+        let index: Items<Items<Release>> = json(response)?;
         Ok(index
             .items
             .into_iter()
             .flat_map(|page| page.items)
             .filter(|leaf| leaf.entry.listed)
-            .map(|leaf| leaf.entry)
             .collect())
     }
 
@@ -250,6 +266,14 @@ impl Feed {
             .expect("单份清单")
     }
 
+    fn package_url(&self, path: &str) -> String {
+        // 在目录的查询参数和片段之前追加文件路径，保留原始签名参数。
+        let (dir, suffix) = self
+            .flat
+            .split_at(self.flat.find(['?', '#']).unwrap_or(self.flat.len()));
+        format!("{}{path}{suffix}", dir.trim_end_matches('/'))
+    }
+
     pub fn manifests_batch<'a>(
         &self,
         releases: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -257,7 +281,7 @@ impl Feed {
     ) -> Result<Vec<Result<Vec<u8>>>> {
         let requests = releases.into_iter().map(|(id, version)| -> Result<_> {
             let (id, version) = (segment(id)?, segment(version)?);
-            let url = format!("{}{FLAT}/{id}/{version}/{id}.nuspec", self.base);
+            let url = self.package_url(&format!("/{id}/{version}/{id}.nuspec"));
             Ok(self.network.prepare(&url, 256 * 1024)?)
         });
         Ok(island_http::batch(requests, cancel)?
@@ -266,13 +290,25 @@ impl Feed {
             .collect())
     }
 
-    pub fn download(&self, id: &str, version: &str) -> Result<Vec<u8>> {
-        let (id, version) = (segment(id)?, segment(version)?);
-        let url = format!("{}{FLAT}/{id}/{version}/{id}.{version}.nupkg", self.base);
-        Ok(self.network.bytes(&url, PACKAGE_LIMIT)?)
+    pub fn download(&self, id: &str, release: &Release) -> Result<Vec<u8>> {
+        let (id, version) = (segment(id)?, segment(&release.entry.version)?);
+        let path = format!("/{id}/{version}/{id}.{version}.nupkg");
+        // NuShelf 在两层重复原站地址，不能让它覆盖另一层的镜像或独立包目录。
+        let original = format!("{}{FLAT}{path}", self.base);
+        let url = [&release.package_content, &release.entry.package_content]
+            .into_iter()
+            .flatten()
+            .find(|&url| !url.is_empty() && url != &original)
+            .cloned()
+            .unwrap_or_else(|| self.package_url(&path));
+        Ok(self.network.bytes(&url, MAX_PACKAGE)?)
     }
 
-    pub fn icon_url(&self, id: &str, version: &str) -> Result<String> {
+    pub fn icon_url(&self, id: &str, version: &str, release: Option<&Release>) -> Result<String> {
+        let link = release.and_then(|r| r.entry.icon_url.as_ref());
+        if let Some(url) = link.filter(|url| !url.is_empty()) {
+            return Ok(url.clone());
+        }
         let (id, version) = (segment(id)?, segment(version)?);
         Ok(format!("{}{ASSETS}/{id}/{version}/icon", self.base))
     }
@@ -292,7 +328,7 @@ impl Feed {
     /// 新发布或该版本已经存在时均返回成功；调用方须回读并核对发行包。
     pub fn publish(&self, data: &[u8], api_key: &str) -> Result<()> {
         ensure!(
-            !data.is_empty() && data.len() as u64 <= PACKAGE_LIMIT,
+            !data.is_empty() && data.len() as u64 <= MAX_PACKAGE,
             "插件包为空或过大"
         );
         write(&format!("{}{PUBLISH}", self.base), api_key, Some(data))

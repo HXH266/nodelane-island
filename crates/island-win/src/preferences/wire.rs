@@ -517,56 +517,72 @@ mod tests {
     }
 
     #[test]
-    fn welcome_and_selected_tickets_round_trip_before_settings_activation() -> io::Result<()> {
-        use island_core::prefs::{store::Action, window::Target};
+    fn activation_targets_and_store_commands_round_trip() -> io::Result<()> {
+        use island_core::prefs::{
+            store::{Action, Item},
+            window::Target,
+        };
+        let paths = vec![PathBuf::from(r"C:\插件\一.island"), "二.island".into()];
+        let targets = [
+            (1, Target::Welcome),
+            (2, Target::Settings("test".into())),
+            (3, Target::PluginUpdates),
+            (4, Target::Import(paths.clone())),
+        ];
+        let mut pipe = std::collections::VecDeque::new();
         let mut out = Output::default();
-        let mut bytes = Vec::new();
-        out.down(
-            &mut bytes,
-            &Down::Start("test".into(), Target::Home, None, None),
-        )?;
-        out.down(&mut bytes, &Down::Activate(1, Target::Welcome))?;
-        out.down(
-            &mut bytes,
-            &Down::Activate(2, Target::Settings("test".into())),
-        )?;
-        out.down(&mut bytes, &Down::Activate(3, Target::PluginUpdates))?;
+        let start = Down::Start("test".into(), Target::Home, None, None);
+        out.down(&mut pipe, &start)?;
+        for (id, target) in targets.clone() {
+            out.down(&mut pipe, &Down::Activate(id, target))?;
+        }
         let mut inbox = Inbox::default();
-        let mut pipe = bytes.as_slice();
         assert!(matches!(
             inbox.down(&mut pipe)?,
             Down::Start(_, Target::Home, _, _)
         ));
-        assert!(matches!(
-            inbox.down(&mut pipe)?,
-            Down::Activate(1, Target::Welcome)
-        ));
-        assert!(
-            matches!(inbox.down(&mut pipe)?, Down::Activate(2, Target::Settings(id)) if &*id == "test")
-        );
-        assert!(matches!(
-            inbox.down(&mut pipe)?,
-            Down::Activate(3, Target::PluginUpdates)
-        ));
-        bytes.clear();
-        out.send(&mut bytes, &Up::Activated(1), MAX_COMMAND, false)?;
-        assert!(matches!(Up::read(&mut bytes.as_slice())?, Up::Activated(1)));
-        bytes.clear();
+        for expected in targets {
+            let Down::Activate(id, target) = inbox.down(&mut pipe)? else {
+                panic!()
+            };
+            assert_eq!((id, target), expected);
+        }
+        out.send(&mut pipe, &Up::Activated(1), MAX_COMMAND, false)?;
+        assert!(matches!(Up::read(&mut pipe)?, Up::Activated(1)));
+
         let tickets = vec!["a".repeat(64), "b".repeat(64)];
         let commands = vec![
             Command::Store(Action::InstallSelected(tickets.clone())),
+            Command::Store(Action::Import(paths.clone())),
+            Command::Store(Action::InstallLocal(tickets.clone())),
             Command::Store(Action::ShowScreenshots(false)),
             Command::Store(Action::PluginAutoUpdate("probe".into(), true)),
         ];
-        out.send(&mut bytes, &Up::Batch(1, commands), MAX_COMMAND, false)?;
-        let Up::Batch(1, commands) = Up::read(&mut bytes.as_slice())? else {
+        out.send(&mut pipe, &Up::Batch(1, commands), MAX_COMMAND, false)?;
+        let Up::Batch(1, commands) = Up::read(&mut pipe)? else {
             panic!()
         };
         assert!(matches!(&commands[..], [
             Command::Store(Action::InstallSelected(got)),
+            Command::Store(Action::Import(p)),
+            Command::Store(Action::InstallLocal(local)),
             Command::Store(Action::ShowScreenshots(false)),
             Command::Store(Action::PluginAutoUpdate(id, true))
-        ] if got == &tickets && id == "probe"));
+        ] if got == &tickets && p == &paths && local == &tickets && id == "probe"));
+
+        let mut snapshot = Snapshot::default();
+        Arc::make_mut(&mut snapshot.store).imports.push(Item {
+            source: "一.island".into(),
+            ticket: tickets[0].clone(),
+            ..Default::default()
+        });
+        out.down(&mut pipe, &Down::Data(Box::new((1, snapshot))))?;
+        let Down::Data(data) = inbox.down(&mut pipe)? else {
+            panic!()
+        };
+        let imported = &data.1.store.imports[0];
+        assert_eq!(imported.ticket, tickets[0]);
+        assert_eq!(imported.source, "一.island");
         Ok(())
     }
 

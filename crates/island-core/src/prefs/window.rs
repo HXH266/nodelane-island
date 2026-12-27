@@ -26,7 +26,7 @@ pub enum Target {
     #[default]
     Home,
     About,
-    Import(PathBuf),
+    Import(Vec<PathBuf>),
     Channel(ChannelId),
     Diagnostic(Arc<str>),
     Settings(Arc<str>),

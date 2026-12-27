@@ -133,6 +133,8 @@ pub struct Catalog {
     pub show_screenshots: bool,
     pub managed: BTreeSet<String>,
     pub detail: Option<Item>,
+    /// 多包导入预览，与详情互斥；本地路径只留在宿主。
+    pub imports: Vec<Item>,
     /// 按插件 ID 占用安装位，换筛选、换票据或重新开窗仍能识别同一插件。
     pub installing: BTreeMap<String, String>,
     /// 消息可能合并，按原票据分别确认已离开列表的结果。
@@ -162,6 +164,7 @@ impl Default for Catalog {
             show_screenshots: DEFAULT_SHOW_SCREENSHOTS,
             managed: BTreeSet::new(),
             detail: None,
+            imports: vec![],
             installing: BTreeMap::new(),
             install_results: BTreeMap::new(),
             more: false,
@@ -193,7 +196,7 @@ pub enum Action {
         url: String,
     },
     CloseDetail,
-    Import(PathBuf),
+    Import(Vec<PathBuf>),
     Install(String),
     Uninstall(String),
     /// 只确认本次列表中的更新票据，服务端逐项复核。
@@ -201,6 +204,8 @@ pub enum Action {
     AutoUpdate(bool),
     /// 仅确认当前发现结果中的新装票据，不能用于更新或选源。
     InstallSelected(Vec<String>),
+    /// 仅确认本次多包导入预览中的本地新装和更新。
+    InstallLocal(Vec<String>),
     ShowScreenshots(bool),
     /// 允许自动更新时移除该 ID 的例外，仍遵循总开关。
     PluginAutoUpdate(String, bool),
@@ -210,7 +215,9 @@ impl Action {
     pub fn install_tickets(&self) -> &[String] {
         match self {
             Self::Install(ticket) => std::slice::from_ref(ticket),
-            Self::InstallSelected(tickets) | Self::UpdateAll(tickets) => tickets,
+            Self::InstallSelected(tickets)
+            | Self::InstallLocal(tickets)
+            | Self::UpdateAll(tickets) => tickets,
             _ => &[],
         }
     }

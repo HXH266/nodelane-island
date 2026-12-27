@@ -160,7 +160,7 @@ pub(crate) fn start(
     let menu_state = tray.clone();
     let action = move |action| match action {
         Action::Preferences => Ok(window.open(Target::Home)?),
-        Action::Import(path) => Ok(window.open(Target::Import(path))?),
+        Action::Import(path) => Ok(window.open(Target::Import(vec![path]))?),
         Action::ReloadAll => reload_all(),
         Action::VisibilityChanged => {
             window.refresh();

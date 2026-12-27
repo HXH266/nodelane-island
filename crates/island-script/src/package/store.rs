@@ -1,6 +1,5 @@
 use super::{
-    Asset, Error, Files, ICON, MIB, README, Screenshot, Store, check_digest, files, https, sha256,
-    text,
+    Asset, Error, Files, ICON, MIB, README, Screenshot, Store, check_digest, files, sha256, text,
 };
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use island_core::prefs::store::StoreImage;
@@ -9,53 +8,16 @@ use std::{
     io::{self, Cursor},
     path::Path,
 };
-use url::{Host, Url};
 
 const MAX_SCREENSHOTS: usize = 16;
 // 更新说明同时写入签名正文和 XML，给同一清单中的截图等资料留出空间。
 const MAX_NOTES: usize = 16 * 1024;
 
-fn screenshot(url: &str, alt: &str) -> Result<(), Error> {
+fn screenshot_alt(alt: &str) -> Result<(), Error> {
     if alt.trim().is_empty() || alt.chars().any(char::is_control) {
         return Err(Error::Invalid("截图缺少有效替代文本"));
     }
-    public_https_url(url)?;
     Ok(())
-}
-
-/// 清单和下载共用直链校验，保留 CDN 查询参数。仅检查 URL 中明写的主机。
-pub fn public_https_url(value: &str) -> Result<Url, Error> {
-    let invalid = || Error::Invalid("请使用无凭据、无片段的公开 HTTPS 直链");
-    let url = https(value).ok_or_else(invalid)?;
-    // URL 解析后再检查，覆盖短写、十六进制 IPv4 和 IPv4 映射地址。
-    let public = match url.host().ok_or_else(invalid)? {
-        Host::Domain(name) => {
-            let name = name.trim_end_matches('.');
-            name.contains('.')
-                && ![".localhost", ".local", ".internal", ".lan", ".home.arpa"]
-                    .iter()
-                    .any(|suffix| name.ends_with(suffix))
-        }
-        Host::Ipv4(ip) => {
-            !ip.is_private()
-                && !ip.is_loopback()
-                && !ip.is_link_local()
-                && !ip.is_documentation()
-                && !matches!(
-                    ip.octets(),
-                    [0 | 224.., ..] | [100, 64..=127, ..] | [198, 18 | 19, ..] | [192, 0, 0, _]
-                )
-        }
-        Host::Ipv6(ip) => {
-            let [first, second, ..] = ip.segments();
-            (0x2000..0x4000).contains(&first)
-                && !matches!((first, second), (0x2001, 0 | 0xdb8) | (0x2002, _))
-        }
-    };
-    if !public {
-        return Err(invalid());
-    }
-    Ok(url)
 }
 
 fn image(bytes: &[u8], icon: bool) -> Result<(), Error> {
@@ -96,7 +58,7 @@ impl Store {
             return Err(Error::Invalid("截图数量超限"));
         }
         for shot in &self.screenshots {
-            screenshot(&shot.url, &shot.alt)?;
+            screenshot_alt(&shot.alt)?;
             check_digest(shot.size, &shot.sha256, StoreImage::MAX_SCREENSHOT)?;
         }
         Ok(())
@@ -165,7 +127,7 @@ pub(super) fn collect(
             return Err(Error::Invalid("截图数量超限"));
         }
         for Link { url, alt } in links {
-            screenshot(&url, &alt)?;
+            screenshot_alt(&alt)?;
             let bytes = fetch(&url).map_err(Error::Fetch)?;
             if bytes.len() as u64 > StoreImage::MAX_SCREENSHOT {
                 return Err(Error::Invalid("截图过大"));

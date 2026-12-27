@@ -73,7 +73,7 @@ variants!(
     Target,
     Home,
     About,
-    Import(path),
+    Import(paths),
     Channel(id),
     Diagnostic(id),
     Settings(id),
@@ -401,6 +401,7 @@ record!(
     show_screenshots,
     managed,
     detail,
+    imports,
     installing,
     install_results,
     more,
@@ -422,14 +423,15 @@ variants!(
     History(ticket),
     Choose { id, url },
     CloseDetail,
-    Import(path),
+    Import(paths),
     Install(ticket),
     Uninstall(id),
     UpdateAll(tickets),
     AutoUpdate(enabled),
     InstallSelected(tickets),
     ShowScreenshots(enabled),
-    PluginAutoUpdate(id, enabled)
+    PluginAutoUpdate(id, enabled),
+    InstallLocal(tickets)
 );
 
 variants!(

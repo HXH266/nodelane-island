@@ -9,7 +9,6 @@ pub use archive::read_distribution;
 pub(crate) use files::read_file as read_limited;
 pub use files::{lock_destination, lock_directory, lock_file, move_new, read_locked, replace_file};
 pub use manifest::{verify_manifest, verify_token};
-pub use store::public_https_url;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use island_core::{activity::HOST_ALERT_CHANNEL, prefs::PluginIcon};
@@ -197,7 +196,7 @@ fn text(bytes: &[u8]) -> Result<&str, Error> {
 }
 
 fn https(value: &str) -> Option<Url> {
-    // URL 解析器会自动修复反斜杠、空白及缺失的斜杠，传给回调的原文也须无歧义。
+    // URL 解析器会自动修复反斜杠、空白及缺失的斜杠，@source 的仓库链接须无歧义。
     let (scheme, rest) = value.split_once("://")?;
     let authority = rest.split(['/', '?', '#']).next()?;
     if !scheme.eq_ignore_ascii_case("https")
@@ -403,7 +402,7 @@ pub fn extract(bytes: &[u8], expected: &Verified, dest: &Path) -> Result<(), Err
     files::install(plugin, dest)
 }
 
-/// `fetch` 负责匿名 HTTPS 请求、禁用跳转和下载限额。
+/// `fetch` 按清单直链下载截图，不携带发布凭据，不跟随跳转，并限制下载大小。
 pub fn pack(
     input: &Path,
     seed: &[u8; 32],

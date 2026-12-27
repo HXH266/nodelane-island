@@ -208,7 +208,7 @@ const WELCOME_MARKER: &str = ".island-welcome";
 
 fn startup_target(import: Option<PathBuf>, installation: Option<PathBuf>) -> Option<Target> {
     if let Some(path) = import {
-        return Some(Target::Import(path));
+        return Some(Target::Import(vec![path]));
     }
     installation?
         .join(WELCOME_MARKER)
@@ -503,7 +503,8 @@ mod tests {
         fs::create_dir(&marker)?;
         let file = app.join("测试.island");
         assert!(
-            startup_target(Some(file.clone()), Some(app.clone())) == Some(Target::Import(file))
+            startup_target(Some(file.clone()), Some(app.clone()))
+                == Some(Target::Import(vec![file]))
         );
         assert!(startup_target(None, None).is_none());
         assert!(launch() == Some(Target::Welcome));

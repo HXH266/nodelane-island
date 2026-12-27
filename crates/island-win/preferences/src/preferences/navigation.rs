@@ -7,7 +7,7 @@ use gpui::{Context, Div, FocusHandle, ParentElement, ScrollHandle, Window, prelu
 use gpui_component::WindowExt;
 use island_core::{
     activity::ChannelId,
-    prefs::{PrefsActionEvent, Subview},
+    prefs::{PrefsActionEvent, Subview, store::Action},
 };
 use std::{rc::Rc, sync::Arc};
 
@@ -398,7 +398,12 @@ impl Panel {
         if editing || w.has_active_dialog(cx) {
             // 放弃等待的确认框已持有离开请求，避免把其他直达的提示带到新页面。
             if editing || self.confirming_leave.strong_count() == 0 {
-                self.completed("请先完成当前编辑，再打开目标页面。".into(), cx);
+                let message = if editing && matches!(target, Target::Import(_)) {
+                    "已保留当前编辑。此次未导入插件包，请完成编辑后重新导入。"
+                } else {
+                    "请先完成当前编辑，再打开目标页面。"
+                };
+                self.completed(message.into(), cx);
             }
             return;
         }
@@ -436,7 +441,7 @@ impl Panel {
                 return;
             }
         }
-        let id = match &target {
+        let id = match target {
             Target::Home => return,
             Target::Welcome => {
                 if self.market.welcome.is_none() {
@@ -448,27 +453,21 @@ impl Panel {
                 return;
             }
             Target::About => return self.switch_page(Page::About, w, cx),
-            Target::PluginUpdates => {
-                if self.store_busy() {
-                    self.target = Some((target, menu_focus));
-                } else {
-                    self.switch_page(Page::Plugins, w, cx);
-                    self.open_updates(w, cx);
-                }
+            Target::PluginUpdates if !self.store_busy() => {
+                self.switch_page(Page::Plugins, w, cx);
+                return self.open_updates(w, cx);
+            }
+            Target::Import(paths) if self.store_request.is_none() => {
+                self.switch_page(Page::Plugins, w, cx);
+                return self.show_store(Action::Import(paths), w, cx);
+            }
+            // 导入可与启动检查并行；等待商店回执时只保留最近一次直达。
+            Target::PluginUpdates | Target::Import(_) => {
+                self.target = Some((target, menu_focus));
                 return;
             }
-            Target::Import(path) => {
-                // 已在确认的操作先收到回执；多次唤起只保留最近一次。
-                if self.store_request.is_some() {
-                    self.target = Some((target, menu_focus));
-                } else {
-                    self.switch_page(Page::Plugins, w, cx);
-                    self.open_package(path.clone(), w, cx);
-                }
-                return;
-            }
-            Target::Diagnostic(id) | Target::Settings(id) => id,
-            Target::Channel(channel) => &channel.plugin,
+            Target::Diagnostic(ref id) | Target::Settings(ref id) => id,
+            Target::Channel(ref channel) => &channel.plugin,
         };
         let Some(plugin) = self.snapshot.plugins.iter().find(|p| p.id == *id) else {
             if self.snapshot.scanning {

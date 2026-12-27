@@ -1,4 +1,5 @@
 use super::*;
+use island::feed;
 
 fn parse(args: &[&str]) -> Result<Command> {
     args::parse(args.iter().map(Into::into))

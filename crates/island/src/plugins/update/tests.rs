@@ -12,9 +12,9 @@ const SIGNED: &str = r#"{
             "size":3, "sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
             "signature":"c47909877350a49c42c0b032cde622e71c51dc8b0ec51fad9f919c310c06973a8a7dbfb2b12537f0d5d7c07303147213d1d335818c28e20f9395ee740586c00b"
         }, "windows-x64-zip":{
-            "url":"https://island.nodelane.net/releases/1.10.2/Island-1.10.2-windows-x64.zip",
+            "url":"https://cdn.example.org/archive/portable?version=1.10.2",
             "size":3, "sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-            "signature":"43e789320016883b2502eb09744953e93fa6733890eec401cca81f864231883b965555782a45fec8d3f79f4bccc4395239b4106479fbaf4a53ff23255539aa09"
+            "signature":"03fbbf98b548ff76ff0ac99b884149ff30309284a5cfddd167cc4e2f42d461e90e0ab2ff68ce233c12fad7ffefe0d04469dc770c0331517501849235f9cc680b"
         }}
     }
 }"#;
@@ -23,8 +23,15 @@ const SIGNED: &str = r#"{
 fn each_distribution_uses_only_its_signed_target() -> Result<()> {
     let check = |kind: Kind, data: &str| kind.parse(data.as_bytes(), "1.0.0", KEY);
     let old = SIGNED.replace("windows-x64-zip", "unrelated");
-    assert!(matches!(check(Kind::Zip, &old)?, AppUpdate::Unpublished));
-    assert!(check(Kind::Zip, &SIGNED.replace(".zip", ".zip?v=2")).is_err());
+    assert!(matches!(
+        check(Kind::Zip, &old)?,
+        (AppUpdate::Unpublished, None)
+    ));
+    assert_eq!(
+        check(Kind::Zip, SIGNED)?.1.unwrap(),
+        "https://cdn.example.org/archive/portable?version=1.10.2"
+    );
+    assert!(check(Kind::Zip, &SIGNED.replace("?version=", "?other=")).is_err());
     for (target, kind, other) in [
         ("windows-x64", Kind::Setup, Kind::Zip),
         ("windows-x64-zip", Kind::Zip, Kind::Setup),
@@ -33,7 +40,10 @@ fn each_distribution_uses_only_its_signed_target() -> Result<()> {
         index["latest"]["targets"][target] = false.into();
         let data = index.to_string();
         assert!(check(kind, &data).is_err());
-        assert!(matches!(check(other, &data)?, AppUpdate::Available(..)));
+        assert!(matches!(
+            check(other, &data)?,
+            (AppUpdate::Available(..), Some(_))
+        ));
     }
     // ZIP 地址正确也不能复用安装版的签名。
     let mut index: serde_json::Value = serde_json::from_str(SIGNED)?;
@@ -44,20 +54,32 @@ fn each_distribution_uses_only_its_signed_target() -> Result<()> {
 }
 
 #[test]
+fn regional_download_url_changes_only_the_location() -> Result<()> {
+    let direct = "http://mirror.local/file?id=1&token=a%2Bb";
+    let mut index: serde_json::Value = serde_json::from_str(SIGNED)?;
+    index["latest"]["targets"]["windows-x64"]["downloadUrl"] = direct.into();
+    let update = Kind::Setup.parse(index.to_string().as_bytes(), "1.0.0", KEY)?;
+    let (AppUpdate::Available(setup, ..), Some(url)) = update else {
+        panic!("缺少镜像下载地址")
+    };
+    assert_eq!(url, direct);
+    verify(&setup, b"abc")?;
+    assert!(verify(&setup, b"bad").is_err());
+    Ok(())
+}
+
+#[test]
 fn only_explicit_empty_or_signed_stable_is_valid() -> Result<()> {
     let check = |data: &str| Kind::Setup.parse(data.as_bytes(), "2.0.0", KEY);
     let empty = r#"{"schema":1,"channel":"stable","latest":null}"#;
-    assert!(matches!(check(empty)?, AppUpdate::Unpublished));
+    assert!(matches!(check(empty)?, (AppUpdate::Unpublished, None)));
     assert!(check(r#"{"schema":1,"channel":"stable"}"#).is_err());
-    assert!(matches!(check(SIGNED)?, AppUpdate::Current));
+    assert!(matches!(check(SIGNED)?, (AppUpdate::Current, None)));
     assert!(
         Kind::Setup
             .parse(SIGNED.as_bytes(), "1.0.0", PUBLIC_KEY)
             .is_err()
     );
-    // 截图允许 CDN 查询参数，安装包仍须在验签前逐字匹配规范地址。
-    let query = SIGNED.replace("-setup.exe", "-setup.exe?v=2");
-    assert!(matches!(check(&query), Err(e) if e.to_string().contains("更新包地址")));
     for (old, new) in [
         ("schema\":1", "schema\":2"),
         ("stable", "beta"),
@@ -98,7 +120,7 @@ fn a_failed_check_wakes_preferences_and_can_retry() -> Result<()> {
     assert!(service.changed.wait_or_cancel(&cancel)?);
     assert!(matches!(service.snapshot(), AppUpdate::Failed(e) if e == "离线"));
     service.start(&mut service.lock(), |service| {
-        service.lock().update = Kind::Setup.parse(SIGNED.as_bytes(), "1.9.9", KEY)?;
+        service.lock().update = Kind::Setup.parse(SIGNED.as_bytes(), "1.9.9", KEY)?.0;
         Ok(())
     });
     assert!(service.changed.wait_or_cancel(&cancel)?);
@@ -109,7 +131,10 @@ fn a_failed_check_wakes_preferences_and_can_retry() -> Result<()> {
 fn offered(kind: Kind) -> Result<(Arc<Service>, Installer)> {
     let mut service = Service::new()?;
     Arc::get_mut(&mut service).unwrap().kind = kind;
-    service.lock().update = kind.parse(SIGNED.as_bytes(), "1.0.0", KEY)?;
+    {
+        let mut state = service.lock();
+        (state.update, state.download_url) = kind.parse(SIGNED.as_bytes(), "1.0.0", KEY)?;
+    }
     let AppUpdate::Available(installer, _, UpdateStage::Offered) = service.snapshot() else {
         panic!("测试清单须有新版");
     };
@@ -206,10 +231,7 @@ fn only_the_active_download_can_publish_and_schedule_the_signed_zip() -> Result<
 fn bad_or_incomplete_download_never_replaces_an_existing_file() -> Result<()> {
     let dir = std::env::current_exe()?.with_extension(format!("update-{}", std::process::id()));
     fs::create_dir(&dir)?;
-    let AppUpdate::Available(setup, ..) = Kind::Setup.parse(SIGNED.as_bytes(), "1.0.0", KEY)?
-    else {
-        panic!("测试清单须有新版");
-    };
+    let (_, setup) = offered(Kind::Setup)?;
     let path = dir.join(Kind::Setup.filename(&setup.version));
     let publish = package::lock_directory(&dir, true)?;
     assert!(should_notify(&dir, "1.9.3")?);

@@ -43,6 +43,7 @@ const DOWNLOAD_LIMIT: usize = 2;
 const AUTO_UPDATE: &str = "plugin_auto_update";
 const EXCLUDED: &str = "plugin_auto_update_excluded";
 const SHOW_SCREENSHOTS: &str = "store_show_screenshots";
+const IMPORT_CHANGED: &str = "安装记录已变化，请重新导入";
 
 #[derive(PartialEq)]
 struct Preferences {
@@ -352,6 +353,13 @@ struct Detail {
     item: Item,
 }
 
+#[derive(Default)]
+struct Import {
+    item: Item,
+    // 坏包只有展示行。有效包只留选中的清单和路径，确认时逐个重读。
+    file: Option<(Candidate, PathBuf)>,
+}
+
 struct Download {
     candidate: Candidate,
     original: Option<Record>,
@@ -365,13 +373,15 @@ impl Download {
         let feed = self.feed.as_ref().context("插件源离线，请刷新")?;
         let r = &self.candidate.package.release;
         // 下架不会删除包文件。静默检查撤销在线确认后，取包前先复查上架状态。
-        if !self.checked {
-            ensure!(
-                feed.versions(&r.id)?.iter().any(|v| v.version == r.version),
-                "发行信息已变化，请刷新"
-            );
+        let refreshed;
+        let listing = if self.checked {
+            self.candidate.listing()
+        } else {
+            refreshed = feed.versions(&r.id)?;
+            refreshed.iter().find(|v| v.entry.version == r.version)
         }
-        feed.download(&r.id, &r.version)
+        .context("发行信息已变化，请刷新")?;
+        feed.download(&r.id, listing)
             .with_context(|| format!("从「{}」下载失败", self.candidate.source.name))
     }
 }
@@ -419,6 +429,8 @@ struct State {
     discovery_order: Vec<String>,
     filter: Option<String>,
     detail: Option<Detail>,
+    imports: Vec<Import>,
+    import_serial: u64,
     error: Option<String>,
     scan_error: Option<String>,
     downloads: BTreeMap<String, Arc<Download>>,
@@ -455,6 +467,8 @@ impl State {
             discovery_order: vec![],
             filter: None,
             detail: None,
+            imports: vec![],
+            import_serial: 0,
             error: None,
             scan_error: None,
             downloads: BTreeMap::new(),
@@ -517,11 +531,21 @@ impl State {
         })
     }
 
-    fn action(&mut self, action: Action) {
+    fn action(&mut self, mut action: Action) {
         let refresh = matches!(action, Action::Refresh | Action::RefreshAll);
         if !action.quiet() {
             self.shared.lock().queued -= 1;
             self.error = None;
+            // 已安装项不能重试，重放票据也要保留原来的启用错误。
+            if let Action::InstallLocal(tickets) = &mut action {
+                let installed: BTreeSet<_> = self
+                    .imports
+                    .iter()
+                    .filter(|i| i.item.status == Status::Installed)
+                    .map(|i| &i.item.ticket)
+                    .collect();
+                tickets.retain(|t| !installed.contains(t));
+            }
             // 重试时先清除旧回执，批次里失效的票据不能沿用上次的成功结果。
             for ticket in action.install_tickets() {
                 self.install_results.remove(ticket);
@@ -608,12 +632,33 @@ impl State {
     }
 
     fn records(&mut self) -> Result<bool> {
-        let records = managed::scan(&self.root)?
+        let records: BTreeMap<_, _> = managed::scan(&self.root)?
             .into_iter()
             .map(|r| (r.id.clone(), r))
             .collect();
         if self.records == records {
             return Ok(false);
+        }
+        // 替换预览所依据的安装记录前，作废变更项；清理退役目录不改变当前发行包。
+        for Import { item, file } in &mut self.imports {
+            let current = records.get(&item.id).and_then(|r| r.current.as_ref());
+            if item.status != Status::Busy
+                && current == self.records.get(&item.id).and_then(|r| r.current.as_ref())
+            {
+                continue;
+            }
+            item.installed = current.map(|r| r.version.clone());
+            // 只确认本次写入的清单，外部安装同一份包也会使旧预览失效。
+            if let Some((candidate, _)) = file
+                && item.status == Status::Busy
+                && current.is_some_and(|r| r.manifest == candidate.package.token)
+            {
+                item.status = Status::Installed;
+            } else {
+                item.status = Status::Incompatible;
+                item.error = Some(IMPORT_CHANGED.into());
+                item.ticket.clear();
+            }
         }
         self.records = records;
         for origin in self.origins.values_mut() {
@@ -831,6 +876,11 @@ impl State {
             show_screenshots: prefs.show_screenshots,
             managed,
             detail: self.detail.as_ref().map(|d| decorate(d.item.clone())),
+            imports: self
+                .imports
+                .iter()
+                .map(|i| decorate(i.item.clone()))
+                .collect(),
             installing: self
                 .downloads
                 .iter()
@@ -1020,7 +1070,7 @@ impl State {
                 );
             }
             let current = job.original.as_ref().and_then(|r| r.current.as_ref());
-            self.apply_package(candidate, &bytes, current)
+            self.apply_package(candidate, &bytes, current).flatten()
         });
         // 启用设置写入失败时安装记录也可能已经生效。
         let result = self.records().and(result);
@@ -1030,28 +1080,23 @@ impl State {
         );
     }
 
+    // Manual 和 Update 成功时记录已替换（只有 Initial 会跳过），内层单独返回启用结果。
     fn apply_package(
         &self,
         c: &Candidate,
         bytes: &[u8],
         current: Option<&managed::Release>,
-    ) -> Result<()> {
-        let id = &c.package.release.id;
-        if !c.install(
-            &self.root,
-            bytes,
-            current.map_or(Mode::Manual, Mode::Update),
-        )? {
-            return Ok(());
-        }
+    ) -> Result<Result<()>> {
+        let mode = current.map_or(Mode::Manual, Mode::Update);
+        c.install(&self.root, bytes, mode)?;
         let enabled = if current.is_none() {
-            enable_new(&self.config, id)
+            enable_new(&self.config, &c.package.release.id)
         } else {
             Ok(())
         };
         // 在线安装和本地导入共用热重载；是否启动由现有启用与隔离策略决定。
         (self.refresh)();
-        enabled
+        Ok(enabled)
     }
 
     fn update_all(&mut self, mut tickets: BTreeSet<String>) -> Result<()> {
@@ -1109,6 +1154,52 @@ impl State {
         Ok(())
     }
 
+    fn apply_local(&self, c: &Candidate, bytes: &[u8]) -> Result<Result<()>> {
+        let id = &c.package.release.id;
+        let current = self.records.get(id).and_then(|r| r.current.as_ref());
+        ensure!(!self.downloads.contains_key(id), "该插件正在安装");
+        ensure!(
+            current.is_none_or(|old| c.can_update(&old.version)),
+            "此包无法安装"
+        );
+        self.apply_package(c, bytes, current)
+    }
+
+    fn install_local(&mut self, tickets: Vec<String>) -> Result<()> {
+        let mut pending = BTreeSet::from_iter(tickets);
+        self.records()?;
+        // 只认当前预览，失效票据不能转交在线安装。每个 ID 至多安装一次。
+        let mut imports = std::mem::take(&mut self.imports);
+        for Import { item, file } in &mut imports {
+            if self.shared.stopping.load(Ordering::Acquire) {
+                break;
+            }
+            if let Some((candidate, path)) = file
+                && item.status != Status::Conflict
+                && pending.remove(&candidate.ticket)
+            {
+                // 预览失效后仍按原票据回执。解包时会核对原签名清单和包内文件。
+                let result = if item.ticket.is_empty() {
+                    Err(anyhow::anyhow!(IMPORT_CHANGED))
+                } else {
+                    package::read_file(path)
+                        .context("无法读取插件包")
+                        .and_then(|bytes| self.apply_local(candidate, &bytes))
+                        .inspect(|_| item.status = Status::Busy)
+                        .flatten()
+                };
+                self.install_results.insert(
+                    candidate.ticket.clone(),
+                    result.map_err(|e| format!("{}：{e:#}", item.name)),
+                );
+            }
+        }
+        self.imports = imports;
+        self.records()?;
+        ensure!(pending.is_empty(), "部分插件包已变化，请重新导入");
+        Ok(())
+    }
+
     fn install(&mut self, ticket: &str) -> Result<()> {
         if self
             .detail
@@ -1117,23 +1208,12 @@ impl State {
         {
             self.records()?;
             let detail = self.detail.as_ref().expect("已确认本地包详情");
-            let c = &detail.selected;
-            let record = self.records.get(&detail.item.id);
-            ensure!(
-                !self.downloads.contains_key(&detail.item.id),
-                "该插件正在安装"
-            );
-            ensure!(
-                matches!(c.item(record).status, Status::Install | Status::Update),
-                "此包无法安装"
-            );
-            let result = self.apply_package(
-                c,
+            let result = self.apply_local(
+                &detail.selected,
                 detail.local.as_deref().expect("local import"),
-                record.and_then(|r| r.current.as_ref()),
             );
             self.records()?;
-            result?;
+            result.flatten()?;
             self.install_results.insert(ticket.to_owned(), Ok(()));
             Ok(())
         } else {
@@ -1200,6 +1280,73 @@ impl State {
         Ok(())
     }
 
+    fn import(&mut self, paths: Vec<PathBuf>) -> Result<()> {
+        self.detail = None;
+        self.imports.clear();
+        // 关窗时回执仍可能在途，等下一次导入再释放上一批本地结果。
+        self.install_results
+            .retain(|ticket, _| !ticket.starts_with("local:"));
+        self.import_serial += 1;
+        self.records()?;
+        let single = paths.len() == 1;
+        let mut ids = BTreeMap::new();
+        for path in paths {
+            if self.shared.stopping.load(Ordering::Acquire) {
+                break;
+            }
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let read = || -> Result<_> {
+                let bytes = package::read_file(&path)?;
+                Ok((Candidate::local(&bytes, &name)?, bytes))
+            };
+            let (mut candidate, bytes) = match read() {
+                Ok(data) => data,
+                Err(e) if single => return Err(e),
+                Err(e) => {
+                    self.imports.push(Import {
+                        item: Item {
+                            source: name.to_string(),
+                            name: name.into_owned(),
+                            status: Status::Incompatible,
+                            error: Some(e.to_string()),
+                            ..Default::default()
+                        },
+                        file: None,
+                    });
+                    continue;
+                }
+            };
+            // 同一清单在本次预览内合并，重开后不能再用旧确认。
+            candidate.ticket = format!("local:{}:{}", self.import_serial, candidate.ticket);
+            let id = &candidate.package.release.id;
+            let record = self.records.get(id);
+            if single {
+                let item = candidate.item(record);
+                self.open(candidate, item, Some(bytes));
+                return Ok(());
+            }
+            // 同一 ID 固定在首次出现的位置。只让更优候选替换原路径和旧版冲突。
+            let index = *ids.entry(id.clone()).or_insert_with(|| {
+                self.imports.push(Import::default());
+                self.imports.len() - 1
+            });
+            let row = &mut self.imports[index];
+            let previous = row.file.as_ref().map(|(c, _)| c);
+            let choices = previous.into_iter().chain([&candidate]);
+            let (_, mut item) = select(choices, record, None, |_| false).expect("至少有本次候选");
+            if item.status == Status::Conflict {
+                row.item.status = Status::Conflict;
+                row.item.error = Some("此版本有不同的签名清单，请只导入其中一个包".into());
+                row.item.ticket.clear();
+            } else if previous.is_none_or(|c| c.ticket != item.ticket) {
+                item.sources.clear();
+                row.item = item;
+                row.file = Some((candidate, path));
+            }
+        }
+        Ok(())
+    }
+
     fn open(&mut self, candidate: Candidate, mut item: Item, local: Option<Vec<u8>>) {
         let feed = self.feed(&candidate);
         item.image = assets::icon(&candidate, feed, local.as_deref());
@@ -1237,14 +1384,15 @@ impl State {
         let cancel = self.shared.lock().history.clone();
         let manifests = feed.manifests_batch(
             page.iter()
-                .map(|(_, v)| (item.id.as_str(), v.version.as_str())),
+                .map(|(_, v)| (item.id.as_str(), v.entry.version.as_str())),
             Some(&cancel),
         );
         if cancel.is_cancelled() {
             return Ok(());
         }
         // 旧清单仅用于展示，不参与选版或授予安装资格。
-        for ((_, release), xml) in page.iter().zip(manifests?) {
+        for ((_, listing), xml) in page.iter().zip(manifests?) {
+            let release = &listing.entry;
             let notes = xml
                 .ok()
                 .and_then(|bytes| source::verified(&bytes, &item.id, &release.version))
@@ -1333,19 +1481,10 @@ impl State {
             Action::Choose { id, url } => self.details(id, Some(url))?,
             Action::CloseDetail => {
                 self.detail = None;
+                self.imports.clear();
                 self.shared.lock().history = Arc::default();
             }
-            Action::Import(path) => {
-                self.detail = None;
-                let bytes = island_script::package::read_file(&path)?;
-                let name = path
-                    .file_name()
-                    .context("缺少插件包文件名")?
-                    .to_string_lossy();
-                let candidate = Candidate::local(&bytes, &name)?;
-                let item = candidate.item(self.records.get(&candidate.package.release.id));
-                self.open(candidate, item, Some(bytes));
-            }
+            Action::Import(paths) => self.import(paths)?,
             Action::Install(ticket) => {
                 // 重复提交同一票据时，仍由原下载回执，不提前报错。
                 if let Err(e) = self.install(&ticket)
@@ -1358,6 +1497,7 @@ impl State {
                 }
             }
             Action::InstallSelected(tickets) => self.install_selected(tickets)?,
+            Action::InstallLocal(tickets) => self.install_local(tickets)?,
             Action::UpdateAll(tickets) => self.update_all(tickets.into_iter().collect())?,
             Action::AutoUpdate(enabled) => {
                 self.set_flag(AUTO_UPDATE, DEFAULT_AUTO_UPDATE, enabled)?;
@@ -1384,6 +1524,7 @@ impl State {
     }
 
     fn details(&mut self, id: String, chosen: Option<String>) -> Result<()> {
+        self.imports.clear();
         let record = self.records.get(&id);
         if let Some((candidate, item)) = self.selected(&id, chosen.as_deref()) {
             self.open(candidate.clone(), item, None);

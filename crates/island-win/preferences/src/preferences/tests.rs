@@ -194,6 +194,21 @@ fn mouse<const N: usize>(prefs: &Preferences, events: [PlatformInput; N]) {
     settle(prefs);
 }
 
+fn drag(prefs: &Preferences, x: f32, y: f32, end_x: f32, end_y: f32) {
+    mouse(
+        prefs,
+        [
+            down(x, y),
+            PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                position: point(px(end_x), px(end_y)),
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            }),
+            up(end_x, end_y),
+        ],
+    );
+}
+
 pub(super) fn click(prefs: &Preferences, x: f32, y: f32) {
     mouse(prefs, [down(x, y), up(x, y)]);
 }
@@ -214,6 +229,15 @@ fn shot(prefs: &Preferences, name: &str) {
         std::fs::create_dir_all(&dir).unwrap();
         image.save(dir.join(format!("{name}.png"))).unwrap();
     }
+}
+
+fn compact_dark(prefs: &Preferences) {
+    drive(prefs, |p, w, cx| {
+        w.resize(layout::MIN);
+        p.colors = Colors::new(true, None);
+        p.colors.apply(cx);
+        cx.notify();
+    });
 }
 
 fn idle(prefs: &Preferences) {
@@ -434,18 +458,7 @@ fn pages() {
 fn markdown() {
     let (prefs, _rx) = window(Target::Settings("clock".into()));
     let select = |x, y, end_x, end_y| {
-        mouse(
-            &prefs,
-            [
-                down(x, y),
-                PlatformInput::MouseMove(gpui::MouseMoveEvent {
-                    position: point(px(end_x), px(end_y)),
-                    pressed_button: Some(MouseButton::Left),
-                    ..Default::default()
-                }),
-                up(end_x, end_y),
-            ],
-        );
+        drag(&prefs, x, y, end_x, end_y);
         drive(&prefs, |_, w, cx| {
             gpui_base::TextSelection::selected_text(w, cx)
         })
@@ -463,12 +476,7 @@ fn markdown() {
         r"C:\Users\Island\Music\Focus\Sounds\专注计划\轻柔钢琴\结束提示音.wav"
     );
     click(&prefs, 600., 500.);
-    drive(&prefs, |p, w, cx| {
-        w.resize(layout::MIN);
-        p.colors = Colors::new(true, None);
-        p.colors.apply(cx);
-        cx.notify();
-    });
+    compact_dark(&prefs);
     shot(&prefs, "markdown-compact");
     action(&prefs, "code");
     shot(&prefs, "monospace");
@@ -818,7 +826,7 @@ fn plugins() {
     assert!(drive(&prefs, |p, _, _| p
         .install_errors
         .front()
-        .is_some_and(|t| t == "clock:1.2.0")
+        .is_some_and(|(t, _)| t == "clock:1.2.0")
         && p.snapshot.store.updates[1].installed.as_deref()
             == Some("0.1.0")));
     // 另一票据成功后再重试原票据，不能遗漏原错误或误删其他服务的错误。
@@ -1345,20 +1353,180 @@ fn welcome_download_errors() {
     keypress(&prefs, "enter");
     store_receipt(&prefs);
     assert!(drive(&prefs, |p, _, cx| p.snapshot.store.items.is_empty()
-        && p.install_errors == ["timer:1.2.0", "clock:1.2.0"]
+        && p.install_errors
+            .iter()
+            .map(|(t, _)| t)
+            .eq(["timer:1.2.0", "clock:1.2.0"])
         && p.install_error_bar(cx).is_some()));
     prefs.shutdown().unwrap();
+}
+
+const NOTE_PACKAGE: &str = r"C:\测试 目录\随手记.island";
+const PACKAGES: [&str; 4] = [
+    NOTE_PACKAGE,
+    r"C:\计时器.ISLAND",
+    r"C:\损坏.island",
+    r"C:\日程.island",
+];
+
+fn drop_files(prefs: &Preferences, paths: &[&str], cancel: bool) {
+    use gpui::{ExternalPaths, FileDropEvent::*, PlatformInput::FileDrop};
+    // Windows 仅在进入时提供路径。在详情的安装按钮上跨帧拖放，检查松手是否误触。
+    let position = point(px(1050.), px(704.));
+    let paths = ExternalPaths(paths.iter().map(PathBuf::from).collect());
+    mouse(prefs, [FileDrop(Entered { position, paths })]);
+    let end = if cancel { Exited } else { Submit { position } };
+    mouse(prefs, [FileDrop(Pending { position }), FileDrop(end)]);
+}
+
+fn check_note_preview(prefs: &Preferences, rx: &mpsc::Receiver<Command>) {
+    store_receipt(prefs);
+    assert!(
+        matches!(rx.try_recv(), Ok(Command::Store(Action::Import(p))) if p == [PathBuf::from(NOTE_PACKAGE)])
+    );
+    assert!(drive(prefs, |p, _, _| p.market.open()
+        && p.snapshot.store.detail.is_some()));
+}
+
+#[test]
+#[ignore = "私有桌面检查外部文件拖放、批量确认和部分失败重试"]
+fn package_drop() {
+    let gate = Arc::<Mutex<()>>::default();
+    let (prefs, rx) = gated_window(Target::Home, gate.clone());
+    let next = || rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let other = r"C:\测试 目录\说明.txt";
+    // 外部拖动已取消，接下来的窗口内拖动只能调整顺位。
+    click(&prefs, 80., 136.);
+    drop_files(&prefs, &[NOTE_PACKAGE], true);
+    drag(&prefs, 242., 182., 242., 244.);
+    assert!(matches!(next(), Command::Priorities(_)));
+    drop_files(&prefs, &[other], false);
+    assert!(rx.try_recv().is_err());
+    keypress(&prefs, "tab");
+    drop_files(&prefs, &[other, NOTE_PACKAGE], false);
+    check_note_preview(&prefs, &rx);
+    // 在键盘操作后的抽屉上再拖入一批，不应误触原详情的安装。
+    keypress(&prefs, "tab");
+    drop_files(&prefs, &PACKAGES, false);
+    store_receipt(&prefs);
+    assert!(matches!(next(), Command::Store(Action::CloseDetail)));
+    assert!(
+        matches!(next(), Command::Store(Action::Import(p)) if p == PACKAGES.map(PathBuf::from))
+    );
+    assert!(drive(&prefs, |p, _, _| p.snapshot.store.detail.is_none()
+        && p.snapshot.store.imports.len() == PACKAGES.len()));
+    shot(&prefs, "import-batch");
+    compact_dark(&prefs);
+    keypress(&prefs, "enter");
+    assert!(rx.try_recv().is_err());
+    keypress(&prefs, "end");
+    shot(&prefs, "import-batch-compact");
+    keypress(&prefs, "home");
+    let install = || click(&prefs, 600., 447.);
+    let hold = gate.lock().unwrap();
+    for key in ["tab", "tab", "tab", "enter"] {
+        keypress(&prefs, key);
+    }
+    // 先确认键盘已提交，避免后一次点击掩盖键盘失效。
+    assert!(matches!(next(), Command::Store(Action::InstallLocal(t))
+        if t == ["local:notes:1.2.0", "local:timer:1.2.0"]));
+    shot(&prefs, "import-installing");
+    install();
+    drop(hold);
+    store_receipt(&prefs);
+    assert!(rx.try_recv().is_err());
+    assert!(drive(&prefs, |p, _, _| {
+        let store = &p.snapshot.store;
+        store.imports[1].error.is_some()
+            && store.managed.contains("notes")
+            && p.install_errors.is_empty()
+    }));
+    shot(&prefs, "import-partial");
+    install();
+    store_receipt(&prefs);
+    assert!(
+        matches!(next(), Command::Store(Action::InstallLocal(t)) if t == ["local:timer:1.2.0"])
+    );
+    shot(&prefs, "import-complete");
+    install();
+    keypress(&prefs, "escape");
+    assert!(matches!(next(), Command::Store(Action::CloseDetail)));
+    assert!(!drive(&prefs, |p, _, _| p.market.open()));
+}
+
+#[test]
+#[ignore = "私有桌面检查关闭预览取消待导入批次，已提交的安装失败仍逐条提示"]
+fn package_drop_late_error() {
+    let gate = Arc::<Mutex<()>>::default();
+    let (prefs, _rx) = gated_window(Target::Home, gate.clone());
+    let hold = gate.lock().unwrap();
+    drop_files(&prefs, &[NOTE_PACKAGE], false);
+    drop_files(&prefs, &PACKAGES, false);
+    let queued = drive(&prefs, |p, _, _| p.target.is_some());
+    keypress(&prefs, "escape");
+    drop(hold);
+    store_receipt(&prefs);
+    assert!(queued && drive(&prefs, |p, _, _| p.target.is_none() && !p.market.open()));
+
+    drop_files(&prefs, &[PACKAGES[1], r"C:\专注时钟.island"], false);
+    store_receipt(&prefs);
+    let hold = gate.lock().unwrap();
+    click(&prefs, 1000., 708.);
+    keypress(&prefs, "escape");
+    drop(hold);
+    store_receipt(&prefs);
+    assert!(drive(&prefs, |p, _, cx| !p.market.open()
+        && p.install_errors.len() == 2
+        && p.install_error_bar(cx).is_some()));
+    drop_files(&prefs, &[NOTE_PACKAGE, PACKAGES[2]], false);
+    store_receipt(&prefs);
+    assert!(drive(&prefs, |p, _, _| p.snapshot.store.imports.len() == 2
+        && p.snapshot.store.install_results.is_empty()));
+    click(&prefs, 1000., 708.);
+    store_receipt(&prefs);
+    keypress(&prefs, "tab");
+    keypress(&prefs, "tab");
+    for (ticket, reason) in [
+        ("local:timer:1.2.0", "写入安装记录失败，请重试"),
+        ("local:clock:1.2.0", "无法读取插件包"),
+    ] {
+        assert!(drive(&prefs, move |p, _, cx| p
+            .install_errors
+            .front()
+            .is_some_and(|(t, r)| t == ticket && r == reason)
+            && p.install_error_bar(cx).is_some()));
+        keypress(&prefs, "enter");
+    }
+    assert!(drive(&prefs, |p, _, _| p.market.open()
+        && p.snapshot.store.managed.contains("notes")
+        && p.install_errors.is_empty()));
+}
+
+#[test]
+#[ignore = "私有桌面检查拖入插件包时保留草稿，插件拒绝离开时取消导入"]
+fn package_drop_while_editing() {
+    let (prefs, rx) = window(Target::Settings("clock".into()));
+    action(&prefs, "new");
+    drop_files(&prefs, &PACKAGES, false);
+    assert!(drive(&prefs, |p, _, _| p.draft().is_some() && p.target.is_none()));
+    action(&prefs, "cancel");
+    action(&prefs, "pending");
+    drop_files(&prefs, &PACKAGES, false);
+    reject_leave(&prefs);
+    assert!(!rx.try_iter().any(|cmd| matches!(cmd, Command::Store(_))));
 }
 
 #[test]
 #[ignore = "私有桌面检查双击插件包、筛选后更新与自动更新设置"]
 fn package_updates() {
-    let path = PathBuf::from(r"C:\测试 目录\随手记.island");
-    let (prefs, rx) = window(Target::Import(path.clone()));
+    let (prefs, rx) = window(Target::Import(vec![NOTE_PACKAGE.into()]));
+    check_note_preview(&prefs, &rx);
     shot(&prefs, "import");
-    assert!(drive(&prefs, |p, _, _| p.market.open()
-        && p.snapshot.store.detail.is_some()));
-    assert!(matches!(rx.try_recv(), Ok(Command::Store(Action::Import(p))) if p == path));
+    click(&prefs, 1050., 704.);
+    store_receipt(&prefs);
+    assert!(
+        matches!(rx.try_recv(), Ok(Command::Store(Action::Install(t))) if t == "local:notes:1.2.0")
+    );
     keypress(&prefs, "escape");
     prefs.open(Target::PluginUpdates).unwrap();
     settle(&prefs);
@@ -1576,6 +1744,14 @@ fn settings_request_preserves_a_draft_created_by_the_pending_action() {
     }
 }
 
+fn reject_leave(prefs: &Preferences) {
+    assert!(drive(prefs, |p, _, _| p.leaving.is_some() && p.target.is_some()));
+    action(prefs, "reject");
+    assert!(drive(prefs, |p, _, _| p.detail.is_some()
+        && p.leaving.is_none()
+        && p.target.is_none()));
+}
+
 #[test]
 #[ignore = "私有桌面检查等待时的返回、关窗和外部直达"]
 fn slow_plugin() {
@@ -1596,11 +1772,7 @@ fn slow_plugin() {
         .unwrap();
     settle(&prefs);
     shot(&prefs, "waiting");
-    assert!(drive(&prefs, |p, _, _| p.leaving.is_some() && p.target.is_some()));
-    action(&prefs, "reject");
-    assert!(drive(&prefs, |p, _, _| p.detail.is_some()
-        && p.leaving.is_none()
-        && p.target.is_none()));
+    reject_leave(&prefs);
     thread::sleep(Duration::from_millis(350));
     shot(&prefs, "action-rejected");
     // 即使重绘已撤下拒绝提示，也不能再执行旧的直达或普通返回。
@@ -2225,15 +2397,15 @@ fn environment() {
     assert!(drive(&prefs, |p, _, _| p.installing()
         && p.page == Page::About
         && p.detail.is_none()));
-    let path = PathBuf::from(r"C:\测试 目录\升级期间.island");
-    prefs.open(Target::Import(path.clone())).unwrap();
+    let paths = vec![PathBuf::from(r"C:\测试 目录\升级期间.island")];
+    prefs.open(Target::Import(paths.clone())).unwrap();
     settle(&prefs);
     assert!(rx.try_recv().is_err());
     drive(&prefs, |p, w, cx| {
         Arc::make_mut(&mut p.snapshot).environment.update = AppUpdate::Failed("已取消".into());
         p.refresh(None, w, cx);
     });
-    assert!(matches!(next(), Ok(Command::Store(Action::Import(p))) if p == path));
+    assert!(matches!(next(), Ok(Command::Store(Action::Import(p))) if p == paths));
     prefs.shutdown().unwrap();
 }
 
