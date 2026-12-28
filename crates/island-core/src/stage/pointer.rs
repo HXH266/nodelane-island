@@ -661,16 +661,13 @@ impl<M: TextMeasurer> Stage<M> {
             let (monitor, viewport) = self.monitor_at(p);
             let crossed = self.monitors.len() > 1
                 && previous.is_some_and(|old| self.monitor_at(old).0 != monitor);
-            let previous_side = d
-                .taskbar
-                .filter(|_| !crossed)
-                .and_then(Placement::taskbar_side);
+            let side = d.taskbar.and_then(Placement::taskbar_side);
             let taskbar = self
-                .taskbar_at(viewport, p, previous_side)
-                .map(|side| Placement::on_taskbar(monitor, side.fraction()));
+                .taskbar_at(viewport, p, side.filter(|_| !crossed))
+                .map(|side| Placement::on_taskbar(monitor, side.placement().fx));
             let switch = taskbar != d.taskbar;
             let edge = taskbar.map_or_else(
-                || DockEdge::snap(viewport.work, p, old_edge.filter(|_| !crossed), false),
+                || DockEdge::snap(viewport.work, p, old_edge.filter(|_| !crossed)),
                 |placement| placement.edge,
             );
             let anchor = Anchor::Detached(id);
@@ -694,7 +691,8 @@ impl<M: TextMeasurer> Stage<M> {
                     self.parks[&id].size
                 };
                 let park = self.parks.get_mut(&id).expect("拖动中的胶囊");
-                park.center = dragged_center(viewport, p, grab, size, edge);
+                let center = p.dragged_center(grab, size);
+                park.center = edge.map_or(center, |e| e.place(viewport, center, size).midpoint());
                 park.size = size;
             }
             let center = self.parks[&id].center;
@@ -746,39 +744,25 @@ impl<M: TextMeasurer> Stage<M> {
         })
     }
 
-    pub(super) fn dragged_dock(&self, size: Size) -> Rect {
-        let d = self.dock_drag.as_ref().expect("Dock 拖动中");
-        if self.dock_position.taskbar() {
-            return self.dock_rect(size);
-        }
-        let p = self.cursor.unwrap_or(d.viewport.work.midpoint());
-        let center = dragged_center(d.viewport, p, d.grab, size, d.edge);
-        if let Some(edge) = d.edge {
-            self.dock_position_rect(edge.position(d.viewport.work, center), d.viewport, size)
-        } else {
-            Rect::around(center, size)
-        }
-    }
-
     pub(super) fn move_dock(&mut self, p: Point) {
         let viewport = self.monitor_at(p).1;
         let old = self.dock_position;
-        let previous = self.anchor_viewport(Anchor::Dock);
+        let old_edge = old.placement().edge;
+        let d = self.dock_drag.as_mut().expect("Dock 拖动中");
+        let previous = std::mem::replace(&mut d.viewport, viewport);
         let crossed = previous.monitor != viewport.monitor;
         let taskbar = self.taskbar_at(viewport, p, (!crossed && old.taskbar()).then_some(old));
-        let d = self.dock_drag.as_mut().expect("Dock 拖动中");
         // 跨屏时按指针所在工作区预览，不能让旧屏的回差或坐标参与新屏吸附。
-        d.viewport = viewport;
-        let edge = DockEdge::snap(viewport.work, p, d.edge.filter(|_| !crossed), false);
-        self.dock_position =
-            taskbar.unwrap_or_else(|| edge.unwrap_or(old.edge()).position(viewport.work, p));
+        self.dock_position = taskbar.unwrap_or_else(|| {
+            let edge = DockEdge::snap(viewport.work, p, old_edge.filter(|_| !crossed));
+            viewport.dock_position(p, edge)
+        });
         // 工作区改变时保留同屏回差，但须和切换空隙一样立即避开系统按钮。
         let relocate = previous != viewport || old.switches_taskbar(self.dock_position);
-        let changed = relocate || d.edge != edge;
-        d.edge = edge;
         let id = BlobId::Anchor(Anchor::Dock);
         // 起拖和换边都按当前指针重排一次，避免先按原屏的停靠边做一遍布局。
-        if changed
+        if relocate
+            || old_edge != self.edge(Anchor::Dock)
             || self.body(&id).is_some_and(|b| b.drop_target)
             || taskbar.is_none() && self.drags_alert(Anchor::Dock)
         {
@@ -788,53 +772,43 @@ impl<M: TextMeasurer> Stage<M> {
             self.sync(None);
             if relocate {
                 self.snap_to_viewport(Some(Anchor::Dock));
-                return;
             }
-        }
-        // 任务栏内的预览只取决于侧别。工作区内没有附着体时，纯平移只改弹簧目标。
-        if !self.dock_position.taskbar()
-            && let Some(b) = self.body(&id)
-        {
-            let size = Size::new(b.geom.width.target, b.geom.height.target);
-            let center = self.dragged_dock(size).midpoint();
+        } else if taskbar.is_none() {
+            // Dock 总是首个布局目标。纯平移也要同步目标框，否则再次吸附到旧位置时会跳过重排。
+            let last = self.last_targets[0].rect;
+            let rect = self.dock_rect(Size::new(last.width, last.height));
+            self.last_targets[0].rect = rect;
             let b = self.body_mut(&id).expect("Dock 存在");
-            b.geom.x.target = center.x;
-            b.geom.y.target = center.y;
+            b.geom.target(rect, b.geom.radius.target);
         }
     }
 
     fn finish_dock_drag(&mut self, commit: bool) {
-        let d = self.dock_drag.as_mut().expect("Dock 拖动中");
-        let (viewport, original) = (d.viewport, d.original);
+        let d = self.dock_drag.as_ref().expect("Dock 拖动中");
+        let (original, viewport) = (d.original, d.viewport);
         let switched = !commit && original.switches_taskbar(self.dock_position);
         if !commit {
             self.dock_position = original;
-        } else if !self.dock_position.taskbar()
-            && let Some(p) = self.cursor
-            && let Some(edge) = DockEdge::snap(viewport.work, p, d.edge, true)
-        {
-            // 在工作区内部松手时也按最终边重新测量，复用预览的抓取偏移和安全区。
-            d.edge = Some(edge);
-            self.dock_position = edge.position(viewport.work, p);
-            let size = self
-                .capsule(Anchor::Dock, self.owners(Anchor::Dock), None)
-                .1;
-            let actual = self.dragged_dock(size).midpoint();
-            self.dock_position = if original.taskbar()
-                || edge != original.edge()
-                || actual.distance(self.dock_position_rect(original, viewport, size).midpoint())
-                    > 0.5
+        } else if !self.dock_position.taskbar() {
+            // 按抓取点和最终尺寸停放，排除弹簧滞后和横幅的临时避让。拖回原位保留预设。
+            let last = self.last_targets[0].rect;
+            let size = Size::new(last.width, last.height);
+            let rect = self.dock_rect(size);
+            let center = viewport.fit_rect(rect.x, rect.y, size).midpoint();
+            let edge = self.edge(Anchor::Dock);
+            self.dock_position = if !original.taskbar()
+                && original.placement().edge == edge
+                && center.distance(original.rect(viewport, size).midpoint()) <= 0.5
             {
-                edge.position(viewport.work, actual)
-            } else {
                 original
+            } else {
+                viewport.dock_position(center, edge)
             };
         }
         if self.dock_position != original {
             self.reset_positions();
-            self.events.push(StageEvent::Menu(MenuAction::DockPosition(
-                self.dock_position,
-            )));
+            let action = MenuAction::DockPosition(self.dock_position);
+            self.events.push(StageEvent::Menu(action));
         }
         self.dock_drag = None;
         self.last_targets.retain(|t| !t.id.dock());
@@ -871,7 +845,6 @@ impl<M: TextMeasurer> Stage<M> {
                 grab: Point::new(origin.x - center.x, origin.y - center.y),
                 original: self.dock_position,
                 viewport: self.viewport,
-                edge: Some(self.dock_position.edge()),
             });
             self.pressed = None;
             self.density_hover = None;
@@ -1384,20 +1357,4 @@ impl<M: TextMeasurer> Stage<M> {
             self.pending_editor = self.autofocus(anchor);
         }
     }
-}
-
-fn dragged_center(
-    viewport: Viewport,
-    p: Point,
-    grab: Point,
-    size: Size,
-    edge: Option<DockEdge>,
-) -> Point {
-    // 变向后将原抓取偏移收进新轮廓，避免用长边的偏移把短边推离指针。
-    let offset = |v: f32, span: f32| v.clamp(-span * 0.5, span * 0.5);
-    let center = Point::new(
-        p.x - offset(grab.x, size.width),
-        p.y - offset(grab.y, size.height),
-    );
-    edge.map_or(center, |e| e.place(viewport, center, size).midpoint())
 }

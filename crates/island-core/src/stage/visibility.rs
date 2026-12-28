@@ -67,12 +67,15 @@ impl<M: TextMeasurer> Stage<M> {
         &self.hide_policy
     }
 
+    fn dock_on_work_edge(&self) -> bool {
+        self.edge(Anchor::Dock).is_some() && self.taskbar_slot().is_none()
+    }
+
     pub(super) fn foreground_effect(&self, foreground: Foreground) -> Foreground {
         let policy = &self.hide_policy;
         match foreground {
             Foreground::Fullscreen if !policy.fullscreen => Foreground::Normal,
-            // 最大化窗口不占任务栏。空隙失效退回工作区后沿用鼠标移出计时。
-            Foreground::Maximized if !policy.maximized || self.taskbar_slot().is_some() => {
+            Foreground::Maximized if !policy.maximized || !self.dock_on_work_edge() => {
                 Foreground::Normal
             }
             _ => foreground,
@@ -80,14 +83,14 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn can_hide_dock(&self) -> bool {
-        self.auto_hide_dock || self.foreground_effect(self.foreground) == Foreground::Maximized
+        self.auto_hide_dock && self.edge(Anchor::Dock).is_some()
+            || self.foreground_effect(self.foreground) == Foreground::Maximized
     }
 
     pub(super) fn observe_foreground(&mut self, next: Foreground) {
-        // 任务栏内只有实际进入或退出全屏隐藏才需要防抖。
-        // 其余状态直接记下，避免防抖到期时误收起刚退回工作区的 Dock。
+        // 自由停放和任务栏内只对全屏隐藏防抖，避免到期后误收起刚贴边的 Dock。
         if next == self.foreground
-            || self.taskbar_slot().is_some()
+            || !self.dock_on_work_edge()
                 && !self.hide_policy.hides_island(next)
                 && !self.hide_policy.hides_island(self.foreground)
         {

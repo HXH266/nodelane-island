@@ -58,7 +58,7 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     fn position_target(&self, anchor: Anchor) -> Option<PositionTarget> {
-        let (id, v, home, edge, taskbar, ready, dragging) = match anchor {
+        let (id, v, home, placement, ready, dragging) = match anchor {
             Anchor::Dock => {
                 let dock = self.committed_dock_position();
                 let target = self.last_targets.first().filter(|t| t.id.dock());
@@ -67,43 +67,29 @@ impl<M: TextMeasurer> Stage<M> {
                     |t| Size::new(t.rect.width, t.rect.height),
                 );
                 // 拖动预览逐像素改写 dock_position，快照只能使用松手前已提交的位置。
-                let home = if self.dock_drag.is_some() {
+                let dragging = self.dock_drag.is_some();
+                let home = if dragging {
                     self.dock_position_rect(dock, self.viewport, size)
                 } else {
                     self.dock_rect(size)
                 };
-                (
-                    0,
-                    self.viewport,
-                    home,
-                    Some(dock.edge()),
-                    dock.taskbar(),
-                    target.is_some_and(|t| !t.segments.is_empty()),
-                    self.dock_drag.is_some(),
-                )
+                let ready = target.is_some_and(|t| !t.segments.is_empty());
+                (0, self.viewport, home, dock.placement(), ready, dragging)
             }
             Anchor::Detached(id) => {
                 let placement = self.saved_group(id)?.placement;
                 let p = self.parks.get(&id)?;
                 let v = self.anchor_viewport(anchor);
                 // 使用宿主实际排好的原位，不回传策略位移或飞行中的插值坐标。
-                let home = Rect::around(
-                    if p.flight == Flight::Drag {
-                        v.parked(placement, p.size)
-                    } else {
-                        p.center
-                    },
-                    p.size,
-                );
-                (
-                    id.0,
-                    v,
-                    home,
-                    placement.edge,
-                    placement.taskbar,
-                    p.flight == Flight::Parked,
-                    p.flight == Flight::Drag,
-                )
+                let dragging = p.flight == Flight::Drag;
+                let center = if dragging {
+                    v.parked(placement, p.size)
+                } else {
+                    p.center
+                };
+                let home = Rect::around(center, p.size);
+                let ready = p.flight == Flight::Parked;
+                (id.0, v, home, placement, ready, dragging)
             }
             Anchor::More(..) => return None,
         };
@@ -122,7 +108,8 @@ impl<M: TextMeasurer> Stage<M> {
                 .hover
                 .as_ref()
                 .is_some_and(|h| h.blob.moves_with(anchor));
-        let pinned = taskbar || edge == Some(DockEdge::Top) && self.has_top_bar(v);
+        let edge = placement.edge;
+        let pinned = placement.taskbar || edge == Some(DockEdge::Top) && self.has_top_bar(v);
         let compact = ready
             && !self.auto_hide(anchor).is_bar()
             && !self.more_open_at(anchor)

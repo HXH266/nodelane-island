@@ -2203,14 +2203,18 @@ fn environment() {
         next(),
         Ok(Command::Monitor(island_core::MonitorPolicy::Cursor))
     ));
-    drive(&prefs, |p, _, cx| {
-        Arc::make_mut(&mut p.snapshot).environment.dock_position = Custom {
-            edge: island_core::DockEdge::Right,
-            offset: 3500,
-        };
-        cx.notify();
-    });
-    shot(&prefs, "environment-custom");
+    let edge = island_core::DockEdge::Right;
+    for (pos, name) in [
+        (Custom { edge, offset: 3500 }, "environment-custom"),
+        (TaskbarRight, "environment-taskbar"),
+        (Free { x: 3500, y: 6200 }, "environment-free"),
+    ] {
+        drive(&prefs, move |p, _, cx| {
+            Arc::make_mut(&mut p.snapshot).environment.dock_position = pos;
+            cx.notify();
+        });
+        shot(&prefs, name);
+    }
     click(&prefs, 388., 391.);
     let position = || match next() {
         Ok(Command::DockPosition(pos)) => pos,

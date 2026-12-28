@@ -69,7 +69,7 @@ fn home_setting(
 }
 
 pub(super) const AUTO_HIDE_HINT: &str =
-    "适用于停靠区和贴边胶囊。在黑条上停稳 0.2 秒即可恢复。提醒时不隐藏。";
+    "适用于贴边和任务栏内的胶囊。在黑条上停稳 0.2 秒即可恢复。提醒时不隐藏。";
 
 // 选中项和写回共用同一张表，不依赖策略枚举的声明顺序。
 fn selected_index<T: Eq, L>(options: &[(T, L)], value: T) -> usize {
@@ -174,9 +174,11 @@ fn dock_position(
         .use_keyed_state("dock-focus", cx, |_, cx| options.map(|_| cx.focus_handle()))
         .read(cx)
         .clone();
-    let (label, marker, taskbar) = match position {
-        TaskbarLeft => ("任务栏左侧".to_owned(), None, Some(false)),
-        TaskbarRight => ("任务栏右侧".to_owned(), None, Some(true)),
+    let placement = position.placement();
+    let label = match position {
+        TaskbarLeft => "任务栏左侧".to_owned(),
+        TaskbarRight => "任务栏右侧".to_owned(),
+        Free { .. } => "自由停放".to_owned(),
         Custom { edge, offset } => {
             use island_core::DockEdge::*;
             let side = match edge {
@@ -185,24 +187,24 @@ fn dock_position(
                 Left => "左侧",
                 Right => "右侧",
             };
-            (
-                format!("{side} · {}%", (offset + 50) / 100),
-                Some(f32::from(offset) / 10000.),
-                None,
-            )
+            format!("{side} · {}%", (offset + 50) / 100)
         }
-        _ => (
-            options[selected_index(&options, position)].1.to_owned(),
-            None,
-            None,
-        ),
+        _ => options[selected_index(&options, position)].1.to_owned(),
+    };
+    let size = control::DOCK_PILL;
+    let dimensions = |side: bool| {
+        if side {
+            (size.height, size.width)
+        } else {
+            (size.width, size.height)
+        }
     };
     let pill = |side: bool, selected: bool| {
         let ink = if selected { c.accent } else { c.secondary };
-        let size = control::DOCK_PILL;
+        let (w, h) = dimensions(side);
         div()
-            .w(if side { size.height } else { size.width })
-            .h(if side { size.width } else { size.height })
+            .w(w)
+            .h(h)
             .rounded_full()
             .border(stroke::LINE)
             .border_color(ink)
@@ -213,7 +215,7 @@ fn dock_position(
         .enumerate()
         .map(|(i, (value, label))| {
             let selected = value == position;
-            let side = value.edge().vertical();
+            let side = matches!(value, LeftCenter | RightCenter);
             let choose = cx
                 .listener(move |p, _: &ClickEvent, _, cx| p.send(Command::DockPosition(value), cx));
             Radio::new(i)
@@ -285,7 +287,6 @@ fn dock_position(
         .child(mark(px(3.)))
         .child(mark(px(3.)));
     let taskbar = div()
-        .relative()
         .w_full()
         .h(control::DOCK_TASKBAR)
         .flex()
@@ -295,16 +296,8 @@ fn dock_position(
         .border_t(stroke::LINE)
         .border_color(c.line)
         .bg(c.section)
-        .when(taskbar.is_none(), |bar| bar.child(mark(px(5.))).child(tray))
-        .when_some(taskbar, |bar, right| {
-            let marker = pill(false, true)
-                .absolute()
-                .top((control::DOCK_TASKBAR - control::DOCK_PILL.height) / 2.);
-            if right {
-                bar.child(marker.right(space::XS))
-            } else {
-                bar.child(marker.left(space::XS))
-            }
+        .when(!placement.taskbar, |bar| {
+            bar.child(mark(px(5.))).child(tray)
         });
     let frame = div()
         .relative()
@@ -316,25 +309,20 @@ fn dock_position(
         .overflow_hidden()
         .child(screen)
         .child(taskbar)
-        .when_some(marker, |frame, t| {
-            use island_core::DockEdge::*;
-            let edge = position.edge();
-            let along = |span: Pixels| {
-                (span * t - control::DOCK_PILL.width / 2.)
-                    .clamp(space::XXS, span - control::DOCK_PILL.width - space::XXS)
+        .when(!options.iter().any(|&(p, _)| p == position), |frame| {
+            let side = placement.edge.is_some_and(island_core::DockEdge::vertical);
+            let (w, h) = dimensions(side);
+            let at = |span: Pixels, length: Pixels, t: f32| {
+                (span * t - length / 2.).clamp(space::XS, span - length - space::XS)
             };
-            let marker = pill(edge.vertical(), true).absolute();
-            let marker = if edge.vertical() {
-                marker.top(along(px(80.) + space::XXS * 2.))
+            let x = at(control::DOCK_SCREEN, w, placement.fx);
+            let height = px(80.) + space::XXS * 2.;
+            let y = if placement.taskbar {
+                height + (control::DOCK_TASKBAR - h) / 2.
             } else {
-                marker.left(along(control::DOCK_SCREEN))
+                at(height, h, placement.fy)
             };
-            frame.child(match edge {
-                Top => marker.top(space::XS),
-                Bottom => marker.bottom(control::DOCK_TASKBAR + space::XS),
-                Left => marker.left(space::XS),
-                Right => marker.right(space::XS),
-            })
+            frame.child(pill(side, true).absolute().left(x).top(y))
         });
     focus_target(column())
         .items_center()
@@ -677,7 +665,7 @@ impl Panel {
             WindowMode::Maximized => (
                 home_icon::MAX,
                 "最大化时隐藏",
-                "非白名单应用最大化时，工作区内的停靠区缩成小黑条，悬停即可恢复。任务栏内照常显示。",
+                "非白名单应用最大化时，贴在工作区边缘的停靠区缩成小黑条，悬停即可恢复。",
                 policy.maximized,
                 &policy.maximized_allowlist,
             ),

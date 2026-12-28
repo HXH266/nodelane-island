@@ -841,6 +841,14 @@ fn side_dock_readback_keeps_upright_content() -> TestResult {
         );
         d.settle();
         let mut frames = vec![("horizontal", d.capture(None)?)];
+        let drop = Point::new(595., 320.);
+        d.input(Input::Down(d.blob(dock).contour.center, Gesture::Right));
+        d.input(Input::Up(drop));
+        d.input(Input::Leave);
+        d.settle();
+        assert_eq!(d.blob(dock).contour.center, drop);
+        frames.push(("free", d.capture(None)?));
+        assert_idle(&mut d)?;
         d.input(Input::DockPosition(DockPosition::RightCenter));
         d.settle();
         let side = d.capture(None)?;
@@ -898,7 +906,7 @@ fn auto_hide_draws_only_a_black_bar_until_hover() -> TestResult {
             d.settle();
             let bar = d.capture(None)?;
             let center = d.blob(dock).contour.center;
-            let side = position.edge().vertical();
+            let side = d.stage.vertical(Anchor::Dock);
             for delta in [-27., 0., 27.] {
                 let p = if side {
                     Point::new(center.x, center.y + delta)

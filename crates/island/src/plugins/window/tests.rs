@@ -598,6 +598,7 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     };
     for (position, saved) in [
         (dragged, "right:3500"),
+        (DockPosition::Free { x: 3500, y: 6200 }, "free:3500:6200"),
         (DockPosition::TaskbarLeft, "taskbar_left"),
         (DockPosition::TaskbarRight, "taskbar_right"),
     ] {
@@ -606,6 +607,7 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
         window.runtime.writers.config.flush()?;
         let file = fs::read_to_string(&config)?.parse::<toml::Table>()?;
         assert_eq!(file["dock_position"].as_str(), Some(saved));
+        assert_eq!(island_script::discover(&dir)?.dock_position, position);
     }
     let pinned_monitor = MonitorPolicy::Monitor(0x00ab_cdef);
     window.dispatch(Command::Monitor(pinned_monitor))?;

@@ -467,7 +467,16 @@ fn short_and_narrow_work_areas_keep_dock_and_both_header_actions_clickable() {
 }
 
 #[test]
-fn xl_leaves_the_detached_group_accessible_in_a_short_work_area() {
+fn xl_leaves_free_anchors_accessible_in_a_short_work_area() {
+    use island_core::DockPosition::Free;
+    check_free_expansion(Input::DockPosition(Free { x: 5000, y: 5000 }));
+    check_free_expansion(Input::Restore(DetachedGroup {
+        members: vec![id("a"), id("b")],
+        placement: Placement::clamped(0.5, 0.5),
+    }));
+}
+
+fn check_free_expansion(position: Input) {
     use island_core::activity::ExpandedSize;
 
     let mut h = Host::new(false);
@@ -485,10 +494,7 @@ fn xl_leaves_the_detached_group_accessible_in_a_short_work_area() {
     );
     h.upsert(a.clone());
     h.upsert(snapshot("b", 2));
-    h.input(Input::Restore(DetachedGroup {
-        members: vec![id("a"), id("b")],
-        placement: Placement::clamped(0.5, 0.5),
-    }));
+    h.input(position);
     h.ticks(180);
     let anchor = h.anchor("a");
     let parked = h.center(anchor);

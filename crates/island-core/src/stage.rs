@@ -479,7 +479,6 @@ struct DockDrag {
     grab: Point,
     original: DockPosition,
     viewport: Viewport,
-    edge: Option<DockEdge>,
 }
 
 #[derive(PartialEq)]

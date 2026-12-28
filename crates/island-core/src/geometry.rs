@@ -51,6 +51,15 @@ pub struct Point {
     pub y: f32,
 }
 impl Point {
+    // 换向时把抓取偏移收进新轮廓，避免用长边的偏移把短边推离指针。
+    pub(crate) fn dragged_center(self, grab: Point, size: Size) -> Self {
+        let offset = |v: f32, span: f32| v.clamp(-span * 0.5, span * 0.5);
+        Self::new(
+            self.x - offset(grab.x, size.width),
+            self.y - offset(grab.y, size.height),
+        )
+    }
+
     pub const fn new(x: f32, y: f32) -> Self {
         Self { x, y }
     }
@@ -220,7 +229,7 @@ impl DockEdge {
     }
 
     // 用未吸附的抓取点判断，避免换向后胶囊长边变化导致反复进出。角落换边留 8 DIP 回差。
-    pub(crate) fn snap(work: Rect, p: Point, previous: Option<Self>, force: bool) -> Option<Self> {
+    pub(crate) fn snap(work: Rect, p: Point, previous: Option<Self>) -> Option<Self> {
         let distance = |edge| match edge {
             Self::Top => p.y - work.y,
             Self::Bottom => work.bottom() - p.y,
@@ -233,28 +242,13 @@ impl DockEdge {
                 edge = next;
             }
         }
-        // Dock 松手时四边都可选，不再要求新边进入 24 DIP 吸附区。
         if let Some(old) = previous
             && distance(old) <= 40.
-            && (distance(old) <= distance(edge) + SWITCH_MARGIN || !force && distance(edge) > 24.)
+            && (distance(old) <= distance(edge) + SWITCH_MARGIN || distance(edge) > 24.)
         {
             return Some(old);
         }
-        (force || distance(edge) <= 24.).then_some(edge)
-    }
-
-    pub(crate) fn position(self, work: Rect, center: Point) -> DockPosition {
-        let origin = self.along(Point::new(work.x, work.y));
-        let length = if self.vertical() {
-            work.height
-        } else {
-            work.width
-        };
-        let offset = ((self.along(center) - origin) / length.max(1.)).clamp(0., 1.);
-        DockPosition::Custom {
-            edge: self,
-            offset: (offset * 10000.).round() as u16,
-        }
+        (distance(edge) <= 24.).then_some(edge)
     }
 
     pub(crate) fn place(self, viewport: Viewport, center: Point, size: Size) -> Rect {
@@ -288,6 +282,11 @@ pub enum DockPosition {
     },
     TaskbarLeft,
     TaskbarRight,
+    /// 自由停放时同时保留胶囊中心在工作区内的横纵万分比。
+    Free {
+        x: u16,
+        y: u16,
+    },
 }
 
 /// 底部任务栏与两段实测空隙，均为所在显示器的桌面 DIP 坐标。
@@ -356,41 +355,40 @@ impl DockPosition {
         self != next && (self.taskbar() || next.taskbar())
     }
 
-    pub fn edge(self) -> DockEdge {
-        match self {
-            Self::TopLeft | Self::TopCenter | Self::TopRight => DockEdge::Top,
-            Self::BottomLeft
-            | Self::BottomCenter
-            | Self::BottomRight
-            | Self::TaskbarLeft
-            | Self::TaskbarRight => DockEdge::Bottom,
-            Self::LeftCenter => DockEdge::Left,
-            Self::RightCenter => DockEdge::Right,
-            Self::Custom { edge, .. } => edge,
-        }
-    }
-
-    pub(crate) fn bottom(self) -> bool {
-        self.edge() == DockEdge::Bottom
-    }
-
-    pub(crate) fn fraction(self) -> f32 {
-        match self {
-            Self::TopLeft | Self::BottomLeft | Self::TaskbarLeft => 0.,
-            Self::TopRight | Self::BottomRight | Self::TaskbarRight => 1.,
-            Self::Custom { offset, .. } => f32::from(offset) / 10000.,
-            _ => 0.5,
+    /// Dock 与脱离 Blob 共用工作区比例，贴边时垂直于边的坐标取端点。
+    pub fn placement(self) -> Placement {
+        use DockEdge::*;
+        let unit = |n: u16| f32::from(n) / 10000.;
+        let (edge, offset) = match self {
+            Self::TopLeft => (Top, 0.),
+            Self::TopCenter => (Top, 0.5),
+            Self::TopRight => (Top, 1.),
+            Self::BottomLeft => (Bottom, 0.),
+            Self::BottomCenter => (Bottom, 0.5),
+            Self::BottomRight => (Bottom, 1.),
+            Self::LeftCenter => (Left, 0.5),
+            Self::RightCenter => (Right, 0.5),
+            Self::Custom { edge, offset } => (edge, unit(offset)),
+            Self::TaskbarLeft => return Placement::on_taskbar(None, 0.),
+            Self::TaskbarRight => return Placement::on_taskbar(None, 1.),
+            Self::Free { x, y } => return Placement::clamped(unit(x), unit(y)),
+        };
+        let (fx, fy) = match edge {
+            Top => (offset, 0.),
+            Bottom => (offset, 1.),
+            Left => (0., offset),
+            Right => (1., offset),
+        };
+        Placement {
+            edge: Some(edge),
+            ..Placement::clamped(fx, fy)
         }
     }
 
     pub(crate) fn raster_x(self, viewport: Viewport, contour: Contour, slot: Option<Rect>) -> f32 {
         let r = contour.rect();
         // 自定义中心被工作区钳制时，也和左右预设一样从固定端生长。
-        let fraction = match self.edge() {
-            DockEdge::Left => 0.,
-            DockEdge::Right => 1.,
-            _ => self.fraction(),
-        };
+        let fraction = self.placement().fx;
         let margin = TOP_MARGIN + r.width * 0.5;
         let (edge, end) = if fraction < 0.5 && fraction * viewport.work.width <= margin {
             (r.x, slot.map_or(viewport.work.x + TOP_MARGIN, |s| s.x))
@@ -411,10 +409,8 @@ impl DockPosition {
     }
 
     pub(crate) fn rect(self, viewport: Viewport, size: Size) -> Rect {
-        let work = viewport.work;
-        let offset = self.fraction();
-        let center = Point::new(work.x + offset * work.width, work.y + offset * work.height);
-        self.edge().place(viewport, center, size)
+        let rect = Rect::around(viewport.restore(self.placement()), size);
+        viewport.fit_rect(rect.x, rect.y, size)
     }
 }
 
@@ -460,6 +456,17 @@ impl Viewport {
             (p.x - self.work.x) / self.work.width.max(f32::MIN_POSITIVE),
             (p.y - self.work.y) / self.work.height.max(f32::MIN_POSITIVE),
         )
+    }
+    pub(crate) fn dock_position(self, center: Point, edge: Option<DockEdge>) -> DockPosition {
+        let p = self.placement(center);
+        let [x, y] = [p.fx, p.fy].map(|v| (v * 10000.).round() as u16);
+        match edge {
+            Some(edge) => DockPosition::Custom {
+                edge,
+                offset: if edge.vertical() { y } else { x },
+            },
+            None => DockPosition::Free { x, y },
+        }
     }
     pub fn restore(self, p: Placement) -> Point {
         Point::new(
