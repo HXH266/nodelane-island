@@ -370,13 +370,37 @@ impl Pump<'_> {
             } else {
                 result.0 - WAIT_OBJECT_0.0
             };
+            // 每次等待返回只归到一个来源；同轮顺带处理的收件箱和消息不重复算唤醒。
+            // 计数不触发诊断通知。
+            let stats = state
+                .diagnostics
+                .pump_stats
+                .load(Ordering::Relaxed)
+                .then_some(&state.observations);
             if let Some(&id) = ids.get(index as usize) {
                 last_wait = Some(id);
-                if let Some(f) = self.subs.callback(id)
-                    && self.worker.call(|| f.call(())).is_break()
-                {
-                    break;
+                if let Some((f, process)) = self.subs.fire_wait(id) {
+                    if let Some(stats) = stats {
+                        let counter = if process {
+                            &stats.process_exits
+                        } else {
+                            &stats.other_handles
+                        };
+                        counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if self.worker.call(|| f.call(())).is_break() {
+                        break;
+                    }
                 }
+            } else if let Some(stats) = stats {
+                let counter = if result == WAIT_TIMEOUT {
+                    &stats.timeouts
+                } else if index as usize == ids.len() {
+                    &stats.inbox_wakes
+                } else {
+                    &stats.message_wakes
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
             }
             // Service every ready source class even under continuous native events or messages.
             let batch = state.inbox.batch_len();
@@ -407,10 +431,17 @@ impl Pump<'_> {
                 if !state.is_active() {
                     return Ok(());
                 }
-                if let Some(f) = self.subs.fire_timer(id)
-                    && self.worker.call(|| f.call(())).is_break()
-                {
-                    return Ok(());
+                if let Some(f) = self.subs.fire_timer(id) {
+                    // 上一个回调可能耗时较长，按实际分发时的开关计数。
+                    if state.diagnostics.pump_stats.load(Ordering::Relaxed) {
+                        state
+                            .observations
+                            .timer_callbacks
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    if self.worker.call(|| f.call(())).is_break() {
+                        return Ok(());
+                    }
                 }
             }
         }

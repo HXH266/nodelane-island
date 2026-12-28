@@ -29,7 +29,7 @@ mod watchdog;
 
 pub use diagnostics::{
     ConfigDiagnostic, DiagnosticsSnapshot, DiagnosticsSubscription, GlobalPreferences, LogLevel,
-    PluginDiagnostics, PluginLogEntry, UndoNotice,
+    PluginDiagnostics, PluginLogEntry, PumpStats, UndoNotice,
 };
 pub use discovery::{
     Discovery, DiscoveryError, OverrideDiagnostic, PluginCommand, PluginSpec, RejectedEntry,

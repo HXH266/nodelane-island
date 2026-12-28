@@ -1136,6 +1136,7 @@ function island.after(ms, fn) end
 ---@return IslandSubscription
 function island.every(ms, fn) end
 
+---确认是进程句柄时，退出只回调一次。事件等其他句柄在有信号时可重复回调，直到取消。
 ---@param handle IslandHandle # Waitable Win32 handle.
 ---@param fn fun()
 ---@return IslandSubscription

@@ -231,6 +231,7 @@ pub(super) fn visible_hit(hit: &DWRITE_HIT_TEST_METRICS) -> bool {
 }
 
 pub(super) struct Entry {
+    text: Rc<str>,
     face: Face,
     width: f32,
     lines: u8,
@@ -241,6 +242,73 @@ pub(super) struct Entry {
     pub(super) size: Size,
     pub(super) ink: Option<Box<super::content::TextInk>>,
     used: u64,
+}
+
+const LAYOUT_LIMIT: usize = 512;
+const KEEP_FRAMES: u64 = 256;
+
+#[derive(Default)]
+struct Runs {
+    // 同文不同宽度、样式各占一个位置。索引保留匹配顺序，正文只复制一次。
+    index: HashMap<Rc<str>, Vec<usize>>,
+    entries: Vec<Entry>,
+    // 停帧时仍有测量，用访问顺序选最冷项。仅满载未命中时扫描紧凑的序号表。
+    access: Vec<u64>,
+    sequence: u64,
+}
+
+impl Runs {
+    fn touch(&mut self, i: usize, frame: u64) -> &mut Entry {
+        self.sequence += 1;
+        self.access[i] = self.sequence;
+        self.entries[i].used = frame;
+        &mut self.entries[i]
+    }
+
+    fn insert(&mut self, entry: Entry) -> &mut Entry {
+        if self.entries.len() == LAYOUT_LIMIT {
+            let (cold, _) = self
+                .access
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, t)| t)
+                .unwrap();
+            self.remove(cold);
+        }
+        let i = self.entries.len();
+        let frame = entry.used;
+        self.index.entry(entry.text.clone()).or_default().push(i);
+        self.entries.push(entry);
+        self.access.push(0);
+        self.touch(i, frame)
+    }
+
+    fn remove(&mut self, i: usize) {
+        self.access.swap_remove(i);
+        let removed = self.entries.swap_remove(i);
+        let indices = self.index.get_mut(&removed.text).unwrap();
+        indices.retain(|&n| n != i);
+        if indices.is_empty() {
+            self.index.remove(&removed.text);
+        }
+        // 尾项补到空位，只有它的索引需要改写，含与被删项同文的情况。
+        let last = self.entries.len();
+        if i != last {
+            let indices = self.index.get_mut(&self.entries[i].text).unwrap();
+            *indices.iter_mut().find(|n| **n == last).unwrap() = i;
+        }
+    }
+
+    fn expire(&mut self, frame: u64) {
+        // 每帧倒序检查两个位置，256 帧走完一轮；尾项若被搬到已检查的位置，下一轮再查。
+        let batch = LAYOUT_LIMIT / KEEP_FRAMES as usize;
+        let end = LAYOUT_LIMIT - ((frame - 1) % KEEP_FRAMES) as usize * batch;
+        for i in (end - batch..end).rev() {
+            if i < self.entries.len() && frame - self.entries[i].used > KEEP_FRAMES {
+                self.remove(i);
+            }
+        }
+    }
 }
 
 struct Format {
@@ -258,7 +326,7 @@ struct Cache {
     fallback: IDWriteFontFallback,
     tabular: IDWriteTypography,
     formats: RefCell<Vec<Format>>,
-    runs: RefCell<HashMap<Box<str>, Vec<Entry>>>,
+    runs: RefCell<Runs>,
     scroll: RefCell<Vec<scroll::Document>>,
     generation: Cell<u64>,
     error: RefCell<Option<windows::core::Error>>,
@@ -334,10 +402,12 @@ impl TextLayouts {
 
     pub(super) fn discard_inks(&self) {
         // SetDrawingEffect 让排版持有设备画刷，重建设备时连同绑定中途失败的排版一并丢弃。
-        self.0.runs.borrow_mut().retain(|_, entries| {
-            entries.retain(|e| e.spans.is_empty());
-            !entries.is_empty()
-        });
+        let mut runs = self.0.runs.borrow_mut();
+        for i in (0..runs.entries.len()).rev() {
+            if !runs.entries[i].spans.is_empty() {
+                runs.remove(i);
+            }
+        }
     }
 
     // Retain layouts used by active animations. A clock tick alone never wakes the UI.
@@ -345,15 +415,12 @@ impl TextLayouts {
         self.0.scroll.borrow_mut().retain(scroll::Document::active);
         let frame = self.0.generation.get() + 1;
         self.0.generation.set(frame);
-        if frame.is_multiple_of(256) {
+        self.0.runs.borrow_mut().expire(frame);
+        if frame.is_multiple_of(KEEP_FRAMES) {
             self.0
                 .formats
                 .borrow_mut()
-                .retain(|e| frame - e.used <= 256);
-            self.0.runs.borrow_mut().retain(|_, entries| {
-                entries.retain(|e| frame - e.used <= 256);
-                !entries.is_empty()
-            });
+                .retain(|e| frame - e.used <= KEEP_FRAMES);
             true
         } else {
             false
@@ -511,21 +578,21 @@ impl TextLayouts {
         let lines = lines.max(1);
         let used = self.0.generation.get();
         // 命中时只散列一次，只有新内容才复制缓存键。
-        let mut entries = match RefMut::filter_map(self.0.runs.borrow_mut(), |c| c.get_mut(text)) {
-            Ok(entries) => entries,
-            Err(cache) => RefMut::map(cache, |c| c.entry(text.into()).or_default()),
-        };
-        if let Some(i) = entries.iter().position(|e| {
-            e.face == face
-                && e.lines == lines
-                && e.truncate == truncate
-                && (e.width == width
-                    || (e.width >= width && e.size.width <= width + WIDTH_TOLERANCE))
-                && e.spans.iter().cloned().eq(spans.iter().map(span_key))
-                && e.ink.as_ref().is_none_or(|ink| ink.matches(colors))
-        }) {
-            entries[i].used = used;
-            return Ok(RefMut::map(entries, |es| &mut es[i]));
+        let runs = self.0.runs.borrow_mut();
+        let group = runs.index.get_key_value(text);
+        if let Some((_, indices)) = group
+            && let Some(&i) = indices.iter().find(|&&i| {
+                let e = &runs.entries[i];
+                e.face == face
+                    && e.lines == lines
+                    && e.truncate == truncate
+                    && (e.width == width
+                        || (e.width >= width && e.size.width <= width + WIDTH_TOLERANCE))
+                    && e.spans.iter().cloned().eq(spans.iter().map(span_key))
+                    && e.ink.as_ref().is_none_or(|ink| ink.matches(colors))
+            })
+        {
+            return Ok(RefMut::map(runs, |r| r.touch(i, used)));
         }
         // 主题变化清空普通排版。命中时无需再次解析角色、转换字族或计算缩放。
         let font = self.font(face);
@@ -550,7 +617,9 @@ impl TextLayouts {
                     .min(metrics.layoutWidth),
                 metrics.height.min(metrics.layoutHeight),
             );
-            entries.push(Entry {
+            let text = group.map_or_else(|| Rc::from(text), |(key, _)| key.clone());
+            let entry = Entry {
+                text,
                 face,
                 width,
                 lines,
@@ -561,10 +630,8 @@ impl TextLayouts {
                 size: measured,
                 ink: None,
                 used,
-            });
-            Ok(RefMut::map(entries, |es| {
-                es.last_mut().expect("刚插入的排版")
-            }))
+            };
+            Ok(RefMut::map(runs, |r| r.insert(entry)))
         }
     }
 
@@ -662,7 +729,7 @@ impl TextMeasurer for TextLayouts {
         }
         self.0.theme.replace(resolved);
         self.0.formats.borrow_mut().clear();
-        self.0.runs.borrow_mut().clear();
+        self.0.runs.replace(Runs::default());
         // 旧正文可能还在退场。Document 以实际字族和度量区分，随行索引释放。
         self.0.scroll.borrow_mut().retain(scroll::Document::active);
     }
@@ -775,6 +842,63 @@ mod tests {
     use crate::native::Apartment;
 
     #[test]
+    fn layout_limit_counts_variants_and_keeps_hot_runs_without_frames() -> Result<()> {
+        let _apartment = Apartment::init()?;
+        let layouts = TextLayouts::new()?;
+        let face = Face::text(TextStyle::Label);
+        let hot = layouts.layout("同文", face, 80., 1)?.0;
+        for i in 1..LAYOUT_LIMIT {
+            layouts.layout("同文", face, 80. + i as f32, 1)?;
+        }
+        assert_eq!(layouts.0.runs.borrow().index["同文"].len(), LAYOUT_LIMIT);
+        for i in 0..2 * LAYOUT_LIMIT {
+            assert_eq!(layouts.layout("同文", face, 80., 1)?.0, hot);
+            layouts.layout(&i.to_string(), face, 80., 1)?;
+            let runs = layouts.0.runs.borrow();
+            assert_eq!(runs.entries.len(), LAYOUT_LIMIT);
+            assert_eq!(
+                runs.index["同文"].len(),
+                (LAYOUT_LIMIT - 1).saturating_sub(i).max(1)
+            );
+        }
+        let runs = layouts.0.runs.borrow();
+        assert_eq!(runs.index.len(), LAYOUT_LIMIT);
+        assert!(!runs.index.contains_key("0"));
+        drop(runs);
+        layouts.set_theme(None);
+        assert!(layouts.0.runs.borrow().entries.is_empty());
+        assert_ne!(layouts.layout("同文", face, 80., 1)?.0, hot);
+        Ok(())
+    }
+
+    #[test]
+    fn expired_layouts_leave_in_small_batches_and_hits_refresh_their_age() -> Result<()> {
+        let _apartment = Apartment::init()?;
+        let layouts = TextLayouts::new()?;
+        let face = Face::text(TextStyle::Label);
+        for i in 0..LAYOUT_LIMIT {
+            layouts.layout(&i.to_string(), face, 80., 1)?;
+        }
+        let mut count = LAYOUT_LIMIT;
+        for frame in 1..=3 * KEEP_FRAMES {
+            assert_eq!(layouts.next_frame(), frame.is_multiple_of(KEEP_FRAMES));
+            let left = layouts.0.runs.borrow().entries.len();
+            assert!(count - left <= 2);
+            count = left;
+            if frame == KEEP_FRAMES {
+                assert_eq!(left, LAYOUT_LIMIT);
+                layouts.layout("0", face, 80., 1)?;
+            } else if frame == 2 * KEEP_FRAMES {
+                assert_eq!(left, 1);
+                assert!(layouts.0.runs.borrow().index.contains_key("0"));
+            }
+        }
+        assert_eq!(count, 0);
+        assert!(layouts.0.runs.borrow().index.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn text_progress_reuses_layout_across_clock_and_value_changes() -> Result<()> {
         use island_core::clock::{Clock, ProgressBinding};
         let _apartment = Apartment::init()?;
@@ -798,6 +922,18 @@ mod tests {
         assert_eq!(first, layout(clock.progress(500., 1500.))?);
         assert_eq!(first, layout(Some(ProgressBinding::fixed(0.5)))?);
         assert_ne!(first, layout(None)?);
+        let plain = layouts
+            .layout("文字", Face::text(TextStyle::Title), 80., 1)?
+            .0;
+        layouts.discard_inks();
+        assert_eq!(layouts.0.runs.borrow().entries.len(), 1);
+        assert_eq!(
+            layouts
+                .layout("文字", Face::text(TextStyle::Title), 80., 1)?
+                .0,
+            plain
+        );
+        assert_ne!(first, layout(clock.progress(0., 2000.))?);
         Ok(())
     }
 

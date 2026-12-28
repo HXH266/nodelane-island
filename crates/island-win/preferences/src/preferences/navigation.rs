@@ -331,7 +331,8 @@ impl Panel {
             return;
         }
         let Some(detail) = &self.detail else { return };
-        if detail.tab.is_settings() != tab.is_settings()
+        let read_stats = tab == PluginTab::Diagnostics && self.snapshot.environment.pump_stats;
+        if (detail.tab.is_settings() != tab.is_settings() || read_stats)
             && self.post(tab.select(detail.id.clone()), cx).is_none()
         {
             return;

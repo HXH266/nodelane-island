@@ -1130,7 +1130,23 @@ impl Panel {
             )),
             files,
         );
-        let mut diagnostics = section("诊断与文件", group(c).child(tools));
+        let label = "统计插件消息泵唤醒次数";
+        let stats = setting(
+            c,
+            label,
+            Some("在插件的「渠道与诊断」中查看。关闭后暂停统计，重启应用后恢复关闭。"),
+            toggle(
+                "pump-stats",
+                label,
+                env.pump_stats,
+                false,
+                cx.listener(|p, &on, _, cx| p.send(Command::PumpStats(on), cx)),
+            ),
+        );
+        let mut diagnostics = section(
+            "诊断与文件",
+            group(c).child(tools).child(setting_divider(c)).child(stats),
+        );
         if let Some(error) = &env.notification_error {
             diagnostics = diagnostics.child(info_bar(c, Severity::Warning, error.clone()));
         }

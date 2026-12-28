@@ -202,6 +202,7 @@ impl Window {
                 runtime.store.drained()?,
             )?,
             Command::Resume => self.controls.set_paused(false)?,
+            Command::PumpStats(enabled) => runtime.routes.set_pump_stats(enabled),
             Command::Reload(id) => runtime.supervisor.reload_plugin(id),
             Command::Retry(id) => ensure!(
                 runtime.supervisor.clear_safe_mode_and_reload(&id),

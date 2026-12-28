@@ -137,7 +137,8 @@ variants!(
     RemoveSound(key),
     Listen(id),
     KeepVisibleDuringActivity(value),
-    Theme(choice)
+    Theme(choice),
+    PumpStats(enabled)
 );
 variants!(Open, Config, Logs, State, Source(path));
 variants!(
@@ -197,7 +198,8 @@ record!(
     log_failed,
     version,
     luajit,
-    update
+    update,
+    pump_stats
 );
 variants!(WindowMode, Fullscreen, Maximized);
 record!(

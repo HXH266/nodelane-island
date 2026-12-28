@@ -557,6 +557,7 @@ mod tests {
             Command::Store(Action::InstallLocal(tickets.clone())),
             Command::Store(Action::ShowScreenshots(false)),
             Command::Store(Action::PluginAutoUpdate("probe".into(), true)),
+            Command::PumpStats(true),
         ];
         out.send(&mut pipe, &Up::Batch(1, commands), MAX_COMMAND, false)?;
         let Up::Batch(1, commands) = Up::read(&mut pipe)? else {
@@ -567,10 +568,12 @@ mod tests {
             Command::Store(Action::Import(p)),
             Command::Store(Action::InstallLocal(local)),
             Command::Store(Action::ShowScreenshots(false)),
-            Command::Store(Action::PluginAutoUpdate(id, true))
+            Command::Store(Action::PluginAutoUpdate(id, true)),
+            Command::PumpStats(true)
         ] if got == &tickets && p == &paths && local == &tickets && id == "probe"));
 
         let mut snapshot = Snapshot::default();
+        snapshot.environment.pump_stats = true;
         Arc::make_mut(&mut snapshot.store).imports.push(Item {
             source: "一.island".into(),
             ticket: tickets[0].clone(),
@@ -580,6 +583,7 @@ mod tests {
         let Down::Data(data) = inbox.down(&mut pipe)? else {
             panic!()
         };
+        assert!(data.1.environment.pump_stats);
         let imported = &data.1.store.imports[0];
         assert_eq!(imported.ticket, tickets[0]);
         assert_eq!(imported.source, "一.island");

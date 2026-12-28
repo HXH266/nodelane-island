@@ -585,6 +585,140 @@ fn native_posts_and_a_registered_win32_event_wake_the_plugin_thread() {
 }
 
 #[test]
+fn process_exit_fires_once_per_subscription_even_when_a_callback_fails() {
+    // 已退出的子进程一直有信号，保留句柄到注册完成。
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--list")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    let f = Fixture::new();
+    plugin(
+        &f,
+        &format!(
+            r#"
+        local calls = 0
+        local first, second
+        island.on("arm", function()
+            island.wait({process}, function() error("cancelled") end):cancel()
+            first = island.wait({process}, function()
+                calls = calls + 1
+                error("process callback failed")
+            end)
+            second = island.wait({process}, function()
+                calls = calls + 1
+                -- 等本轮收件箱分发完再回执，check 不能抢在下一轮等待前取消订阅。
+                island.after(0, function() publish("second") end)
+            end)
+        end)
+        island.on("check", function()
+            first:cancel()
+            second:cancel()
+            publish(calls)
+        end)
+        publish("ready")
+        "#,
+            process = child.as_raw_handle() as usize
+        ),
+    );
+    let mut host = f.start();
+    assert_eq!(text(&host), "ready");
+    host.router().set_pump_stats(true);
+    send_event(&host, "test", "arm");
+    assert!(matches!(next(&host), HostCommand::Alert(_)));
+    assert_eq!(text(&host), "second");
+    send_event(&host, "test", "check");
+    assert_eq!(text(&host), "2");
+    let diagnostics = host.diagnostics();
+    let current = &diagnostics.plugins[0];
+    assert_eq!(current.recent_log.len(), 1);
+    assert!(
+        current.recent_log[0]
+            .message
+            .contains("process callback failed")
+    );
+    let stats = current.pump.unwrap();
+    assert_eq!((stats.process_exits, stats.other_handles), (2, 0));
+    assert_eq!(stats.timer_callbacks, 1);
+    plugin(&f, "publish('reloaded')");
+    let successor = discover(&f.dir).unwrap().plugins.pop().unwrap();
+    // SAFETY: 仅加载上面写入临时目录的回执脚本。
+    assert_eq!(
+        unsafe { host.reload(successor, None) }.unwrap(),
+        UnloadResult::Exited
+    );
+    assert_eq!(text(&host), "reloaded");
+    let next = host.diagnostics();
+    assert_ne!(current.generation, next.plugins[0].generation);
+    let stats = next.plugins[0].pump.unwrap();
+    assert_ne!(stats.thread_id, 0);
+    assert_eq!((stats.process_exits, stats.timer_callbacks), (0, 0));
+    assert_eq!(host.unload("test"), UnloadResult::Exited);
+}
+
+#[test]
+fn pump_stats_pause_without_waking_readers_or_changing_event_delivery() {
+    let event = Gate::new();
+    let (entered, resume) = (Gate::new(), Gate::new());
+    let f = Fixture::new();
+    plugin(
+        &f,
+        &format!(
+            r#"
+        local n = 0
+        island.wait({}, function()
+            n = n + 1
+            if n == 4 then signal({}); wait({}) end
+            island.after(0, function() publish(n) end)
+        end)
+        publish("ready")
+    "#,
+            event.raw(),
+            entered.raw(),
+            resume.raw()
+        ),
+    );
+    let host = f.start();
+    assert_eq!(text(&host), "ready");
+    let router = host.router();
+    let changes = router.subscribe_diagnostics().unwrap();
+    let initial = changes.try_take(Some("test")).unwrap();
+    assert!(!initial.pump_stats && initial.plugins[0].pump.is_none());
+    let tid = host
+        .generation("test")
+        .unwrap()
+        .thread_id
+        .load(Ordering::Acquire);
+    for (n, enabled) in [(1, true), (2, false), (3, true)] {
+        router.set_pump_stats(enabled);
+        let list = changes.try_take(None).unwrap();
+        assert_eq!(list.pump_stats, enabled);
+        assert!(list.plugins[0].pump.is_none());
+        event.open();
+        assert_eq!(text(&host), n.to_string());
+        assert!(changes.try_take(Some("test")).is_none());
+        let stats = host.diagnostics().plugins[0].pump;
+        assert_eq!(stats.is_some(), enabled);
+        if let Some(p) = stats {
+            assert_eq!(p.thread_id, tid);
+            assert_eq!(p.process_exits, 0);
+            assert_eq!(p.other_handles, if n == 1 { 1 } else { 2 });
+            assert_eq!(p.timer_callbacks, p.other_handles);
+        }
+    }
+    // 在句柄回调中间暂停，随后同轮触发的定时器仍须执行，但不再计数。
+    event.open();
+    entered.wait();
+    router.set_pump_stats(false);
+    resume.open();
+    assert_eq!(text(&host), "4");
+    router.set_pump_stats(true);
+    let stats = host.diagnostics().plugins[0].pump.unwrap();
+    assert_eq!((stats.other_handles, stats.timer_callbacks), (3, 2));
+}
+
+#[test]
 fn a_signaled_manual_reset_wait_yields_to_another_handle_and_unload() {
     let second = Gate::new();
     let unloaded = Gate::new();

@@ -468,6 +468,7 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
             *apps = next.into();
         }
         Command::ExpandOnHover(value) => s.environment.expand_on_hover = *value,
+        Command::PumpStats(value) => s.environment.pump_stats = *value,
         Command::SoundEnabled(value) => s.environment.alert_sound.enabled = *value,
         Command::SoundVolume(value) => s.environment.alert_sound.volume = *value,
         Command::DefaultSound(value) => s.environment.alert_sound.default = value.clone(),

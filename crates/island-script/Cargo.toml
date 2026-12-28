@@ -33,6 +33,7 @@ windows = { version = "=0.62.2", features = [
     "ApplicationModel",
     "Data_Xml_Dom",
     "UI_Notifications_Management",
+    "Wdk_Foundation",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Direct3D_Fxc",
@@ -54,6 +55,7 @@ windows = { version = "=0.62.2", features = [
     "Win32_System_Registry",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

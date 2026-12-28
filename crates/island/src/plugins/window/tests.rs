@@ -877,6 +877,38 @@ fn write_protection_keeps_delivered_settings_when_reopening_detail() -> Result<(
 }
 
 #[test]
+fn pump_stats_follow_the_host_across_preferences_windows() -> Result<()> {
+    isolated_window(|controls, dir| {
+        fs::write(
+            dir.join("plugins/probe.lua"),
+            "--[[\n==IslandPlugin==\n@id probe\n@name 探针\n@api 1\n@version 1\n==/IslandPlugin==\n]]\nisland.activity {}",
+        )?;
+        let runtime = Arc::new(start_runtime(|_| true)?);
+        let mut window = Window::connect(controls.clone(), runtime.clone())?;
+        let inspect = Command::Inspect("probe".into());
+        window.dispatch(inspect.clone())?;
+        let first = until(&mut window, |s| {
+            s.plugins.first().is_some_and(|p| !p.activities.is_empty())
+        });
+        assert!(!first.environment.pump_stats && first.plugins[0].log.is_empty());
+        window.dispatch(Command::PumpStats(true))?;
+        let summary = window.snapshot().plugins[0].log.clone();
+        assert!(summary.contains("消息泵") && summary.contains("定时器回调"));
+        drop(window);
+
+        let mut window = Window::connect(controls, runtime.clone())?;
+        assert!(window.snapshot().environment.pump_stats);
+        window.dispatch(inspect)?;
+        assert!(window.snapshot().plugins[0].log.contains("进程退出"));
+        window.dispatch(Command::PumpStats(false))?;
+        assert!(window.snapshot().plugins[0].log.is_empty());
+        drop(window);
+        Arc::into_inner(runtime).unwrap().supervisor.shutdown()?;
+        Ok(())
+    })
+}
+
+#[test]
 fn unavailable_disk_log_keeps_preferences_and_in_memory_diagnostics() -> Result<()> {
     isolated_window(|controls, dir| {
         let local = PathBuf::from(env::var_os("LOCALAPPDATA").unwrap());

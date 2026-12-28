@@ -15,8 +15,34 @@ use windows::Win32::{
     System::{
         SystemServices::MAXIMUM_WAIT_OBJECTS,
         Threading::{GetCurrentProcess, INFINITE, SYNCHRONIZATION_SYNCHRONIZE},
+        WindowsProgramming::PUBLIC_OBJECT_TYPE_INFORMATION,
     },
 };
+use windows::{
+    Wdk::Foundation::{NtQueryObject, ObjectTypeInformation},
+    core::w,
+};
+
+fn is_process(handle: &OwnedHandle) -> bool {
+    // 副本仅有 SYNCHRONIZE 权限，不能用 GetProcessId。第二段空间容纳随结构返回的类型名。
+    let mut info = [PUBLIC_OBJECT_TYPE_INFORMATION::default(); 2];
+    // SAFETY: 订阅持有副本。查询成功后 TypeName 指向本地对齐缓冲区，Length 按字节计。
+    unsafe {
+        let status = NtQueryObject(
+            Some(HANDLE(handle.as_raw_handle())),
+            ObjectTypeInformation,
+            Some(info.as_mut_ptr().cast()),
+            size_of_val(&info) as u32,
+            None,
+        );
+        let name = info[0].TypeName;
+        let process = w!("Process");
+        let process = process.as_wide();
+        status.is_ok()
+            && usize::from(name.Length) == size_of_val(process)
+            && std::slice::from_raw_parts(name.Buffer.0, process.len()) == process
+    }
+}
 
 enum Source {
     Event(String),
@@ -25,7 +51,10 @@ enum Source {
         at: Instant,
         period: Option<Duration>,
     },
-    Wait(OwnedHandle),
+    Wait {
+        handle: OwnedHandle,
+        process: bool,
+    },
 }
 
 pub(crate) struct Subscriptions {
@@ -156,7 +185,7 @@ impl Subscriptions {
                     .entries
                     .borrow()
                     .values()
-                    .filter(|(s, _)| matches!(s, Source::Wait(_)))
+                    .filter(|(s, _)| matches!(s, Source::Wait { .. }))
                     .count();
                 // Win32 reserves a slot for the message queue and the pump owns the inbox slot.
                 if count >= MAXIMUM_WAIT_OBJECTS as usize - 2 {
@@ -180,7 +209,11 @@ impl Subscriptions {
                     .map_err(mlua::Error::external)?;
                     OwnedHandle::from_raw_handle(duplicate.0)
                 };
-                subs.add(lua, Source::Wait(owned), f)
+                let source = Source::Wait {
+                    process: is_process(&owned),
+                    handle: owned,
+                };
+                subs.add(lua, source, f)
             })?,
         )?;
         Ok(subscriptions)
@@ -268,6 +301,19 @@ impl Subscriptions {
         self.entries.borrow().get(&id).map(|(_, f)| f.clone())
     }
 
+    pub fn fire_wait(&self, id: u64) -> Option<(Function, bool)> {
+        let mut entries = self.entries.borrow_mut();
+        let (Source::Wait { process, .. }, f) = entries.get(&id)? else {
+            return None;
+        };
+        let result = (f.clone(), *process);
+        // 进程退出后永久有信号，调用 Lua 前先解除订阅，回调报错也不会再次唤醒。
+        if *process {
+            entries.remove(&id);
+        }
+        Some(result)
+    }
+
     pub fn due(&self, now: Instant, ids: &mut Vec<u64>) {
         ids.clear();
         ids.extend(self.entries.borrow().iter().filter_map(|(&id, (s, _))| {
@@ -303,8 +349,8 @@ impl Subscriptions {
         let mut deadline: Option<Instant> = None;
         for (&id, (s, _)) in self.entries.borrow().iter() {
             match s {
-                Source::Wait(h) => {
-                    handles.push(HANDLE(h.as_raw_handle()));
+                Source::Wait { handle, .. } => {
+                    handles.push(HANDLE(handle.as_raw_handle()));
                     ids.push(id);
                 }
                 Source::Timer { at, .. } => {

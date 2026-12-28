@@ -278,6 +278,7 @@ pub struct Environment {
     pub hotkey_error: Option<String>,
     pub notification_error: Option<String>,
     pub log_failed: bool,
+    pub pump_stats: bool,
     pub version: String,
     pub luajit: String,
     pub update: AppUpdate,
@@ -306,6 +307,7 @@ impl Default for Environment {
             hotkey_error: None,
             notification_error: None,
             log_failed: false,
+            pump_stats: false,
             version: String::new(),
             luajit: String::new(),
             update: AppUpdate::default(),
@@ -443,6 +445,7 @@ pub enum Command {
     ScreenshotHide(bool),
     AllowApp(WindowMode, String, bool),
     Autostart(bool),
+    PumpStats(bool),
     Hotkey {
         target: ShortcutSelection,
         next: Option<HotkeyConfig>,

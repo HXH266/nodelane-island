@@ -104,6 +104,9 @@ impl Window {
             self.revoke();
             self.selected = plugin;
             self.runtime.routes.notify_diagnostics();
+        } else if inspecting && self.state.environment.pump_stats {
+            // 同一插件切到诊断时读一次当前计数；统计本身不唤醒偏好窗口。
+            self.runtime.routes.notify_diagnostics();
         }
     }
 
