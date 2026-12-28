@@ -380,6 +380,7 @@ pub enum Open {
     Logs,
     State,
     Source(PathBuf),
+    PluginDirectory(Arc<str>),
 }
 
 /// 来源和槽名一起绑定，防止迟到的编辑投给同 ID 的另一个来源。
@@ -396,6 +397,7 @@ pub enum Command {
     Resume,
     Reload(Arc<str>),
     Retry(Arc<str>),
+    OpenActivity(ActivityId),
     Enable(Arc<str>, bool),
     NotificationSource(u64, String, bool),
     Priorities(Vec<(Arc<str>, Option<u8>)>),

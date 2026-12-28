@@ -248,6 +248,8 @@ impl Panel {
             self.leave_when_ready(Leave::Back, w, cx);
         } else if self.channel_target.take().is_some() {
             cx.notify();
+        } else if self.market.uninstall.is_some() {
+            self.cancel_uninstall(w, cx);
         } else if self.detail.is_none() && self.market.welcome.is_some() {
             self.skip_welcome(w, cx);
         }
@@ -292,7 +294,7 @@ impl Panel {
             }))
     }
 
-    fn open_plugin(
+    pub(super) fn open_plugin(
         &mut self,
         id: Arc<str>,
         tab: PluginTab,
@@ -307,8 +309,10 @@ impl Panel {
         if let Some(index) = self.snapshot.plugins.iter().position(|p| p.id == id) {
             self.plugin_scroll.scroll_to_item(index);
         }
-        self.plugin_focus =
-            (tab.is_settings() && menu_focus.is_none()).then(|| (id.clone(), cx.focus_handle()));
+        self.market.uninstall = None;
+        self.plugin_focus = (menu_focus.is_none()
+            && (tab.is_settings() || self.page == Page::Plugins))
+            .then(|| (id.clone(), cx.focus_handle()));
         self.detail = Some(Detail {
             id,
             tab,
@@ -373,6 +377,7 @@ impl Panel {
         self.close_drawer(w, cx);
         self.leave_detail(w, cx);
         self.market.welcome = None;
+        self.market.uninstall = None;
         self.target = None;
         self.channel_target = None;
         self.page = page;

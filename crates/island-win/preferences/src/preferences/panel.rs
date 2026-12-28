@@ -636,6 +636,9 @@ impl Panel {
                     Action::Uninstall { id, .. } if !catalog.managed.contains(&id) => {
                         Some("已卸载插件".into())
                     }
+                    Action::UninstallSelected(ids, _) => {
+                        Some(format!("已卸载 {} 个插件", ids.len()))
+                    }
                     Action::SaveSource { .. } => {
                         self.source_saved();
                         Some("已保存插件源".into())
@@ -1023,7 +1026,7 @@ impl Render for Panel {
             .when_some(notification, |d, bar| {
                 d.child(row().justify_center().pb(space::LG).child(bar))
             })
-            .children(self.welcome_bar(pad, cx));
+            .children(self.selection_bar(pad, cx));
         let images = self.store_images.clone();
         row()
             .on_children_prepainted(move |_, w, cx| images.finish(w, cx))

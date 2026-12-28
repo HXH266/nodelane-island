@@ -10,13 +10,14 @@ use gpui_component::{
     checkbox::Checkbox,
     input::{InputEvent, InputState},
     live_region::LiveRegion,
+    menu::{ContextMenuExt, DropdownMenu},
 };
 use island_core::prefs::{
     PluginHealth,
     store::{Action, Item, Sort, Source, Status},
     window::Plugin,
 };
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 pub(super) const INSTALLED: usize = 0;
 const DISCOVER: usize = 1;
@@ -49,6 +50,7 @@ pub(super) struct Market {
     pub tab: usize,
     // 仅首装时保留用户勾选的发行票据，不能用插件 ID 跨版本或跨源续选。
     pub welcome: Option<Vec<String>>,
+    pub uninstall: Option<BTreeSet<String>>,
     search: [Entity<InputState>; 3],
     pub query: String,
     queued: Option<String>,
@@ -97,6 +99,7 @@ impl Market {
         Self {
             tab: DISCOVER,
             welcome: None,
+            uninstall: None,
             search,
             query: String::new(),
             // 从设置或诊断直达后，等真正返回发现列表再发起首次查询。
@@ -186,7 +189,46 @@ impl Panel {
         }
     }
 
-    pub fn welcome_bar(&self, pad: Pixels, cx: &Context<Self>) -> Option<Div> {
+    pub(super) fn cancel_uninstall(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.market.uninstall.take().is_some() {
+            self.focus.focus(w, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn can_uninstall(&self, plugin: &Plugin) -> bool {
+        let store = &self.snapshot.store;
+        store.managed.contains(plugin.id.as_ref())
+            && !store.installing.contains_key(plugin.id.as_ref())
+    }
+
+    pub fn selection_bar(&self, pad: Pixels, cx: &Context<Self>) -> Option<Div> {
+        let bar = || {
+            row()
+                .flex_shrink_0()
+                .border_t(stroke::LINE)
+                .border_color(self.colors.line)
+                .px(pad)
+                .py(space::LG)
+        };
+        if let Some(selected) = &self.market.uninstall {
+            let hint = LiveRegion::new(
+                "uninstall-count",
+                format!("已选择 {} 个插件", selected.len()),
+            );
+            let cancel = button("cancel-uninstall", "取消")
+                .on_click(cx.listener(|p, _, w, cx| p.cancel_uninstall(w, cx)));
+            let composing = self.market.search[INSTALLED].read(cx).is_composing();
+            let remove = button("uninstall-selected", "卸载所选")
+                .danger()
+                .disabled(selected.is_empty() || self.store_busy() || composing)
+                .on_click(cx.listener(|p, _, w, cx| {
+                    if let Some(ids) = &p.market.uninstall {
+                        p.confirm_uninstall(ids.clone(), w, cx);
+                    }
+                }));
+            return Some(bar().child(hint.flex_1()).child(cancel).child(remove));
+        }
         self.market.welcome.as_ref()?;
         if self.page != Page::Store || self.detail.is_some() {
             return None;
@@ -210,12 +252,7 @@ impl Panel {
             "选择想用的插件，稍后也可以安装"
         };
         Some(
-            row()
-                .flex_shrink_0()
-                .border_t(stroke::LINE)
-                .border_color(self.colors.line)
-                .px(pad)
-                .py(space::LG)
+            bar()
                 .child(LiveRegion::new("welcome-hint", hint).flex_1().min_w_0())
                 .child(
                     button("skip", "跳过")
@@ -261,6 +298,9 @@ impl Panel {
     }
 
     fn browse(&mut self, tab: usize, cx: &mut Context<Self>) {
+        if tab != INSTALLED {
+            self.market.uninstall = None;
+        }
         if tab != DISCOVER {
             self.market.welcome = None;
         }
@@ -525,9 +565,9 @@ impl Panel {
             );
             filters = filters.child(div().w(layout::MARKET_TABS).flex_shrink_0().child(tabs));
         }
-        let search = search_box(&self.market.search[tab], "搜索插件");
         let compact = width < layout::TOOLBAR_WRAP_AT;
         if tab != INSTALLED {
+            let search = search_box(&self.market.search[tab], "搜索插件");
             let list: Vec<_> = catalog.sources.iter().filter(|s| s.enabled).collect();
             let index = list
                 .iter()
@@ -579,8 +619,6 @@ impl Panel {
             } else {
                 filters = filters.child(row().child(source).child(search));
             }
-        } else {
-            filters = filters.child(search);
         }
         let submitted = tab == DISCOVER && self.market.query == query.trim();
         let query = query.trim().to_lowercase();
@@ -600,6 +638,7 @@ impl Panel {
         let mut shown = 0;
         let mut tickets = Vec::new();
         if tab == INSTALLED {
+            let mut eligible = BTreeSet::new();
             for p in snapshot.plugins.iter().filter(|p| {
                 matches(
                     &p.id,
@@ -608,9 +647,51 @@ impl Panel {
                     p.description.as_deref(),
                 )
             }) {
-                cards = cards.child(self.installed_card(p, cx));
+                let available = self.market.uninstall.is_some() && self.can_uninstall(p);
+                if available {
+                    eligible.insert(p.id.to_string());
+                }
+                cards = cards.child(self.installed_card(p, available, cx));
                 shown += 1;
             }
+            let action = if let Some(selected) = &mut self.market.uninstall {
+                // 输入法组词期间不因临时拼音丢掉勾选。
+                if !input.is_composing() {
+                    selected.retain(|id| eligible.contains(id));
+                }
+                let all = !eligible.is_empty() && *selected == eligible;
+                let label = if query.is_empty() {
+                    "全选"
+                } else {
+                    "全选匹配项"
+                };
+                focus_target(Checkbox::new("select-all-uninstall"))
+                    .label(label)
+                    .checked(all)
+                    .indeterminate(!selected.is_empty() && !all)
+                    .disabled(eligible.is_empty() || input.is_composing())
+                    .on_change(cx.listener(move |p, &checked, _, cx| {
+                        let ids = if checked {
+                            eligible.clone()
+                        } else {
+                            BTreeSet::new()
+                        };
+                        p.market.uninstall = Some(ids);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            } else {
+                button("batch-uninstall", "批量卸载")
+                    .disabled(busy || catalog.managed.is_empty())
+                    .on_click(cx.listener(|p, _, w, cx| {
+                        p.market.uninstall = Some(BTreeSet::new());
+                        p.focus.focus(w, cx);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            };
+            let search = search_box(&self.market.search[tab], "搜索插件");
+            filters = filters.child(row().gap(space::MD).child(action).child(search));
         } else {
             let items = if tab == UPDATES {
                 &catalog.updates
@@ -827,12 +908,32 @@ impl Panel {
         }))
     }
 
-    fn installed_card(&self, p: &Plugin, cx: &Context<Self>) -> Stateful<Div> {
+    fn installed_card(&self, p: &Plugin, available: bool, cx: &Context<Self>) -> AnyElement {
         let c = self.colors;
         let id = p.id.clone();
-        let enabled = p.policy.enabled;
-        let link = self
-            .plugin_link(&id, format!("打开 {} 的设置", p.name), cx)
+        let selected = self.market.uninstall.as_ref();
+        let checked = available && selected.is_some_and(|s| s.contains(id.as_ref()));
+        let choose = {
+            let id = id.clone();
+            move |p: &mut Panel, cx: &mut Context<Panel>| {
+                if let Some(selected) = &mut p.market.uninstall {
+                    if !selected.remove(id.as_ref()) {
+                        selected.insert(id.to_string());
+                    }
+                    cx.notify();
+                }
+            }
+        };
+        let link = if selected.is_some() {
+            let choose = choose.clone();
+            tile_link(c, "select-plugin", format!("选择 {}", p.name))
+                .disabled(!available)
+                .tab_stop(false)
+                .on_click(cx.listener(move |p, _, _, cx| choose(p, cx)))
+        } else {
+            self.plugin_link(&id, format!("打开 {} 的设置", p.name), cx)
+        };
+        let link = link
             .child(identity(
                 tile_icon(
                     c,
@@ -855,23 +956,43 @@ impl Panel {
             PluginHealth::SafeMode { .. } => ("已隔离", c.warning),
             _ => ("加载失败", c.danger),
         };
-        let id = p.id.clone();
+        let card = group(c)
+            .min_h(tile::INSTALLED_HEIGHT)
+            .when(checked, |d| {
+                d.border_color(c.accent).bg(c.section.blend(tint(c.accent)))
+            })
+            .child(link)
+            .id(key(("installed", &id)));
+        let footer = footer().child(caption(c, status).text_color(ink));
+        if selected.is_some() {
+            let choice = focus_target(Checkbox::new("select-uninstall"))
+                .label(if available {
+                    "选择"
+                } else if self.snapshot.store.installing.contains_key(id.as_ref()) {
+                    "正在安装"
+                } else {
+                    "开发插件"
+                })
+                .accessibility_label(format!("选择卸载 {}", p.name))
+                .checked(checked)
+                .disabled(!available)
+                .on_change(cx.listener(move |p, _, _, cx| choose(p, cx)));
+            return card.child(footer.child(choice)).into_any_element();
+        }
+        let menu = Self::plugin_menu(id.clone(), cx);
+        let more = icon_button("plugin-menu", "\u{e712}", format!("{} 的更多操作", p.name))
+            .dropdown_menu(menu.clone());
         let toggle = toggle(
             "enable",
             format!("启用 {}", p.name),
-            enabled,
+            p.policy.enabled,
             self.snapshot.config_error.is_some(),
             cx.listener(move |p, checked, _, cx| p.send(Command::Enable(id.clone(), *checked), cx)),
         );
-        group(c)
-            .min_h(tile::INSTALLED_HEIGHT)
-            .child(link)
-            .child(
-                footer()
-                    .child(caption(c, status).text_color(ink))
-                    .child(toggle),
-            )
-            .id(key(("installed", &p.id)))
+        card.child(footer.child(row().child(more).child(toggle)))
+            .context_menu(menu)
+            .occlude(true)
+            .into_any_element()
     }
 
     fn store_card(&self, item: &Item, cx: &Context<Self>) -> Stateful<Div> {

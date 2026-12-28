@@ -202,6 +202,7 @@ pub enum Action {
         id: String,
         clear_storage: bool,
     },
+    UninstallSelected(BTreeSet<String>, bool),
     /// 只确认本次列表中的更新票据，服务端逐项复核。
     UpdateAll(Vec<String>),
     AutoUpdate(bool),

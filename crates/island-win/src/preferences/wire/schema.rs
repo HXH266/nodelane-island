@@ -138,9 +138,10 @@ variants!(
     Listen(id),
     KeepVisibleDuringActivity(value),
     Theme(choice),
-    PumpStats(enabled)
+    PumpStats(enabled),
+    OpenActivity(id)
 );
-variants!(Open, Config, Logs, State, Source(path));
+variants!(Open, Config, Logs, State, Source(path), PluginDirectory(id));
 variants!(
     ChannelEdit,
     Resident(value),
@@ -434,7 +435,8 @@ variants!(
     InstallSelected(tickets),
     ShowScreenshots(enabled),
     PluginAutoUpdate(id, enabled),
-    InstallLocal(tickets)
+    InstallLocal(tickets),
+    UninstallSelected(ids, clear_storage)
 );
 
 variants!(

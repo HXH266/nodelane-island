@@ -3,13 +3,62 @@ use super::{
     navigation::{Leave, PluginTab},
     ui::*,
 };
-use gpui::{ClipboardItem, Div, Pixels, SharedString, Window, div, prelude::*};
-use gpui_component::{Disableable, button::ButtonVariants, tooltip::Tooltip};
+use gpui::{AssetSource, ClipboardItem, Div, Pixels, SharedString, Window, div, prelude::*};
+use gpui_component::{
+    Disableable, Icon, IconName,
+    button::ButtonVariants,
+    menu::{PopupMenu, PopupMenuItem},
+    tooltip::Tooltip,
+};
+use island_core::activity::{ActivityId, Residency};
 use island_core::prefs::{
     PluginHealth, Subpage,
     store::Action,
     window::{Open, Plugin},
 };
+use std::{collections::BTreeSet, sync::Arc};
+
+// GPUI 默认图标集不含键盘和回收站，只补齐菜单需要的两枚图标。
+gpui_kit_assets::icon_assets!(MenuIcons, [Keyboard, Trash]);
+
+fn menu_icon(name: gpui_kit_assets::IconName) -> Icon {
+    let svg = MenuIcons
+        .load(&name.path())
+        .expect("内嵌资源")
+        .expect("已打包的菜单图标");
+    Icon::default().data(&svg)
+}
+
+fn reloadable(plugin: &Plugin) -> bool {
+    plugin.policy.enabled
+        && !matches!(
+            plugin.health,
+            PluginHealth::Disabled | PluginHealth::SafeMode { .. }
+        )
+}
+
+fn activity_targets(plugin: &Plugin, hidden: bool) -> Vec<(SharedString, Command)> {
+    if hidden || !plugin.health.running() {
+        return Vec::new();
+    }
+    plugin
+        .activities
+        .iter()
+        // 按需、折叠的活动可能没有当前呈现，仍可展开；已关闭的渠道不能从这里绕过。
+        .filter(|a| plugin.policy.activity_channel(&a.channel).1 != Residency::Off)
+        .map(|a| {
+            // 同一渠道可能发布多个活动，保留 ID 供用户区分。
+            let id = a.id.escape_debug();
+            let meta = plugin.policy.channel_meta.get(&a.channel);
+            let label = match meta.and_then(|m| m.label.as_deref()) {
+                Some(name) => format!("{name}（{id}）"),
+                None => id.to_string(),
+            };
+            let target = ActivityId::new(&plugin.id, &a.id);
+            (label.into(), Command::OpenActivity(target))
+        })
+        .collect()
+}
 
 fn plugin_tabs(
     tabs: &[Subpage],
@@ -42,6 +91,95 @@ fn plugin_tabs(
 }
 
 impl Panel {
+    pub(super) fn plugin_menu(
+        id: Arc<str>,
+        cx: &Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + Clone + use<> {
+        let panel = cx.weak_entity();
+        move |mut menu, w, cx| {
+            let Some(entity) = panel.upgrade() else {
+                return menu;
+            };
+            let p = entity.read(cx);
+            let snapshot = p.snapshot.clone();
+            let Some(plugin) = snapshot.plugins.iter().find(|s| s.id == id) else {
+                return menu;
+            };
+            let disabled = p.store_busy() || !p.can_uninstall(plugin);
+            let weak = panel.clone();
+            let send = move |label: SharedString, command: Command| {
+                let weak = weak.clone();
+                PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                    let _ = weak.update(cx, |p, cx| p.send(command.clone(), cx));
+                })
+            };
+            let tab = |label, tab: PluginTab| {
+                let panel = panel.clone();
+                let id = id.clone();
+                PopupMenuItem::new(label).on_click(move |_, w, cx| {
+                    let _ = panel.update(cx, |p, cx| {
+                        p.open_plugin(id.clone(), tab.clone(), None, w, cx)
+                    });
+                })
+            };
+            menu = menu
+                .min_w(control::COMBO)
+                .accessibility_label(format!("{} 的操作", plugin.name));
+            let targets = activity_targets(plugin, snapshot.hidden);
+            let expand = "在岛上展开";
+            let icon = IconName::Maximize;
+            menu = match targets.as_slice() {
+                [] => menu,
+                [(_, command)] => menu.item(send(expand.into(), command.clone()).icon(icon)),
+                _ => {
+                    let send = send.clone();
+                    menu.submenu_with_icon(Some(icon.into()), expand, w, cx, move |sub, _, _| {
+                        let mut sub = sub.scrollable(true);
+                        for (label, command) in &targets {
+                            sub = sub.item(send(label.clone(), command.clone()));
+                        }
+                        sub
+                    })
+                }
+            };
+            menu = menu.item(tab("插件设置", PluginTab::Settings(None)).icon(IconName::Settings));
+            let shortcuts = &snapshot.environment.shortcuts;
+            if shortcuts.iter().any(|s| s.plugin.as_ref() == Some(&id)) {
+                let keyboard = menu_icon(gpui_kit_assets::IconName::Keyboard);
+                menu = menu.item(tab("快捷键", PluginTab::Shortcuts).icon(keyboard));
+            }
+            menu = menu
+                .item(tab("渠道与诊断", PluginTab::Diagnostics).icon(IconName::Info))
+                .separator();
+            if reloadable(plugin) {
+                let reload = send("重载插件".into(), Command::Reload(id.clone()));
+                menu = menu.item(reload.icon(IconName::RefreshCw));
+            }
+            let open = Command::Open(Open::PluginDirectory(id.clone()));
+            menu = menu.item(send("打开插件目录".into(), open).icon(IconName::FolderOpen));
+            if snapshot.store.managed.contains(id.as_ref()) {
+                let id = id.clone();
+                let panel = panel.clone();
+                let uninstall = PopupMenuItem::new("卸载…")
+                    .icon(menu_icon(gpui_kit_assets::IconName::Trash))
+                    .danger()
+                    .disabled(disabled)
+                    .on_click(move |_, w, cx| {
+                        let _ = panel.update(cx, |p, cx| {
+                            // 两种菜单的收起时机不同。让确认框记住卡片，避免恢复到已销毁的菜单。
+                            let focus = cx.focus_handle();
+                            focus.focus(w, cx);
+                            p.plugin_focus = Some((id.clone(), focus));
+                            p.confirm_uninstall([id.to_string()].into(), w, cx);
+                            cx.notify();
+                        });
+                    });
+                menu = menu.separator().item(uninstall);
+            }
+            menu
+        }
+    }
+
     pub(super) fn installed_detail(
         &mut self,
         width: Pixels,
@@ -273,36 +411,59 @@ impl Panel {
     pub fn change_installation(&mut self, change: Leave, w: &mut Window, cx: &mut Context<Self>) {
         let Some(detail) = &self.detail else { return };
         let id = &detail.id;
-        let Some(plugin) = self.snapshot.plugins.iter().find(|p| p.id == *id) else {
+        if !self.snapshot.plugins.iter().any(|p| p.id == *id) {
             return;
-        };
+        }
         if matches!(change, Leave::Disable) {
             self.send(Command::Enable(id.clone(), false), cx);
         } else if self.snapshot.store.managed.contains(id.as_ref()) {
-            let panel = cx.weak_entity();
-            let id = id.clone();
-            confirm_with_option(
-                format!("卸载「{}」？", plugin.name),
-                format!(
-                    "将停止并移除插件 {id}。设置、渠道策略、停放位置和本机凭据会保留。重装同一签名的插件后会沿用已选的系统通知来源。"
-                ),
-                "卸载",
-                Some("同时清除插件数据（无法撤销）"),
-                move |clear_storage, _, cx| {
-                    let _ = panel.update(cx, |p, cx| {
-                        p.send(
-                            Command::Store(Action::Uninstall {
-                                id: id.to_string(),
-                                clear_storage,
-                            }),
-                            cx,
-                        );
-                    });
-                },
-                w,
-                cx,
-            );
+            self.confirm_uninstall([id.to_string()].into(), w, cx);
         }
+    }
+
+    pub(super) fn confirm_uninstall(
+        &self,
+        ids: BTreeSet<String>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let single = ids.first().filter(|_| ids.len() == 1).cloned();
+        let (title, target) = if let Some(id) = &single {
+            let Some(p) = self.snapshot.plugins.iter().find(|p| &*p.id == id) else {
+                return;
+            };
+            (format!("卸载「{}」？", p.name), format!("插件 {id}"))
+        } else {
+            (
+                format!("卸载所选的 {} 个插件？", ids.len()),
+                "所选插件".into(),
+            )
+        };
+        let panel = cx.weak_entity();
+        confirm_with_option(
+            title,
+            format!(
+                "将停止并移除{target}。设置、渠道策略、停放位置和本机凭据会保留。重装同一签名的插件后会沿用已选的系统通知来源。"
+            ),
+            "卸载",
+            Some("同时清除插件数据（无法撤销）"),
+            move |clear_storage, w, cx| {
+                let _ = panel.update(cx, |p, cx| {
+                    let action = match &single {
+                        Some(id) => Action::Uninstall {
+                            id: id.clone(),
+                            clear_storage,
+                        },
+                        None => Action::UninstallSelected(ids.clone(), clear_storage),
+                    };
+                    if p.post(Command::Store(action), cx).is_some() {
+                        p.cancel_uninstall(w, cx);
+                    }
+                });
+            },
+            w,
+            cx,
+        );
     }
 
     fn health_bar(&self, plugin: &Plugin, cx: &Context<Self>) -> Option<Div> {
@@ -456,11 +617,7 @@ impl Panel {
                     Command::Reload(plugin.id.clone()),
                     cx,
                 )
-                .disabled(
-                    !plugin.policy.enabled
-                        || matches!(plugin.health, PluginHealth::Disabled)
-                        || self.pending_actions(),
-                ),
+                .disabled(!reloadable(plugin) || self.pending_actions()),
             );
         }
         // 快照日志按时间倒序；只排版最近几行，复制时再取全文。

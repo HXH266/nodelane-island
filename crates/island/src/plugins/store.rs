@@ -1510,6 +1510,20 @@ impl State {
                 self.preferences.show_screenshots = enabled;
             }
             Action::PluginAutoUpdate(id, enabled) => self.plugin_auto_update(id, enabled)?,
+            Action::UninstallSelected(ids, clear_storage) => {
+                // 窗口只跟踪一个商店请求，逐项沿用单项卸载并一起回报失败。
+                let mut errors = Vec::new();
+                for id in ids {
+                    let action = Action::Uninstall {
+                        id: id.clone(),
+                        clear_storage,
+                    };
+                    if let Err(e) = self.handle(action) {
+                        errors.push(format!("{id}：{e:#}"));
+                    }
+                }
+                ensure!(errors.is_empty(), "{}", errors.join("；"));
+            }
             Action::Uninstall { id, clear_storage } => {
                 ensure!(!self.downloads.contains_key(&id), "该插件正在安装");
                 let release = managed::uninstall(&self.root, &id)?.context("插件未安装")?;
