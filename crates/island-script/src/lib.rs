@@ -20,6 +20,7 @@ pub mod publisher;
 mod pump;
 mod secrets;
 mod shadow;
+mod storage;
 mod subscriptions;
 mod supervisor;
 mod theme;

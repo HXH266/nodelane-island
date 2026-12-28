@@ -408,13 +408,15 @@ fn each_source(
     });
 }
 
+type Refresh = dyn Fn(Option<managed::Release>) -> std::io::Result<()> + Send;
+
 struct State {
     tx: mpsc::SyncSender<Request>,
     rx: mpsc::Receiver<Request>,
     pending: VecDeque<Request>,
     checking: bool,
     routes: PluginRouter,
-    refresh: Box<dyn Fn() + Send>,
+    refresh: Box<Refresh>,
     config: Arc<ConfigWriter>,
     shared: Arc<Shared>,
     root: PathBuf,
@@ -442,7 +444,7 @@ impl State {
     fn new(
         routes: &PluginRouter,
         config: &Arc<ConfigWriter>,
-        refresh: impl Fn() + Send + 'static,
+        refresh: impl Fn(Option<managed::Release>) -> std::io::Result<()> + Send + 'static,
     ) -> Result<Self> {
         let root = managed::root()?;
         let (tx, rx) = mpsc::sync_channel(QUEUE_LIMIT);
@@ -1095,7 +1097,7 @@ impl State {
             Ok(())
         };
         // 在线安装和本地导入共用热重载；是否启动由现有启用与隔离策略决定。
-        (self.refresh)();
+        (self.refresh)(None)?;
         Ok(enabled)
     }
 
@@ -1508,16 +1510,14 @@ impl State {
                 self.preferences.show_screenshots = enabled;
             }
             Action::PluginAutoUpdate(id, enabled) => self.plugin_auto_update(id, enabled)?,
-            Action::Uninstall(id) => {
+            Action::Uninstall { id, clear_storage } => {
                 ensure!(!self.downloads.contains_key(&id), "该插件正在安装");
-                ensure!(
-                    self.records.get(&id).is_some_and(|r| r.current.is_some()),
-                    "插件未安装"
-                );
-                managed::uninstall(&self.root, &id)?;
+                let release = managed::uninstall(&self.root, &id)?.context("插件未安装")?;
                 self.detail = None;
-                (self.refresh)();
+                // 安装记录已经生效，即使清理失败也要先让偏好窗口移除该插件。
+                let result = (self.refresh)(clear_storage.then_some(release));
                 self.records()?;
+                result.context("插件已卸载，但未能清除插件数据")?;
             }
         }
         Ok(())

@@ -39,8 +39,8 @@ foreach ($line in $tree -split '\r?\n') {
     if (!$line) { continue }
     # spdx 的 text 会内嵌许可全文，却不增加依赖；不能只靠包名和版本发现这项变化。
     if ($line -cmatch '^spdx v\S+ \[.*\b(text|detection)\b') { throw "Review embedded SPDX data: $line" }
-    # 同一锁定版也能切换到外部 libcurl、其他 TLS 后端或 zlib-ng；将实际特性纳入指纹。
-    if ($line -cmatch '^(curl-sys|libz-sys) v\S+ \[[^]]*\]') { [void]$nativeFeatures.Add($Matches[0]) }
+    # 同一锁定版也能切换 SQLite、libcurl、TLS 后端或 zlib；将实际特性纳入指纹。
+    if ($line -cmatch '^(curl-sys|libz-sys|libsqlite3-sys) v\S+ \[[^]]*\]') { [void]$nativeFeatures.Add($Matches[0]) }
     if ($line -notmatch '^([\w-]+ v\S+)(?: .*)?$') { throw "Unexpected cargo tree line: $line" }
     $wanted[$Matches[1]] = $true
 }
@@ -228,6 +228,7 @@ contain material derived from BSD and use the BSD 3-clause license.
             Add-Excerpt 'src/math/exp2f.rs' 3 25
             Add-Excerpt 'src/math/cbrt.rs' 1 5
         }
+        '^libsqlite3-sys$' { Add-Excerpt 'sqlite3/sqlite3.c' 33 40 }
         '^libz-sys$' {
             # MSVC 会先查 vcpkg，即使启用了 static。只有随包 zlib 才对应以下声明。
             if ((Read-Text "$root\.cargo\config.toml") -cnotmatch '(?m)^VCPKGRS_NO_ZLIB\s*=') { throw "Review $id zlib source" }
@@ -310,7 +311,7 @@ try {
 } finally {
     $sha.Dispose()
 }
-if ($digest -ne 'D72B679B1E8D060970EE8C11D2E3B26FC1A967905E8788B2AC037F28B8F50C4E') {
+if ($digest -ne '7D09F44EE27FBE2DB67CC039EC87EFAF38713AC0CBB676E13AAA4A0E3D296530') {
     throw "Release dependencies or notices changed. Check missing files and review docs/third-party.md. Input SHA256: $digest"
 }
 

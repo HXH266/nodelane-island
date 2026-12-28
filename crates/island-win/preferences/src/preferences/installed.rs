@@ -279,11 +279,26 @@ impl Panel {
         if matches!(change, Leave::Disable) {
             self.send(Command::Enable(id.clone(), false), cx);
         } else if self.snapshot.store.managed.contains(id.as_ref()) {
-            self.confirm(
+            let panel = cx.weak_entity();
+            let id = id.clone();
+            confirm_with_option(
                 format!("卸载「{}」？", plugin.name),
-                format!("将停止并移除插件 {id}。设置、渠道策略、停放位置和本机凭据会保留。重装同一签名的插件后会沿用已选的系统通知来源。"),
+                format!(
+                    "将停止并移除插件 {id}。设置、渠道策略、停放位置和本机凭据会保留。重装同一签名的插件后会沿用已选的系统通知来源。"
+                ),
                 "卸载",
-                Command::Store(Action::Uninstall(id.to_string())),
+                Some("同时清除插件数据（无法撤销）"),
+                move |clear_storage, _, cx| {
+                    let _ = panel.update(cx, |p, cx| {
+                        p.send(
+                            Command::Store(Action::Uninstall {
+                                id: id.to_string(),
+                                clear_storage,
+                            }),
+                            cx,
+                        );
+                    });
+                },
                 w,
                 cx,
             );

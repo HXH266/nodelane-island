@@ -522,6 +522,54 @@ fn filter_bar_text() {
 }
 
 #[test]
+#[ignore = "私有桌面检查卸载时的插件数据选项"]
+fn uninstall_storage() {
+    for clear in [false, true] {
+        let (prefs, rx) = window(Target::Home);
+        click(&prefs, 80., 136.);
+        click(&prefs, 425., 182.);
+        assert!(drive(&prefs, |p, _, _| p
+            .detail
+            .as_ref()
+            .is_some_and(|d| &*d.id == "timer")));
+        let open = || {
+            click(&prefs, 1040., 55.);
+            assert!(drive(&prefs, |_, w, cx| w.has_active_dialog(cx)));
+        };
+        open();
+        shot(&prefs, "uninstall");
+        click(&prefs, 358., 368.);
+        if clear {
+            shot(&prefs, "uninstall-clear");
+        } else {
+            // 取消后再打开，清除选项必须恢复为未勾选。
+            keypress(&prefs, "escape");
+            assert!(
+                !rx.try_iter()
+                    .any(|c| matches!(c, Command::Store(Action::Uninstall { .. })))
+            );
+            open();
+        }
+        click(&prefs, 448., 436.);
+        store_receipt(&prefs);
+        assert!(rx.try_iter().any(|c| matches!(c,
+            Command::Store(Action::Uninstall { id, clear_storage }) if id == "timer" && clear_storage == clear
+        )));
+        assert!(drive(&prefs, move |p, _, _| p.page
+            == super::panel::Page::Overview
+            && p.detail.is_none()
+            && p.error
+                .as_deref()
+                .is_some_and(|e| e.contains("未能清除插件数据"))
+                == clear));
+        if clear {
+            shot(&prefs, "uninstall-error");
+        }
+        prefs.shutdown().unwrap();
+    }
+}
+
+#[test]
 #[ignore = "私有桌面检查系统通知接收范围"]
 fn notification_settings() {
     let (prefs, rx) = window(Target::Settings("timer".into()));

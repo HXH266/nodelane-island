@@ -541,6 +541,18 @@
 ---目录插件可在 ==Sounds== 中声明 chime = { label = "风铃", file = "sounds/chime.wav" }，由宿主统一播放。
 ---@alias IslandSettingType "toggle"|"number"|"slider"|"select"|"color"|"text"|"tags"|"secret_ref"|"custom"
 
+---@alias IslandStorageValue boolean|number|string|IslandStorageValue[]|table<string,IslandStorageValue>
+
+---按插件 ID 与来源隔离的本机存储。值须可无损表示为 JSON；不存凭据。失败抛出 Lua 错误。
+---@class IslandStorage
+---@field get fun(key: string, default?: any): any # 键不存在时原样返回 default，省略为 nil。
+---@field has fun(key: string): boolean
+---@field set fun(key: string, value: IslandStorageValue)
+---@field set_many fun(values: table<string,IslandStorageValue>) # 整批写入同一事务，任一项失败则回滚。
+---@field delete fun(key: string): boolean # 删除已有键时返回 true。
+---@field keys fun(prefix?: string): string[] # 按 UTF-8 字节升序，区分大小写，前缀按字面匹配。
+---@field clear fun() # 清空本插件当前身份的全部键。
+
 ---凭据按插件 ID 与来源隔离；受管包用签名公钥指纹，开发源码用入口文件绝对路径。
 ---Access ends when this generation is retired, before unload callbacks run.
 ---Credential store errors raise Lua errors. Host diagnostics use a fixed summary.
@@ -1072,6 +1084,7 @@
 ---@class Island
 ---@field ui IslandUI
 ---@field prefs IslandPrefs
+---@field storage IslandStorage
 ---@field secrets IslandSecrets
 ---@field notifications IslandNotifications
 ---@field positioning IslandPositioning # Host 0.4.13+.

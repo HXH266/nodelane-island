@@ -37,6 +37,59 @@ fn plugin(f: &Fixture, body: &str) {
     f.plugin("test", &format!("{SETUP}\n{body}"));
 }
 
+#[test]
+fn storage_recovers_after_open_error_and_rejects_unload_writes() {
+    let f = Fixture::new();
+    let storage = f.dir.join("storage");
+    fs::write(&storage, "占用目录名").unwrap();
+    let done = Gate::new();
+    plugin(
+        &f,
+        &format!(
+            r#"
+        local db = island.storage
+        assert(not pcall(db.get, "count", 0))
+        island.on("save", function()
+            db.set("count", 42)
+            publish(db.get("count"))
+        end)
+        island.on("unload", function()
+            assert(not pcall(db.set, "count", 0))
+            assert(not pcall(db.clear))
+            signal({})
+        end)
+        publish("ready")
+    "#,
+            done.raw()
+        ),
+    );
+    let mut host = f.start();
+    assert_eq!(text(&host), "ready");
+    fs::remove_file(storage).unwrap();
+    send_event(&host, "test", "save");
+    assert_eq!(text(&host), "42");
+    assert_eq!(host.unload("test"), UnloadResult::Exited);
+    done.wait();
+}
+
+#[test]
+fn storage_example_follows_the_development_entry_path() {
+    let f = Fixture::new();
+    let example = include_str!("../../../../docs/plugin-api/storage.md")
+        .split_once("```lua")
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0;
+    plugin(&f, &format!("{example}\npublish(last_page)"));
+    assert_eq!(text(&f.start()), "1");
+    assert_eq!(text(&f.start()), "2");
+    let plugins = f.dir.join("plugins");
+    fs::rename(plugins.join("test.lua"), plugins.join("moved.lua")).unwrap();
+    assert_eq!(text(&f.start()), "1");
+}
+
 fn text(host: &PluginHost) -> String {
     let command = next(host);
     let HostCommand::Upsert(a) = command else {

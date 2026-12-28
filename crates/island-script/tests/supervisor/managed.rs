@@ -119,7 +119,7 @@ fn redirected_uninstall_does_not_delete_another_plugins_version() {
         .output()
         .unwrap();
     assert!(link.status.success());
-    assert!(uninstall(&root, "a").unwrap());
+    assert!(uninstall(&root, "a").unwrap().is_some());
     let rt = Runtime::open(&fixture.0);
     rt.until(|i| upsert(i, "b", 11));
     rt.wait_for_scan();
@@ -181,7 +181,7 @@ fn hot_reload_uses_the_installed_version_and_credentials_follow_the_key_across_s
     running(&rt, &root, &c, 41);
     let switched = rt.routes.plugin_spec("demo").unwrap();
     assert_ne!(switched.origin, original.origin);
-    assert!(uninstall(&root, "demo").unwrap());
+    assert_eq!(uninstall(&root, "demo").unwrap(), Some(c));
     host.refresh_preferences();
     rt.until(|i| upsert(i, "demo", 13));
     rt.wait_for_scan();
@@ -358,11 +358,11 @@ fn a_superseded_package_cannot_enter_lua_during_handoff() {
         ),
     );
     let refresh = rt.host.as_ref().unwrap().refresher();
-    refresh();
+    refresh(None).unwrap();
     rt.until(|i| matches!(i, Input::Reload(id) if &**id == "demo"));
     let c = release("demo", 3);
     install(&root, &c, Mode::Manual, "island.activity {priority=33}");
-    refresh();
+    refresh(None).unwrap();
     // SAFETY: 放行旧代卸载，等待 Supervisor 使用最新入口。
     unsafe { SetEvent(*resume).unwrap() };
     running(&rt, &root, &c, 33);
@@ -433,7 +433,7 @@ fn uninstall_retries_a_temporarily_locked_entry_in_the_same_scan() {
         .share_mode(0)
         .open(&source)
         .unwrap();
-    assert!(uninstall(&root, "demo").unwrap());
+    assert_eq!(uninstall(&root, "demo").unwrap(), Some(a));
     rt.host.as_ref().unwrap().refresh_preferences();
     rt.until(|i| matches!(i, Input::Unload(id) if &**id == "demo"));
     // 模拟扫描器在卸载后才释放入口，不能靠第二次刷新补救。
@@ -488,6 +488,143 @@ fn locked_retirements_share_the_scan_budget_and_retry_after_release() {
 }
 
 #[test]
+fn storage_is_lazy_atomic_and_persists_across_reload_and_restart() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Temp::new();
+    let root = fixture.0.join("packages");
+    let storage = fixture.0.join("storage");
+    let a = release("demo", 1);
+    install(
+        &root,
+        &a,
+        Mode::Manual,
+        r#"
+        local db = island.storage
+        island.on("write", function()
+            assert(db.get("missing") == nil and db.get("missing", false) == false)
+            db.set("count", 42)
+            local entry = {name = "中文\0", enabled = false, ratio = 0.12345678901234567}
+            db.set_many({["笔记:%_2"] = {entry, entry}, ["笔记:%_1"] = {}, ["笔记:ab"] = false})
+            local cycle = {}
+            cycle.self = cycle
+            for _, value in ipairs({cycle, {1, a = 2}, {[3] = 3}, math.huge, 0/0, function() end, "\255"}) do
+                assert(not pcall(db.set_many, {count = 0, bad = value}))
+                assert(db.get("count") == 42 and not db.has("bad"))
+            end
+            assert(not pcall(db.set, "count", nil))
+            assert(not pcall(db.set_many, {[1] = "bad"}))
+            assert(not pcall(db.keys, 123))
+            assert(db.get("笔记:ab", true) == false)
+            assert(table.concat(db.keys("笔记:%_"), ",") == "笔记:%_1,笔记:%_2")
+            db.set("q'\0a", "ok")
+            assert(db.keys("q'\0")[1] == "q'\0a")
+            assert(db.delete("q'\0a") and not db.delete("q'\0a"))
+            local deep = true
+            for i = 1, 128 do deep = {deep} end
+            db.set_many({deep = deep})
+            deep = db.get("deep")
+            for i = 1, 128 do deep = deep[1] end
+            assert(deep == true and db.delete("deep"))
+            island.activity {priority=12}
+        end)
+        island.on("unload", function() db.set("count", 0) end)
+        island.activity {priority=11}
+    "#,
+    );
+    let rt = Runtime::open(&fixture.0);
+    running(&rt, &root, &a, 11);
+    assert!(!storage.exists());
+    rt.post("demo", "write");
+    rt.until(|i| upsert(i, "demo", 12));
+    let b = release("demo", 2);
+    install(
+        &root,
+        &b,
+        Mode::Update(&a),
+        r#"
+        local db = island.storage
+        local notes = db.get("笔记:%_2")
+        assert(notes[1].name == "中文\0" and notes[2].enabled == false)
+        assert(notes[1].ratio == 0.12345678901234567 and #db.keys() == 4)
+        island.on("clear", function()
+            db.clear()
+            assert(#db.keys() == 0)
+            assert(not pcall(db.set_many, {a = 1, b = 2}))
+            assert(#db.keys() == 0)
+            db.set("a", 3)
+            assert(db.get("a") == 3)
+            island.activity {priority=51}
+        end)
+        island.activity {priority=db.get("count")}
+    "#,
+    );
+    rt.host.as_ref().unwrap().refresh_preferences();
+    running(&rt, &root, &b, 42);
+    drop(rt);
+    let rt = Runtime::open(&fixture.0);
+    running(&rt, &root, &b, 42);
+    // 让第二次 INSERT 由 SQLite 自身拒绝，不依赖 Lua 表的遍历顺序。
+    let path = storage
+        .join(rt.routes.plugin_spec("demo").unwrap().notification_key())
+        .join("data.db");
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_second BEFORE INSERT ON kv WHEN EXISTS(SELECT 1 FROM kv)
+         BEGIN SELECT RAISE(ABORT, 'second insert'); END;",
+        )
+        .unwrap();
+    rt.post("demo", "clear");
+    rt.until(|i| upsert(i, "demo", 51));
+}
+
+#[test]
+fn storage_uninstall_preserves_other_signers_and_reports_locked_data_once() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Temp::new();
+    let root = fixture.0.join("packages");
+    let a = release("demo", 1);
+    let mut b = release("demo", 2);
+    b.key = "Key-B".into();
+    let body = r#"
+        local count = island.storage.get("n", 0) + 1
+        island.storage.set("n", count)
+        island.activity {priority=count}
+    "#;
+    install(&root, &a, Mode::Manual, body);
+    let rt = Runtime::open(&fixture.0);
+    let refresh = rt.host.as_ref().unwrap().refresher();
+    running(&rt, &root, &a, 1);
+    let path = fixture
+        .0
+        .join("storage")
+        .join(rt.routes.plugin_spec("demo").unwrap().notification_key())
+        .join("data.db");
+    let lock = fs::File::options()
+        .read(true)
+        .share_mode(3)
+        .open(&path)
+        .unwrap();
+    assert!(refresh(uninstall(&root, "demo").unwrap()).is_err());
+    drop(lock);
+    for (release, count) in [(&b, 1), (&a, 2), (&b, 2), (&a, 1)] {
+        install(&root, release, Mode::Manual, body);
+        refresh(None).unwrap();
+        running(&rt, &root, release, count);
+        let removed = uninstall(&root, "demo").unwrap();
+        assert_eq!(removed.as_ref(), Some(release));
+        if release == &a {
+            refresh(removed).unwrap();
+            assert!(!path.exists());
+        } else {
+            refresh(None).unwrap();
+            rt.until(|i| matches!(i, Input::Unload(id) if &**id == "demo"));
+        }
+    }
+}
+
+#[test]
 fn initialization_errors_are_diagnostics_and_uninstall_removes_the_entry() {
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Temp::new();
@@ -501,7 +638,7 @@ fn initialization_errors_are_diagnostics_and_uninstall_removes_the_entry() {
         matches!(&rt.routes.diagnostics().plugin("demo").unwrap().health,
         PluginHealth::Fatal { error } if error.contains("missing_dependency"))
     );
-    assert!(uninstall(&root, "demo").unwrap());
+    assert!(uninstall(&root, "demo").unwrap().is_some());
     rt.host.as_ref().unwrap().refresh_preferences();
     rt.until(|i| matches!(i, Input::Unload(id) if &**id == "demo"));
     rt.wait_for_scan();
@@ -690,7 +827,10 @@ fn installed_uses_records_only_and_development_watches_the_requested_directory()
     let b = release("demo", 2);
     install(&root, &b, Mode::Manual, "island.activity {priority=32}");
     let refresh = rt.host.as_ref().unwrap().refresher();
-    std::thread::spawn(refresh).join().unwrap();
+    std::thread::spawn(move || refresh(None))
+        .join()
+        .unwrap()
+        .unwrap();
     running(&rt, &root, &b, 32);
     assert_eq!(rt.routes.diagnostics().plugins.len(), 1);
     drop(rt);

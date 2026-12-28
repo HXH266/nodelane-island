@@ -56,7 +56,7 @@ if ($replace) {
     $old = Get-Item -LiteralPath $target -Force
     if (!$old.PSIsContainer -or ![IO.File]::Exists("$target\island.exe") -or ![IO.File]::Exists("$target\lua51.dll") -or
         ![IO.File]::Exists("$target\manifest.json")) { throw 'Destination is not a dedicated NodeLane Island installation.' }
-    foreach ($name in 'config.toml', 'state', 'logs', 'shadow', 'packages', 'store-cache') {
+    foreach ($name in 'config.toml', 'state', 'logs', 'shadow', 'packages', 'storage', 'store-cache') {
         if (Test-Path -LiteralPath "$target\$name") { throw 'Destination contains NodeLane Island user data.' }
     }
     if ($Unsigned) {

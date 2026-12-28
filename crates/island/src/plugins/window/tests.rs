@@ -1257,7 +1257,10 @@ fn imported_package_hot_reloads_after_install_and_unloads_on_uninstall() -> Resu
                 .is_some_and(|p| p.version == "1.3.0" && p.health == PluginHealth::Disabled)
         });
         assert_eq!(stopped.store.detail.as_ref().unwrap().error, None);
-        window.dispatch(Command::Store(Action::Uninstall("probe".into())))?;
+        window.dispatch(Command::Store(Action::Uninstall {
+            id: "probe".into(),
+            clear_storage: false,
+        }))?;
         let removed = until(&mut window, |s| {
             !s.scanning && s.store.managed.is_empty() && s.plugins.is_empty()
         });

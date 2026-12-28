@@ -525,12 +525,7 @@ impl Panel {
                 .store_request
                 .take_if(|(id, _)| serial >= *id && !next.store.busy);
             let accepted = next.store.error.is_none();
-            if (delivered.is_some() || checked.is_some())
-                && !matches!(self.page, Page::Plugins | Page::Store)
-                && let Some(e) = &next.store.error
-            {
-                self.error = Some(e.as_str().into());
-            }
+            let store_finished = delivered.is_some() || checked.is_some();
             let old = self.snapshot.session.as_ref();
             let session = next.session.as_ref();
             let replaced = old.is_some_and(|s| session.is_none_or(|new| s.id != new.id));
@@ -638,7 +633,7 @@ impl Panel {
                             _ => None,
                         }
                     }
-                    Action::Uninstall(id) if !catalog.managed.contains(&id) => {
+                    Action::Uninstall { id, .. } if !catalog.managed.contains(&id) => {
                         Some("已卸载插件".into())
                     }
                     Action::SaveSource { .. } => {
@@ -701,6 +696,13 @@ impl Panel {
                 && !self.snapshot.plugins.iter().any(|p| p.id == detail.id)
             {
                 self.leave_detail(w, cx);
+            }
+            // 卸载回执可能和插件移除合并。按返回后的页面决定是否需要全局提示。
+            if store_finished
+                && !matches!(self.page, Page::Plugins | Page::Store)
+                && let Some(e) = &self.snapshot.store.error
+            {
+                self.error = Some(e.as_str().into());
             }
             cx.notify();
         }

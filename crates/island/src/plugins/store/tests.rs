@@ -132,7 +132,7 @@ fn first_install_accepts_any_author_and_respects_uninstall_markers() -> Result<(
         let bundled = Candidate::saved(record.current.as_ref().unwrap())?;
         assert_eq!(bundled.package.release.id, record.id);
     }
-    assert!(managed::uninstall(&root, "sample-one")?);
+    assert!(managed::uninstall(&root, "sample-one")?.is_some());
     // 再次启动时既不能复装已卸载的 ID，也不能重置另一个插件的停用选择。
     writers
         .config
@@ -348,6 +348,50 @@ fn search_snapshot(store: &Service) -> Arc<Catalog> {
     let view = wait_for(store, |_| true);
     assert!(view.checking, "搜索不应等待更新检查");
     view
+}
+
+#[test]
+fn uninstall_reports_storage_failure_after_removing_the_package() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let Some(dir) = isolated_installation()? else {
+        return Ok(());
+    };
+    let root = managed::root()?;
+    let bytes = package_at(
+        &dir,
+        "probe",
+        "1.0.0",
+        1,
+        "island.storage.set('key', 1); island.activity {priority=17}",
+    )?;
+    Candidate::local(&bytes, "QA")?.install(&root, &bytes, Mode::Initial)?;
+    let (tx, rx) = mpsc::channel();
+    let rt = start_runtime(move |input| tx.send(input).is_ok())?;
+    while !matches!(
+        rx.recv_timeout(Duration::from_secs(5))?,
+        Input::Command(HostCommand::Upsert(_))
+    ) {}
+    let key = rt.routes.plugin_spec("probe").unwrap().notification_key();
+    let db = root.with_file_name("storage").join(key).join("data.db");
+    let lock = fs::File::options().read(true).share_mode(3).open(&db)?;
+    let result = send(
+        &rt.store,
+        Action::Uninstall {
+            id: "probe".into(),
+            clear_storage: true,
+        },
+    )?;
+    assert!(!result.managed.contains("probe"));
+    assert!(
+        result
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("插件已卸载，但未能清除插件数据"))
+    );
+    drop(lock);
+    rt.supervisor.shutdown()?;
+    assert!(db.is_file());
+    Ok(())
 }
 
 #[test]
@@ -848,7 +892,13 @@ fn local_batch_previews_and_rechecks_each_file_before_install() -> Result<()> {
     assert!(failed.install_results[&retry.ticket].is_err());
     assert_eq!(failed.imports[1].ticket, retry.ticket);
     file("副本", &new)?;
-    send(store, Action::Uninstall("probe".into()))?;
+    send(
+        store,
+        Action::Uninstall {
+            id: "probe".into(),
+            clear_storage: false,
+        },
+    )?;
     let retried = confirm(&[next, retry])?;
     assert!(retried.install_results[&next.ticket].is_err() && !retried.managed.contains("probe"));
     assert!(retried.imports[0].ticket.is_empty() && retried.imports[0].error.is_some());
@@ -856,7 +906,13 @@ fn local_batch_previews_and_rechecks_each_file_before_install() -> Result<()> {
     assert!(retried.imports[1].error.is_none() && retried.managed.contains("new"));
 
     // 预览后将插件配置表改成布尔值，启用设置会在安装记录生效后写入失败。
-    send(store, Action::Uninstall("new".into()))?;
+    send(
+        store,
+        Action::Uninstall {
+            id: "new".into(),
+            clear_storage: false,
+        },
+    )?;
     let preview = send(store, batch)?;
     let (item, missing) = (&preview.imports[0], &preview.imports[1]);
     fs::remove_file(dir.join("副本.island"))?;
@@ -1199,7 +1255,10 @@ fn manual_downloads_only_lock_their_ids_and_keep_the_confirmed_source() -> Resul
     let first = wait_for(store, |_| true);
     assert_eq!(first.updates[0].status, Status::Busy);
     assert_eq!(first.items[1].status, Status::Install);
-    store.send(Action::Uninstall("probe".into()))?;
+    store.send(Action::Uninstall {
+        id: "probe".into(),
+        clear_storage: false,
+    })?;
     assert!(wait_for(store, |_| true).error.is_some());
     install(0)?;
     install(1)?;
@@ -1222,7 +1281,10 @@ fn manual_downloads_only_lock_their_ids_and_keep_the_confirmed_source() -> Resul
     queued.write_all(&reply(200, &b))?;
     let done = wait_for(store, |s| s.managed.contains("b"));
     assert!(done.managed.contains("a"));
-    store.send(Action::Uninstall("a".into()))?;
+    store.send(Action::Uninstall {
+        id: "a".into(),
+        clear_storage: false,
+    })?;
     assert!(!wait_for(store, |_| true).managed.contains("a"));
     let drain = store.drained()?;
     assert!(matches!(
@@ -1341,14 +1403,17 @@ fn invalid_auto_update_does_not_block_uninstall() -> Result<()> {
         "plugin_auto_update='false'\nplugin_sources=[]",
     )?;
     let (routes, writers) = connect(PluginRouter::default())?;
-    let mut state = State::new(&routes, &writers.config, || {})?;
+    let mut state = State::new(&routes, &writers.config, |_| Ok(()))?;
     install_probe(&dir, &state.root)?;
     state.sync()?;
     state.publish(false);
     let catalog = state.shared.lock().catalog.clone();
     assert!(!catalog.auto_update && catalog.managed.contains("probe"));
     assert!(catalog.check_errors[0].contains("plugin_auto_update"));
-    state.handle(Action::Uninstall("probe".into()))?;
+    state.handle(Action::Uninstall {
+        id: "probe".into(),
+        clear_storage: false,
+    })?;
     assert!(state.records["probe"].current.is_none());
     Ok(())
 }
@@ -1363,7 +1428,7 @@ fn batch_rejects_detail_choices_local_tickets_and_uninstalled_plugins() -> Resul
         "plugin_sources=[{name='A',url='http://127.0.0.1:1'},{name='B',url='http://127.0.0.1:2'}]",
     )?;
     let (routes, writers) = connect(PluginRouter::default())?;
-    let mut state = State::new(&routes, &writers.config, || {})?;
+    let mut state = State::new(&routes, &writers.config, |_| Ok(()))?;
     let other = install_probe(&dir, &state.root)?;
     state.sync()?;
     let update = package_at(&dir, "probe", "0.1.0", 1, "")?;
@@ -1469,7 +1534,7 @@ fn failed_lookups_keep_their_cache_and_do_not_block_other_updates() -> Result<()
         enabled: true,
     };
     let (routes, writers) = connect(PluginRouter::default())?;
-    let mut state = State::new(&routes, &writers.config, || {})?;
+    let mut state = State::new(&routes, &writers.config, |_| Ok(()))?;
     let update = install_probe(&dir, &state.root)?;
     let a = package_at(&dir, "a", "1.0.0", 1, "")?;
     let b = package_at(&dir, "b", "1.0.0", 2, "")?;

@@ -126,15 +126,16 @@ pub fn install(
     Ok(true)
 }
 
-pub fn uninstall(root: &Path, id: &str) -> io::Result<bool> {
+/// 返回本次实际退役的发行包，卸载清理使用同一把写锁下读到的签名身份。
+pub fn uninstall(root: &Path, id: &str) -> io::Result<Option<Release>> {
     check_id(id)?;
     let _writer = WRITER.lock().expect("managed package writer");
     let mut index = read(root)?;
-    if !index.records.get_mut(id).is_some_and(Record::retire) {
-        return Ok(false);
-    }
+    let Some(release) = index.records.get_mut(id).and_then(Record::retire) else {
+        return Ok(None);
+    };
     save(root, &index)?;
-    Ok(true)
+    Ok(Some(release))
 }
 
 fn invalid() -> io::Error {
@@ -244,12 +245,10 @@ fn save(root: &Path, index: &Index) -> io::Result<()> {
 }
 
 impl Record {
-    fn retire(&mut self) -> bool {
-        let Some(old) = self.current.take() else {
-            return false;
-        };
-        self.retired.push((self.revision, old.version));
-        true
+    fn retire(&mut self) -> Option<Release> {
+        let old = self.current.take()?;
+        self.retired.push((self.revision, old.version.clone()));
+        Some(old)
     }
 
     pub(crate) fn current_entry(&self, root: &Path) -> Option<(&Release, PathBuf)> {

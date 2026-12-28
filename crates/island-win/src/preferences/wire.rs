@@ -557,6 +557,10 @@ mod tests {
             Command::Store(Action::InstallLocal(tickets.clone())),
             Command::Store(Action::ShowScreenshots(false)),
             Command::Store(Action::PluginAutoUpdate("probe".into(), true)),
+            Command::Store(Action::Uninstall {
+                id: "probe".into(),
+                clear_storage: true,
+            }),
             Command::PumpStats(true),
         ];
         out.send(&mut pipe, &Up::Batch(1, commands), MAX_COMMAND, false)?;
@@ -569,8 +573,9 @@ mod tests {
             Command::Store(Action::InstallLocal(local)),
             Command::Store(Action::ShowScreenshots(false)),
             Command::Store(Action::PluginAutoUpdate(id, true)),
+            Command::Store(Action::Uninstall { id: removed, clear_storage: true }),
             Command::PumpStats(true)
-        ] if got == &tickets && p == &paths && local == &tickets && id == "probe"));
+        ] if got == &tickets && p == &paths && local == &tickets && id == "probe" && removed == id));
 
         let mut snapshot = Snapshot::default();
         snapshot.environment.pump_stats = true;

@@ -747,8 +747,11 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
                 .unwrap()
                 .enabled = *enabled;
         }
-        Command::Store(Action::Uninstall(id)) => {
+        Command::Store(Action::Uninstall { id, clear_storage }) => {
             let store = Arc::make_mut(&mut s.store);
+            // 模拟插件和清理失败回执在同一快照到达。
+            store.error =
+                clear_storage.then(|| "插件已卸载，但未能清除插件数据：文件被占用".into());
             store.detail = None;
             store.managed.remove(id);
             s.plugins = s.plugins.iter().filter(|p| &*p.id != id).cloned().collect();

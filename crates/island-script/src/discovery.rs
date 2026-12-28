@@ -41,8 +41,9 @@ pub struct PluginCommand {
 #[derive(Clone, Debug)]
 pub struct PluginSpec {
     pub id: String,
-    /// 来源与 @id 共同标识凭据空间：受管包按签名公钥，开发插件按入口路径。
+    /// 来源与 @id 共同标识凭据和存储空间：受管包按签名公钥，开发插件按入口路径。
     pub origin: Arc<str>,
+    pub(crate) storage_dir: PathBuf,
     pub name: String,
     pub version: String,
     pub api: u32,
@@ -281,6 +282,14 @@ pub(crate) fn discover_watching(
     }
     if let Some(root) = packages {
         packages::scan(root, &path, &config, &mut plugins, &mut rejected)?;
+    }
+    // 无头开发夹具使用自己的配置目录，桌面存储与 packages 平级，均在插件包之外。
+    let storage = packages.map_or_else(
+        || config_dir.join("storage"),
+        |p| p.with_file_name("storage"),
+    );
+    for spec in plugins.values_mut() {
+        spec.storage_dir = storage.join(spec.notification_key());
     }
     let mut removed = Vec::new();
     for old in previous {

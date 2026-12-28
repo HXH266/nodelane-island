@@ -428,7 +428,7 @@ variants!(
     CloseDetail,
     Import(paths),
     Install(ticket),
-    Uninstall(id),
+    Uninstall { id, clear_storage },
     UpdateAll(tickets),
     AutoUpdate(enabled),
     InstallSelected(tickets),

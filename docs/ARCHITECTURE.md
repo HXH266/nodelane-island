@@ -179,6 +179,7 @@ core 的 Arbiter 按常驻胶囊分别决定锚点层与展开层。Dock 是未�
 | `%APPDATA%\Island\config.toml` | 全局设置、顶层 [plugin_sources](design/updates-and-store.md#插件商店)（缺省预填官方源，接受空数组）、[notification_sources](plugin-api/notifications.md)（缺省用订阅声明的默认值，`"*"` 开启全应用订阅，空数组关闭）、`[plugins.<id>]`（`enabled`/`priority`）、`[plugins.<id>.channels.<channel>]` Channel 策略覆盖与 `[plugins.<id>.settings]` 设置覆盖 |
 | `island.exe` 同级 `plugins\` | 发行方通过 `-Plugins` 选配的 `.island`，只用于初次导入 |
 | `%LOCALAPPDATA%\Island\packages\` | 受管插件文件与安装记录 `index.toml`。仅 `current` 保存签名公钥；卸载后记录只保留 ID 标记、代次和退役清单 |
+| `%LOCALAPPDATA%\Island\storage\<id>@<来源>\data.db` | [插件数据存储](plugin-api/storage.md)。受管插件按签名公钥指纹、开发源码按入口路径摘要区分 |
 | `%LOCALAPPDATA%\Island\updates\` | 用户主动下载并校验的[宿主更新包](design/updates-and-store.md#应用升级)及 ZIP 更新程序运行副本，更新完成后可删除 |
 | `%LOCALAPPDATA%\Island\logs\` | `island.log` 与上一轮 `.1`，各最多 4 MiB。写线程接收最多 512 条、每条正文最多 16 KiB；不可写时保留插件内存诊断，在「关于 → 诊断与文件」提示，不影响启动或 Safe Mode 归因 |
 | `%LOCALAPPDATA%\Island\state\` | Safe Mode 标记、`placement.toml`（Detached Blob 的 Placement）、`credential-cleanup.toml`（正常退出时尚待清理的凭据槽与版本）及最近自报 Priority 等运行态缓存 |

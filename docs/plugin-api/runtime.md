@@ -1,6 +1,6 @@
 # 加载与事件
 
-一个插件代次独占一条插件线程和一个 LuaJIT VM。加载入口时 `island.settings` 已就绪。
+一个插件代次独占一条插件线程和一个 LuaJIT VM。加载入口时即可读取 `island.settings` 和[插件数据 `island.storage`](storage.md)。
 插件是受信任的进程内代码，可使用 `ffi`、`io`、`os`、`debug` 和 Lua C 模块。
 
 ## 开发目录

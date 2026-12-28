@@ -39,7 +39,7 @@ plugin_sources = [{name="官方源", url="https://island.nodelane.net/v3/index.j
 ### 签名与凭据
 
 - 所有来源和作者采用相同的验签和选版规则。公钥用于验证签名和隔离凭据，版本按兼容性和版本号选择。
-- 插件可跨源更新。兼容的更高版本即使换签也直接列为可更新，点击「更新」不提示换签。宿主在后台按[公钥指纹与插件 ID 隔离凭据](../plugin-api/preferences/storage.md)，新签名不继承旧凭据。
+- 插件可跨源更新。兼容的更高版本即使换签也直接列为可更新，点击「更新」不提示换签。宿主按公钥指纹与插件 ID 隔离[凭据](../plugin-api/preferences/storage.md)和[插件数据](../plugin-api/storage.md)，换签后两者均不继承。
 - 每个 ID 只有一个生效版本。安装记录中仅 `current` 保存签名公钥，用于校验和凭据隔离。更新保留 Settings、Channel 策略、Placement、停用及 Safe Mode 状态。同 ID 的受管插件优先于[开发源码](../plugin-api/runtime.md)。
 
 ### 展示图片
@@ -72,7 +72,7 @@ plugin_sources = [{name="官方源", url="https://island.nodelane.net/v3/index.j
 - **静默检查**：全源检查完成 30 分钟后，按源用 `If-None-Match` 查询 Catalog。逐页撤销变更 ID 的在线确认，再复查未确认的已安装插件。`304` 只补查新装或失败项。中断保留游标，空闲时续查。只刷新列表和角标，不重放搜索、不提醒、不安装。
 - **生效**：完整写入插件文件后，原子替换 `%LOCALAPPDATA%\Island\packages\index.toml` 中的安装记录，这是唯一生效点。新装立即加载，更新立即热重载；已停用或被 Safe Mode 隔离的插件保持原状态。
 - **失败处理**：下载、验签、解包或写入失败，安装记录未替换时明确报错，旧版继续运行。替换成功后即使新版初始化失败也保留新版，用户可在插件详情查看[运行诊断并重载](../plugin-api/runtime.md#失败后如何恢复)。
-- **卸载**：安装记录只保留 ID 标记、代次和退役清单。用户设置与 Placement 单独保存。重装同 ID、同签名的插件后沿用已选的[系统通知来源](../plugin-api/notifications.md)。
+- **卸载**：安装记录只保留 ID 标记、代次和退役清单。默认保留[插件数据](../plugin-api/storage.md)。勾选「同时清除插件数据」后，等旧代退役再删除该 ID 和签名的数据库。删除失败时提示用户，不重试，不阻止重装。用户设置、Placement 和本机凭据单独保存。重装同 ID、同签名的插件后沿用已选的[系统通知来源](../plugin-api/notifications.md)。
 
 ## 应用升级
 
