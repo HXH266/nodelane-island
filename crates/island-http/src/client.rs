@@ -86,6 +86,11 @@ pub struct Request {
 }
 
 impl Request {
+    pub fn user_agent(mut self, name: &str) -> Result<Self, Error> {
+        self.easy.useragent(name)?;
+        Ok(self)
+    }
+
     pub fn if_none_match(mut self, etag: &str) -> Result<Self, Error> {
         let mut headers = List::new();
         headers.append(&format!("If-None-Match: {etag}"))?;

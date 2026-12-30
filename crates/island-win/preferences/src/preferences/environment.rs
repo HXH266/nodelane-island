@@ -1100,10 +1100,20 @@ impl Panel {
             .child(category("启动", startup))
     }
 
-    pub(super) fn about(&self, width: Pixels, cx: &Context<Self>) -> Div {
+    pub(super) fn about(&self, width: Pixels, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let c = self.colors;
-        let env = &self.snapshot.environment;
         let compact = width < layout::DOCK_COMPACT_AT;
+        let mut header = row().justify_between().child(title("关于"));
+        if !self.installing() {
+            header = header.child(div().w(layout::MARKET_TABS).child(self.about_tabs(cx)));
+        }
+        let page = column()
+            .gap(if compact { space::MD } else { space::XL })
+            .child(header);
+        if self.developers.active && !self.installing() {
+            return page.child(self.developer_page(width, w, cx));
+        }
+        let env = &self.snapshot.environment;
         let files = row()
             .flex_wrap()
             .child(self.action("config", "打开配置文件", Command::Open(Open::Config), cx))
@@ -1155,10 +1165,7 @@ impl Panel {
             }
         }
 
-        column()
-            .gap(if compact { space::MD } else { space::XL })
-            .child(title("关于"))
-            .child(self.app_update(compact, cx))
+        page.child(self.app_update(compact, cx))
             .child(section(
                 "项目与交流",
                 project_links(

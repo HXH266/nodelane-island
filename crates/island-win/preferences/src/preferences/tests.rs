@@ -2195,6 +2195,28 @@ fn shortcut_commands() {
 }
 
 #[test]
+#[ignore = "私有桌面核对开发者分段和关于直达"]
+fn about_developers() {
+    let (prefs, _rx) = window(Target::About);
+    shot(&prefs, "overview");
+    // 模拟上次请求失败，截图和分段切换不依赖外部网络。
+    drive(&prefs, |p, _, _| p.developers.failed = true);
+    click(&prefs, 1010., 48.);
+    assert!(drive(&prefs, |p, _, _| p.developers.active));
+    shot(&prefs, "developers-offline");
+    keypress(&prefs, "left");
+    assert!(!drive(&prefs, |p, _, _| p.developers.active));
+    keypress(&prefs, "right");
+    assert!(drive(&prefs, |p, _, _| p.developers.active));
+    compact_dark(&prefs);
+    shot(&prefs, "developers-offline-compact-dark");
+    prefs.open(Target::About).unwrap();
+    settle(&prefs);
+    assert!(!drive(&prefs, |p, _, _| p.developers.active));
+    prefs.shutdown().unwrap();
+}
+
+#[test]
 #[ignore = "私有桌面检查环境配置及快捷键录制"]
 fn environment() {
     use super::panel::Page;

@@ -22,6 +22,9 @@ island-http = { path = "../../island-http" }
 island-win = { path = ".." }
 # 复用 GPUI 已引入的时间库解析插件源的带时区时间，按本地日期展示。
 jiff = "0.2"
+# 与宿主共用 GitHub JSON 响应解析依赖。
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tracing = "0.1"
 windows = { version = "=0.62.2", features = [
     "UI_ViewManagement",

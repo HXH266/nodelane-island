@@ -1,6 +1,7 @@
 //! GPUI 只在窗口打开期间运行。宿主入口只投递目标，后台服务合并快照。
 mod channel_card;
 mod channels;
+mod developers;
 mod environment;
 mod form;
 mod installed;

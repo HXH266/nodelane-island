@@ -381,6 +381,7 @@ impl Panel {
         self.target = None;
         self.channel_target = None;
         self.page = page;
+        self.developers.active = false;
         if page == Page::Plugins {
             self.market.tab = super::market::INSTALLED;
         }

@@ -2644,6 +2644,8 @@ dependencies = [
  "island-http",
  "island-win",
  "jiff 0.2.46",
+ "serde",
+ "serde_json",
  "tracing",
  "windows 0.62.2",
 ]

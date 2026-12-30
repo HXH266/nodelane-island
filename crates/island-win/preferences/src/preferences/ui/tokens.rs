@@ -173,6 +173,7 @@ pub mod layout {
     pub const NAV_ITEM: Pixels = px(40.);
     pub const NAV_MARK: Size<Pixels> = size(px(4.), px(22.));
     pub const ABOUT_LOGO: Pixels = px(80.);
+    pub const CONTRIBUTOR_MIN: Pixels = px(180.);
 
     // 下列断点使用去掉导航和页边距后的内容宽度。
     pub const APPEARANCE_SPLIT: Pixels = px(740.);
