@@ -47,7 +47,7 @@ end;
 "@
 try {
     $keep = 'Roaming\plugins\user.lua', 'Local\other.txt', 'outside\logs\keep', 'Ambiguous\LOGS\keep'
-    $remove = 'Roaming\config.toml', 'Roaming\.island-write-1-2.tmp', 'Local\packages\index.toml'
+    $remove = 'Roaming\config.toml', 'Roaming\.island-write-1-2.tmp', 'Local\packages\index.toml', 'Local\storage\demo\data.db'
     foreach ($file in $keep + $remove) {
         [void][IO.Directory]::CreateDirectory((Split-Path "$root\$file"))
         [IO.File]::WriteAllText("$root\$file", 'test')

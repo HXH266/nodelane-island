@@ -226,6 +226,7 @@ pub(super) fn parse(
     Ok(PluginSpec {
         id: id.to_owned(),
         origin,
+        storage_dir: Default::default(),
         commands: declarations.into(),
         id_line,
         policy: PluginPolicy {

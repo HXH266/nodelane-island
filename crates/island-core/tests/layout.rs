@@ -78,6 +78,140 @@ fn disabled_button_overrides_styled_ink_and_loading_keeps_the_slot() {
 }
 
 #[test]
+fn nested_surfaces_include_padding_and_scope_rich_text_canvas_and_template_ink() {
+    use island_core::{
+        theme::palette::{Role, SurfaceId, Usage},
+        view::{CanvasBrush, CanvasGradient, GradientKind, ImageFit, TextSpan},
+    };
+
+    let accent = Color::semantic(Role::Accent);
+    let seed = Color {
+        role: Role::Adaptive,
+        usage: Usage::Series,
+        ..Color::rgb(0x1267f0)
+    };
+    let fixed = Color {
+        role: Role::Fixed,
+        ..Color::rgb(0xf2cb10)
+    };
+    let mut text = View::text("12", TextStyle::Caption);
+    let ViewKind::Text(t) = &mut text.kind else {
+        unreachable!()
+    };
+    t.spans = [TextSpan {
+        range: 0..1,
+        color: Some(accent),
+        highlight: true,
+        progress: None,
+    }]
+    .into();
+    t.fill_color = Some(fixed);
+    let rect = Rect::new(0., 0., 12., 12.);
+    let gradient = Arc::new(CanvasGradient {
+        kind: GradientKind::Linear {
+            from: (0., 0.),
+            to: (12., 0.),
+        },
+        stops: Box::new([(0., accent), (1., seed)]),
+    });
+    let fill = CanvasOp::Rect {
+        rect,
+        corner: 0.,
+        color: CanvasBrush::Gradient(gradient.clone()),
+    };
+    let clip = CanvasOp::Clip {
+        rect,
+        ops: [fill.clone()].into(),
+    };
+    let chart = View::canvas(12., 12., [clip, fill]);
+    let original = image(8, 16, 3.);
+    let mut mask = original.clone();
+    mask.common.template = Some(accent);
+    let mut badge = View::hstack(2., vec![text, chart, mask])
+        .padding(Insets::xy(5., 2.))
+        .key("badge");
+    badge.common.surface = SurfaceId::Destructive;
+    badge.common.tint = Some(fixed);
+    let mut outer = View::zstack(Align::Start, vec![badge, original, View::symbol("Clock")]);
+    outer.common.surface = SurfaceId::Neutral;
+    outer.common.tint = Some(seed);
+    let views = ActivityViews {
+        compact_leading: Some(outer),
+        ..Default::default()
+    };
+    let layout = compact(&views, 800., Single, None, &Monospace);
+    let [base, badge, label, chart, mask, image, symbol] = layout.primitives.as_slice() else {
+        panic!("每个局部底面只占一个图元");
+    };
+    assert_eq!(
+        base.paint,
+        Paint::Surface(Color::surface(SurfaceId::Neutral))
+    );
+    let surface = SurfaceId::Destructive;
+    assert_eq!(badge.paint, Paint::Surface(Color::surface(surface)));
+    assert_eq!(badge.id, NodeId::Stable(Identity::Key("badge".into())));
+    assert_eq!(
+        label.id,
+        NodeId::Stable(Identity::Child("badge".into(), [0].into()))
+    );
+    assert_eq!((badge.rect.height, badge.radius), (20., 10.));
+    assert_eq!(
+        (
+            label.rect.x - badge.rect.x,
+            badge.rect.right() - mask.rect.right()
+        ),
+        (5., 5.)
+    );
+    let local = Color { surface, ..fixed };
+    let Paint::Text(run) = &label.paint else {
+        unreachable!()
+    };
+    assert_eq!(run.text.color, Some(Color::on_surface(surface)));
+    assert_eq!(run.text.fill_color, Some(local));
+    assert_eq!(run.text.spans[0].color, Some(local));
+    let Paint::Canvas(canvas) = &chart.paint else {
+        unreachable!()
+    };
+    let CanvasOp::Clip { ops, .. } = &canvas.ops[0] else {
+        unreachable!()
+    };
+    let CanvasOp::Rect {
+        color: CanvasBrush::Gradient(g),
+        ..
+    } = &ops[0]
+    else {
+        unreachable!()
+    };
+    assert_eq!(&*g.stops, &[(0., local), (1., Color { surface, ..seed })]);
+    assert!(
+        matches!(&canvas.ops[1], CanvasOp::Rect { color: CanvasBrush::Gradient(other), .. }
+        if Arc::ptr_eq(g, other))
+    );
+    assert_eq!(gradient.stops[0].1, accent, "不能改写共享的原始画布");
+    let Paint::Image(source, fit) = &image.paint else {
+        unreachable!()
+    };
+    assert_eq!(mask.paint, Paint::Template(source.clone(), *fit, local));
+    assert_ne!(
+        mask.paint,
+        Paint::Template(source.clone(), ImageFit::Contain, local)
+    );
+    assert_ne!(mask.paint, Paint::Template(source.clone(), *fit, seed));
+    assert_eq!((mask.radius, image.radius), (3., 3.));
+    assert_eq!(
+        symbol.accent,
+        Color {
+            surface: SurfaceId::Neutral,
+            ..seed
+        }
+    );
+    assert!(
+        matches!(&symbol.paint, Paint::Symbol(s) if s.color == Some(Color::on_surface(SurfaceId::Neutral)))
+    );
+    assert_eq!(layout.buttons().count(), 0);
+}
+
+#[test]
 fn slider_preserves_progress_layout_and_leaves_parent_gestures_alone() {
     let bar = View::slider(0.5, None);
     let mut views = ActivityViews {
@@ -355,6 +489,74 @@ fn expanded_header_borrows_height_without_changing_columns_or_outer_size() {
             Rect::new(bottom.x, inset, bottom.width, full.size.height - 2. * inset)
         );
     }
+}
+
+#[test]
+fn grid_groups_whole_items_in_the_bottom_slot_without_changing_paths() {
+    use island_core::view::{Grid, MAX_GRID_ITEMS, MAX_PAGES};
+    let queue = |count, adaptive| {
+        let mut pager = View::pager(vec![canvas(600., 600.); count]);
+        if adaptive {
+            let ViewKind::Pager { grid, .. } = &mut pager.kind else {
+                unreachable!()
+            };
+            *grid = Some(Grid {
+                min_w: 100.,
+                min_h: 56.,
+                spacing: 8.,
+            });
+        }
+        pager
+    };
+    let mut views = ActivityViews::default();
+    views.expanded.header_height = Some(0.);
+    views.expanded.height = Some(144.);
+    views.expanded.bottom = Some(queue(9, true));
+    let layout = |v: &ActivityViews, monitor| expanded(v, ExpandedSize::Xl, monitor, &Monospace);
+    // 屏宽限制与档位留白合计 80 DIP，实际可用内框为 320/220 × 120。
+    for (width, columns, groups) in [(320., 3, &[6, 3][..]), (220., 2, &[4, 4, 1][..])] {
+        let l = layout(&views, width + 80.);
+        assert_eq!(l.primitives.len(), 10);
+        let cell = (width + 8.) / columns as f32 - 8.;
+        for (i, p) in l.primitives[..9].iter().enumerate() {
+            assert_eq!(p.path.children.as_ref(), [i]);
+            assert_eq!(p.id, NodeId::Path(p.path.clone()));
+            assert_eq!(p.page, Some((i / (2 * columns)) as u8));
+            assert!((p.rect.width - cell).abs() < 0.001);
+            assert!((p.rect.x - 24. - (i % columns) as f32 * (cell + 8.)).abs() < 0.001);
+            assert_eq!(p.rect.height, 56.);
+            assert_eq!(p.rect.y, 12. + (i / columns % 2) as f32 * 64.);
+        }
+        for (i, &n) in groups.iter().enumerate() {
+            let items = l.primitives.iter().filter(|p| p.page == Some(i as u8));
+            assert_eq!(items.count(), n);
+        }
+        assert!(matches!(l.primitives[9].paint,
+            Paint::PageIndicator { count, .. } if usize::from(count) == groups.len()));
+    }
+    // 仅剩 14 DIP 时优先保留内容和翻页，不能让指示点挤掉全部项目。
+    let tiny = layout(&views, 46.);
+    assert_eq!(tiny.primitives.len(), 9);
+    assert!(tiny.primitives.iter().all(|p| p.rect.width == 14.));
+    assert_eq!(tiny.primitives[8].page, Some(4));
+    views.expanded.bottom = Some(queue(1, true));
+    let single = layout(&views, 400.);
+    assert_eq!(single.primitives.len(), 1);
+    assert_eq!(single.primitives[0].rect, Rect::new(24., 12., 320., 120.));
+    views.expanded.bottom = Some(queue(9, false));
+    let manual = layout(&views, 300.);
+    assert_eq!(manual.primitives.len(), usize::from(MAX_PAGES) + 1);
+    assert_eq!(manual.primitives[7].page, Some(7));
+    for count in [0, MAX_GRID_ITEMS + 1] {
+        views.expanded.bottom = Some(queue(count, true));
+        assert!(!layout(&views, 400.).has_elements());
+    }
+    views.expanded.header_height = None;
+    views.expanded.bottom = Some(queue(2, true));
+    assert!(!expanded(&views, ExpandedSize::S, 400., &Monospace).has_elements());
+    views.expanded.center = views.expanded.bottom.take();
+    views.expanded.bottom = Some(View::hstack(0., vec![queue(2, true)]));
+    assert!(!layout(&views, 400.).has_elements());
 }
 
 #[test]

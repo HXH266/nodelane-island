@@ -26,7 +26,7 @@ Windows 11 与 Windows 10 22H2（Build 19045）共用同一份 x64 安装程序�
 **同一用户的安装版与 ZIP 版共享数据，清空后无法撤销。** 清空会重置随包初装记录，移除以下内容：
 
 - `%APPDATA%\Island` 下的 `config.toml` 和宿主写入配置的临时文件。
-- `%LOCALAPPDATA%\Island` 下的 `packages`（受管插件和安装记录）、`state`（含 Placement 和 Safe Mode）、`logs`、`store-cache`、`shadow`、`updates`（下载的更新安装包）六个专用目录。
+- `%LOCALAPPDATA%\Island` 下的 `packages`（受管插件和安装记录）、`storage`（插件数据）、`state`（含 Placement 和 Safe Mode）、`logs`、`store-cache`、`shadow`、`updates`（下载的更新安装包）七个专用目录。
 - Windows 凭据管理器中受管插件和开发插件的[本机凭据](plugin-api/preferences/storage.md)，包括已卸载插件和旧签名的账号凭据。保留 `island-cli` 的投稿令牌、插件源 API 密钥和签名身份。
 
 旧 `plugins` 源码、外部自定义路径和两处数据根目录中的其他内容保留。清理不会沿目录联接删除目标。遇到数据根目录重定向、文件占用或权限不足等情况会提示未完全清空；请核对上述位置，已删除的部分不会回滚。
@@ -149,9 +149,9 @@ if ($? -and $LASTEXITCODE -eq 0) { & "$target\island.exe" }
 ### 数据归属与移除
 
 - 初装只导入 `manifest.json` 列出的选配插件包，核对摘要、签名、兼容性、ID 和版本；已有记录（含已卸载）的 ID 跳过。正式模式只按 `%LOCALAPPDATA%\Island\packages\index.toml` 的安装记录加载受管插件。开发调试见 [`--dev-plugins DIR`](plugin-api/runtime.md)。
-- 卸载插件后，安装记录只保留 ID 标记、代次和退役清单，升级或回退宿主不会自动复装。非敏感 Settings、Channel 策略与 Placement 按 ID 保存；[本机凭据](plugin-api/preferences/storage.md)另按签名公钥隔离。
+- 卸载插件后，安装记录只保留 ID 标记、代次和退役清单，升级或回退宿主不会自动复装。非敏感 Settings、Channel 策略与 Placement 按 ID 保存；[本机凭据](plugin-api/preferences/storage.md)和[插件数据](plugin-api/storage.md)另按签名公钥隔离。卸载默认保留数据，可勾选「同时清除插件数据」删除本次卸载的插件存储，设置和凭据仍保留。
 - 保持原路径升级时沿用已启用的自启项。移动前在「[NodeLane Island 插件与偏好 → 岛与环境](design/preferences.md#布局与导航)」关闭开机自启，退出后移动整个目录，再由新副本按需开启。自启项为 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `NodeLane Island` 值，关闭时只移除命令完整匹配当前程序的项。
-- 移除 ZIP 版时先关闭自启并退出，删除专用程序目录与不再需要的备份。默认保留[配置、受管插件、Placement、日志及本机凭据](ARCHITECTURE.md#配置与目录)。如需手动清空，先备份用户数据，逐项核对[安装程序的清理范围](#windows-x64-安装程序)。
+- 移除 ZIP 版时先关闭自启并退出，删除专用程序目录与不再需要的备份。默认保留[配置、受管插件、插件数据、Placement、日志及本机凭据](ARCHITECTURE.md#配置与目录)。如需手动清空，先备份用户数据，逐项核对[安装程序的清理范围](#windows-x64-安装程序)。
 
 商店、随包初装和本地导入共用[客户端插件检查](design/updates-and-store.md#客户端插件检查)。插件版本独立于宿主版本，以安装记录原子替换为唯一生效点。
 
@@ -174,3 +174,5 @@ python .\scripts\update-manifest.py --setup ".\dist\Island-$version-windows-x64-
 脚本核对文件名、安装包 PE 的 `FileVersion` / `ProductVersion`、大小和[内置公钥](../crates/island/update-key.hex)。ZIP 须通过应用发行签名或 Windows 签名目录校验；脚本在临时目录复用 `switch-package.ps1` 核验版本和逐文件摘要。每份产物分别计算 SHA-256 并用 Ed25519 签名，生成安装包同目录的 `latest.json`。仅发布安装版时可省略 `--zip`，ZIP 客户端不会收到安装包。
 
 先把清单包含的更新包按原名上传到 `https://island.nodelane.net/releases/<版本>/` 并逐一回读核对大小和摘要，再原子替换 `https://island.nodelane.net/updates/latest.json`。已发布的更新包不原地覆盖。用户操作见[应用升级](design/updates-and-store.md#应用升级)。
+
+分地区提供下载时，可在响应的每个 `targets` 条目增加 `downloadUrl` 指向同一文件的镜像。保留原站文件和已签名的 `url`，旧版宿主仍可更新。无需兼容旧版时，可用 `--setup-url`、`--zip-url` 将其他稳定直链直接签入 `url`；修改 `url` 须重新签名。

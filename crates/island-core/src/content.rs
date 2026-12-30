@@ -6,11 +6,15 @@ use crate::{
     arbiter::{Arbiter, Decision, Owner},
     digits::Digits,
     geometry::{Contour, Point},
-    layout::{Layout, NodeId, PagerLayout, Paint, Primitive, Slot, ViewPath},
+    layout::{Identity, Layout, NodeId, PagerLayout, Paint, Primitive, Slot, ViewPath},
     motion::{AxisTransform, BoxMotion, Expansion, Motion, scaled, translated},
     scene::{Anchor, BlobId, Body, Presence, SceneBlob},
     spring::{Morph, Spring},
-    theme::{Theme, controls::Surface},
+    theme::{
+        Theme,
+        controls::Surface,
+        palette::{Role, Usage},
+    },
     view::{Canvas, CanvasBrush, CanvasOp, Color, ContentTransition, ImageFit, Rect, Size},
 };
 use std::{
@@ -25,7 +29,7 @@ use std::{
 pub struct DrawCommand<'a> {
     pub blob: &'a BlobId,
     pub owner: &'a Owner,
-    /// 退出过渡沿用原快照的强调色。
+    /// 局部强调色，surface 标明当前底面。退出过渡沿用原快照。
     pub accent: Color,
     pub node: &'a NodeId,
     pub path: &'a ViewPath,
@@ -153,7 +157,6 @@ struct Handoff {
 pub(crate) struct Track {
     pub blob: BlobId,
     pub owner: Owner,
-    accent: Color,
     pub item: Primitive,
     geom: BoxMotion,
     morph: Morph,
@@ -166,7 +169,7 @@ pub(crate) struct Track {
     pub scroll_y: f32,
     // 一条轨道只绘制一种图元：画布存周期相位，单行文字存累计可见秒数。
     scroll_phase: f64,
-    canvas_visible: Option<bool>,
+    ink_visible: Option<bool>,
     buffer_visible: Option<bool>,
     scroll_since: Option<Duration>,
     text_offset: Option<f32>,
@@ -187,6 +190,7 @@ pub(crate) struct Track {
     fixed_center: Option<Point>,
     exit_clip: Option<Rect>,
     migrating: bool,
+    merge_hidden: bool,
     // 回程图元已挂回锚点；保留展开槽位、终点行框和实时锚点中心，供展开体反向避让。
     return_route: Option<(Slot, Rect, Point)>,
 }
@@ -285,27 +289,38 @@ fn clipped_ink(ops: &[CanvasOp], clip: Rect, theme: Option<&Theme>) -> bool {
                 ..
             } => (color, overlaps(points, if fill { 0. } else { width * 5. })),
         };
-        visible
-            && match brush {
-                CanvasBrush::Solid(color) => color.themed(theme).a > 0,
-                CanvasBrush::Gradient(g) => g.stops.iter().any(|(_, color)| color.a > 0),
-            }
+        if !visible {
+            return false;
+        }
+        let usage = match op {
+            CanvasOp::Rect { .. } | CanvasOp::Path { fill: true, .. } => Usage::Fill,
+            _ => Usage::Stroke,
+        };
+        match brush {
+            CanvasBrush::Solid(color) => color.resolve(theme, usage).a > 0,
+            // 旧主题的纯色映射不影响渐变原色；显式颜色引用仍按实际画刷解析。
+            CanvasBrush::Gradient(g) => g.stops.iter().any(|(_, color)| {
+                if color.role == Role::Raw {
+                    color.a > 0
+                } else {
+                    color.resolve(theme, usage).a > 0
+                }
+            }),
+        }
     })
 }
 
-// 前景和缓冲可以是两幅不同的画布，分别缓存，换快照或换主题时一起失效。
+// 前景和缓冲可以是不同的画刷，分别缓存，换快照或换主题时一起失效。
 fn surface_visible(
     surface: &Surface,
     rect: Rect,
     theme: Option<&Theme>,
     cache: &mut Option<bool>,
 ) -> bool {
-    match surface {
-        Surface::Canvas(c) => {
-            *cache.get_or_insert_with(|| c.scale_to(rect).is_some() && canvas_has_ink(c, theme))
-        }
-        Surface::Color(c) => c.themed(theme).a > 0,
-    }
+    *cache.get_or_insert_with(|| match surface {
+        Surface::Canvas(c) => c.scale_to(rect).is_some() && canvas_has_ink(c, theme),
+        Surface::Color(c) => c.themed(theme.filter(|t| t.palette.is_none())).a > 0,
+    })
 }
 
 // 自绘前景可能覆盖透明的业务色，也可能整幅透明；续帧按实际前景判断。
@@ -323,7 +338,8 @@ fn fill_visible(
     });
     match surface {
         Some(s) => surface_visible(s, item.rect, theme, cache),
-        None => color.themed(theme).a > 0,
+        // 进度条、圆环、加载弧和采样图的前景共用绘制端的数据配色。
+        None => *cache.get_or_insert_with(|| color.resolve(theme, Usage::Series).a > 0),
     }
 }
 
@@ -400,7 +416,6 @@ impl Track {
         Self {
             blob: plan.blob,
             owner: plan.owner.clone(),
-            accent: plan.accent,
             item: p.clone(),
             geom: BoxMotion::new(local, p.radius),
             morph: Morph::Retarget,
@@ -411,7 +426,7 @@ impl Track {
             progress: Spring::new(value(&p.paint)),
             scroll_y: 0.,
             scroll_phase: 0.,
-            canvas_visible: None,
+            ink_visible: None,
             buffer_visible: None,
             scroll_since: None,
             text_offset: None,
@@ -431,6 +446,7 @@ impl Track {
             fixed_center: None,
             exit_clip: None,
             migrating: false,
+            merge_hidden: false,
             return_route: None,
         }
     }
@@ -455,6 +471,13 @@ impl Track {
         self.alpha.snap(self.item.opacity);
         self.scale.snap(1.);
         self.blur.snap(0.);
+    }
+    fn target_geometry(&mut self, local: Rect, p: &Primitive) {
+        self.geom.target(local, p.radius);
+        if matches!(&p.paint, Paint::Button(b) if b.bounds) {
+            // 同 Key 改为整框时立即交还四角，旧圆角的速度也不能继续驱动空帧。
+            self.geom.radius.snap(0.);
+        }
     }
     fn replace_text(&mut self) {
         // 同一轨道立即换字，再从次级文字亮度淡至原色。连续更新沿用当前进度，不反复压暗。
@@ -610,7 +633,7 @@ impl Track {
     }
     fn finish_handoff(&mut self) {
         if let Some(next) = self.handoff.take() {
-            self.canvas_visible = None;
+            self.ink_visible = None;
             self.buffer_visible = None;
             self.sync_scroll(&next.item.paint);
             self.geom = BoxMotion::new(next.local, next.item.radius);
@@ -656,7 +679,6 @@ pub(crate) struct ContentPlan<'a> {
     pub owner: &'a Owner,
     pub layout: &'a Layout,
     pub center: Point,
-    pub accent: Color,
 }
 
 impl ContentPlan<'_> {
@@ -691,7 +713,7 @@ struct PageSample {
 
 impl Pager {
     pub fn last(&self) -> u8 {
-        self.layout.pages.len() as u8 - 1
+        self.layout.pages().len() as u8 - 1
     }
 
     pub fn travel(&self) -> f32 {
@@ -764,6 +786,8 @@ impl Pager {
 #[derive(Default)]
 pub(crate) struct Content {
     tracks: Vec<Track>,
+    // 每条源轨道至多贡献一个行框，记录目标锚点、源轨道下标和屏幕坐标。
+    merge_lines: Vec<(BlobId, usize, Rect)>,
     pub pagers: Vec<Pager>,
     pub changed_pages: Vec<BlobId>,
     timing: timing::Sampling,
@@ -828,26 +852,39 @@ impl Content {
                 && let Some(layout) = &plan.layout.pager
                 && layout.node == old.layout.node
                 && layout.path == old.layout.path
+                && layout.grid.is_some() == old.layout.grid.is_some()
             {
                 old.viewport.target(plan.local(layout.viewport), 0.);
-                if old.layout.pages == layout.pages {
+                // 同一网格重排时焦点优先。即使容量没变，换行或内框移动也要撤销旧手势。
+                let focus = layout.grid.and_then(|_| open_page.get(&old.blob).copied());
+                let unchanged = if layout.grid.is_some() {
+                    old.layout == *layout && focus.is_none_or(|i| i == old.index)
+                } else {
+                    old.layout.items == layout.items
+                };
+                if unchanged {
                     old.layout = layout.clone();
                     return true;
                 }
                 self.changed_pages.push(old.blob);
-                // 增删或重排时跟随原页 Key；原页消失就取就近的有效页，并撤销旧手势。
-                let current = &old.layout.pages[usize::from(old.index)];
-                let index = layout
-                    .pages
-                    .iter()
-                    .position(|id| id == current)
-                    .unwrap_or_else(|| usize::from(old.index).min(layout.pages.len() - 1))
-                    as u8;
+                // 无焦点时优先保留原页中仍在的 Key，其次跟随首项路径，最后夹到有效页。
+                let index = focus.unwrap_or_else(|| {
+                    let target = usize::from(old.index);
+                    let current = old.layout.pages().nth(target).expect("目标页存在");
+                    let page_of = |id: &NodeId| layout.pages().position(|page| page.contains(id));
+                    current
+                        .iter()
+                        .filter(|id| matches!(id, NodeId::Stable(Identity::Key(_))))
+                        .find_map(page_of)
+                        .or_else(|| page_of(&current[0]))
+                        .unwrap_or_else(|| target.min(layout.pages().len() - 1))
+                        as u8
+                });
                 // 可见页与目标页整体平移（例如首尾增页）时，仅换坐标原点，保留实时速度。
                 let shift = isize::from(index) - isize::from(old.index);
-                if old.layout.pages.iter().enumerate().all(|(i, key)| {
+                if old.layout.pages().enumerate().all(|(i, items)| {
                     (i as f32 - old.position.value).abs() >= 1.
-                        || layout.pages.get(i.wrapping_add_signed(shift)) == Some(key)
+                        || layout.pages().nth(i.wrapping_add_signed(shift)) == Some(items)
                 }) {
                     self.tracks.retain_mut(|t| {
                         if !old.owns(t) {
@@ -883,7 +920,12 @@ impl Content {
             if self.pager(plan.blob).is_some() {
                 continue;
             }
-            let index = open_page.get(&plan.blob).copied().unwrap_or(0);
+            // 网格的焦点只在同一分页器内续接；换代、换根或重新打开都从首项开始。
+            let index = if layout.grid.is_some() {
+                0
+            } else {
+                open_page.get(&plan.blob).copied().unwrap_or(0)
+            };
             self.changed_pages.push(plan.blob);
             self.pagers.push(Pager {
                 blob: plan.blob,
@@ -1012,11 +1054,11 @@ impl Content {
             if self.timing.reduced {
                 continue;
             }
-            let mut visible = |color| fill_visible(&t.item, color, theme, &mut t.canvas_visible);
+            let mut visible = |color| fill_visible(&t.item, color, theme, &mut t.ink_visible);
             let period = match &t.item.paint {
-                Paint::Spinner(color) if visible(color.unwrap_or(t.accent)) => None,
+                Paint::Spinner(color) if visible(color.unwrap_or(t.item.accent)) => None,
                 Paint::ProgressBar(b)
-                    if b.indeterminate && visible(b.progress.color.unwrap_or(t.accent)) =>
+                    if b.indeterminate && visible(b.progress.color.unwrap_or(t.item.accent)) =>
                 {
                     None
                 }
@@ -1027,7 +1069,7 @@ impl Content {
                         && t.item.path.slot.is_background()
                         && background_covered()
                         || !*t
-                            .canvas_visible
+                            .ink_visible
                             .get_or_insert_with(|| canvas_has_ink(c, theme))
                     {
                         continue;
@@ -1121,7 +1163,13 @@ impl Content {
     ) -> bool {
         let canvas = match &t.item.paint {
             Paint::Canvas(c) if c.scroll.is_none() => Some(c),
-            Paint::Image(image, ImageFit::Cover | ImageFit::Stretch) if image.opaque => None,
+            Paint::Image(image, ImageFit::Cover | ImageFit::Stretch)
+            | Paint::Template(image, ImageFit::Cover | ImageFit::Stretch, _)
+                if image.opaque =>
+            {
+                None
+            }
+            Paint::Surface(_) => None,
             _ => return false,
         };
         // 翻页渐隐区不是实心遮挡；只有无页遮罩、完全不透明的图层能截停下层动画。
@@ -1137,13 +1185,20 @@ impl Content {
         }
         let (bounds, scale) = self.sample(t, body, self.timing.reduced, false);
         let Some(canvas) = canvas else {
-            // 背景图总是铺满同一轮廓；正文图只在实际圆角内遮挡，抗锯齿边缘不算。
-            return if t.item.path.slot.is_background() {
-                slot.is_background()
-            } else {
+            // 先排除互不覆盖的图元，只有完整覆盖时才需要解析模板或底面的透明度。
+            if !t.item.path.slot.is_background() {
                 let radius =
                     (t.geom.radius.value * scale).min(bounds.width.min(bounds.height) * 0.5);
-                Contour::new(bounds, radius, 2.).ink_distance(rect.outset(1.)) <= 0.
+                if Contour::new(bounds, radius, 2.).ink_distance(rect.outset(1.)) > 0. {
+                    return false;
+                }
+            } else if !slot.is_background() {
+                return false;
+            }
+            return match &t.item.paint {
+                Paint::Template(_, _, color) => color.resolve(theme, Usage::Icon).a == 255,
+                Paint::Surface(color) => color.resolve(theme, Usage::Fill).a == 255,
+                _ => true,
             };
         };
         if canvas.scale_to(bounds).is_none() {
@@ -1184,7 +1239,7 @@ impl Content {
                     corner,
                     color: CanvasBrush::Solid(color),
                 } => {
-                    color.themed(theme).a == 255
+                    color.resolve(theme, Usage::Fill).a == 255
                         && corner >= 0.
                         && 2. * corner <= rect.width.min(rect.height)
                         && Contour::new(rect, corner, 2.).ink_distance(ink) <= 0.
@@ -1330,7 +1385,7 @@ impl Content {
         let new_owners: HashSet<_> = plans.iter().map(|p| p.owner).collect();
         for (order, t) in self.tracks.iter_mut().enumerate() {
             t.seen = false;
-            t.canvas_visible = None;
+            t.ink_visible = None;
             t.buffer_visible = None;
             t.paint_order = order;
         }
@@ -1401,7 +1456,7 @@ impl Content {
                         // 键盘翻页通知可能早于首帧，尚未露出的下一页也要和视口同步伸缩。
                         if hidden && pager.is_some_and(|p| !p.viewport.settled()) {
                             t.geom = old.geom;
-                            t.geom.target(local, p.radius);
+                            t.target_geometry(local, p);
                             t.morph = morph.unwrap_or(t.morph);
                         }
                         old.finish_visible_interval(now);
@@ -1424,6 +1479,21 @@ impl Content {
                             Some(b.text.transition == Some(ContentTransition::Instant))
                         }
                         (Paint::ScrollText(_), Paint::ScrollText(_)) => Some(true),
+                        // 底面和配套前景同帧换色，避免淡换时短暂露出错误的底色。
+                        (Paint::Surface(_), Paint::Surface(_))
+                        | (Paint::Spinner(_), Paint::Spinner(_)) => Some(true),
+                        (Paint::Symbol(a), Paint::Symbol(b))
+                            if a.id == b.id
+                                && a.size == b.size
+                                && a.badge.is_some() == b.badge.is_some() =>
+                        {
+                            Some(true)
+                        }
+                        (Paint::Template(a, x, _), Paint::Template(b, y, _))
+                            if x == y && a.source_hash == b.source_hash =>
+                        {
+                            Some(true)
+                        }
                         (Paint::Canvas(_), Paint::Canvas(b)) => Some(b.instant),
                         (Paint::Series(a), Paint::Series(b)) if a.kind == b.kind => Some(b.instant),
                         _ => None,
@@ -1443,7 +1513,7 @@ impl Content {
                         });
                     let replace_text =
                         !moved && texts.is_some_and(|(a, b)| a.text.content != b.text.content);
-                    // 降低动态效果时仅开关变值才淡换两端；换色须沿用当前轨道和按压。
+                    // 降低动态效果时仅开关变值才淡换两端；按钮换色须沿用轨道，否则首帧会丢失松手命中。
                     let progress = match (&t.item.paint, &p.paint) {
                         (
                             Paint::Progress(_) | Paint::ProgressBar(_),
@@ -1452,6 +1522,7 @@ impl Content {
                         (Paint::PageIndicator { .. }, Paint::PageIndicator { .. })
                         | (Paint::Ring(_), Paint::Ring(_))
                         | (Paint::Slider(_), Paint::Slider(_))
+                        | (Paint::Button(_), Paint::Button(_))
                         | (Paint::Segmented(..), Paint::Segmented(..))
                         | (Paint::Choice(_), Paint::Choice(_)) => true,
                         (Paint::Toggle(a), Paint::Toggle(b)) => !reduced || a.value == b.value,
@@ -1469,13 +1540,9 @@ impl Content {
                             || reduced && t.blob.more() && blob.more());
                     let minimal_switch = !migration
                         && (t.item.path.slot == Slot::Minimal) != (p.path.slot == Slot::Minimal);
-                    // 可访问名称、手势和状态更新复用原按钮，按压和选中弹簧都从当前速度续接。
-                    let same_button = matches!((&t.item.paint, &p.paint),
-                        (Paint::Button(a), Paint::Button(b)) if a.accent == b.accent);
                     // 文字复用原轨道和字号弹簧，包括淡入、富文本和 Minimal 切换。
                     let replacement = texts.is_none()
-                        && (minimal_switch
-                            || changed && !(instant || progress || series || same_button || moved));
+                        && (minimal_switch || changed && !(instant || progress || series || moved));
                     if reduced && (migration || t.handoff.is_some()) {
                         let center = bodies
                             .iter()
@@ -1495,7 +1562,6 @@ impl Content {
                                 .is_some_and(|h| h.blob != *blob && h.source_font_size.is_none());
                         if !returning {
                             let mut t = self.tracks.swap_remove(index);
-                            t.accent = plan.accent;
                             t.migrating = true;
                             if t.fixed_center.is_none()
                                 && let Some(body) = bodies.iter().find(|b| b.id == t.blob)
@@ -1536,8 +1602,7 @@ impl Content {
                             same(t) && !t.live && t.blob == *blob && t.item.paint == p.paint
                         }) {
                             let mut returning = self.tracks.swap_remove(i);
-                            returning.accent = plan.accent;
-                            returning.geom.target(local, p.radius);
+                            returning.target_geometry(local, p);
                             returning.item = p.clone();
                             returning.exit_clip = None;
                             returning.fixed_center = None;
@@ -1556,7 +1621,6 @@ impl Content {
                         continue;
                     } else {
                         let mut t = self.tracks.swap_remove(index);
-                        t.accent = plan.accent;
                         let keep_destination = reduced
                             && !moved
                             && t.handoff.is_none()
@@ -1627,7 +1691,7 @@ impl Content {
                                 t.replace_text();
                             }
                         }
-                        t.geom.target(local, p.radius);
+                        t.target_geometry(local, p);
                         if changed {
                             t.sync_scroll(&p.paint);
                         }
@@ -1753,6 +1817,14 @@ impl Content {
         // 续接时 swap_remove 会打乱剩余轨道；退场的多层背景须按上一帧的顺序淡出。
         self.tracks.sort_unstable_by_key(|t| t.paint_order);
         self.tracks.append(&mut next);
+        // 起拖或合体时按轨道数预留上限，帧内只清空复用。
+        if bodies
+            .iter()
+            .any(|b| b.id.detached() && (b.position == Morph::Drag || b.merge_into.is_some()))
+        {
+            self.merge_lines
+                .reserve(self.tracks.len().saturating_sub(self.merge_lines.len()));
+        }
         self.resume_visible_scroll(bodies);
         pages_changed
     }
@@ -2167,6 +2239,91 @@ impl Content {
         (rect, scale * sy * inherited_scale)
     }
 
+    fn merge_line(&self, t: &Track, body: &Body) -> Option<Rect> {
+        let Paint::Text(run) = &t.item.paint else {
+            return None;
+        };
+        if run.natural_width <= 0.
+            || run.text.scroll.is_some()
+            || t.migrating
+            || !matches!(t.owner, Owner::Activity(_))
+            || t.opacity(body, false) <= 0.
+        {
+            return None;
+        }
+        // 与 DirectWrite 共用排版框左沿、字号倍率和行高裁剪；实时 View 宽度只决定中心。
+        let (rect, scale) = self.sample(t, body, self.timing.reduced, false);
+        let scale = scale * (t.font.value.max(0.) / run.metrics.size);
+        let height = run.metrics.line_height.min(t.item.rect.height) * scale;
+        let center = rect.midpoint();
+        Some(Rect::new(
+            center.x - t.item.rect.width * scale * 0.5,
+            center.y - height * 0.5,
+            run.natural_width.min(t.item.rect.width) * scale,
+            height,
+        ))
+    }
+
+    pub fn avoid_merge_text_overlap(&mut self, bodies: &mut [Body], visible: &[SceneBlob]) -> bool {
+        let restore = !self.merge_lines.is_empty();
+        self.merge_lines.clear();
+        // 以吸附状态为准：深重叠和降动效仍相连，断桥后回缩的液锥不算连接。
+        for b in bodies
+            .iter()
+            .filter(|b| b.id.detached() && b.bridge.connected)
+        {
+            let Some(target) = b.bridge.target else {
+                continue;
+            };
+            if (b.position != Morph::Drag && b.merge_into != Some(target))
+                || !visible.iter().any(|blob| blob.id == b.id)
+                || !visible.iter().any(|blob| blob.id == BlobId::Anchor(target))
+            {
+                continue;
+            }
+            for (i, t) in self.tracks.iter().enumerate() {
+                if t.blob == b.id
+                    && let Some(line) = self.merge_line(t, b)
+                {
+                    self.merge_lines.push((BlobId::Anchor(target), i, line));
+                }
+            }
+        }
+        if !restore && self.merge_lines.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for i in 0..self.tracks.len() {
+            let t = &self.tracks[i];
+            let mut lines = self
+                .merge_lines
+                .iter()
+                .filter(|(id, ..)| *id == t.blob)
+                .peekable();
+            if !t.merge_hidden && lines.peek().is_none() {
+                continue;
+            }
+            let Some(b) = bodies.iter_mut().find(|b| b.id == t.blob) else {
+                self.tracks[i].merge_hidden = false;
+                continue;
+            };
+            let hidden = b.accepts_drop()
+                && self.merge_line(t, b).is_some_and(|rect| {
+                    lines.any(|&(_, source, line)| {
+                        let r = rect.intersection(line);
+                        r.width > 0. && r.height > 0. && t.owner != self.tracks[source].owner
+                    })
+                });
+            if t.merge_hidden != hidden {
+                self.tracks[i].merge_hidden = hidden;
+                // 降动效下两锚点独立缓存，源移动也可能改变静止目标的正文。
+                b.invalidate_content();
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn draw<'a>(&'a self, body: &'a Body, reduced: bool, draw: impl FnMut(DrawCommand<'a>)) {
         self.visit(body, reduced, false, draw);
     }
@@ -2216,8 +2373,12 @@ impl Content {
             }
         }
         for t in self.tracks.iter().filter(|t| t.blob == body.id) {
+            if !hit_test && t.merge_hidden {
+                continue;
+            }
             let background = t.item.path.slot.is_background();
-            if hit_test && background {
+            let decoration = background || matches!(t.item.paint, Paint::Surface(_));
+            if hit_test && decoration {
                 continue;
             }
             let Some(page) = self.page_sample(t, body, reduced, hit_test) else {
@@ -2303,7 +2464,7 @@ impl Content {
                 _ => (None, 1., scale),
             };
             let visible = page.interactive
-                && !background
+                && !decoration
                 && has_area
                 && t.live
                 && t.handoff.is_none()
@@ -2327,7 +2488,7 @@ impl Content {
             let cmd = DrawCommand {
                 blob: &body.id,
                 owner: &t.owner,
-                accent: t.accent,
+                accent: t.item.accent,
                 node: &t.item.id,
                 path: &t.item.path,
                 paint: &t.item.paint,

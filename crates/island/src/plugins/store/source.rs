@@ -2,7 +2,7 @@ use super::release::Candidate;
 use crate::config_writer::{ConfigEdit, ConfigWriter};
 use anyhow::{Context, Result, ensure};
 use island::feed::{self, Feed};
-use island_core::prefs::store::{DEFAULT_AUTO_UPDATE, Sort, Source};
+use island_core::prefs::store::{Sort, Source};
 use island_script::package::{self, version};
 use std::{
     cmp::Reverse,
@@ -17,8 +17,7 @@ use toml::{
 };
 
 const INDEX: &str = "https://island.nodelane.net/v3/index.json";
-const SOURCES: &str = "plugin_sources";
-pub(super) const AUTO_UPDATE: &str = "plugin_auto_update";
+pub(super) const SOURCES: &str = "plugin_sources";
 const PAGE: usize = 20;
 
 pub(super) fn configured(value: Option<&Value>) -> Result<Vec<Source>> {
@@ -62,15 +61,6 @@ pub(super) fn configured(value: Option<&Value>) -> Result<Vec<Source>> {
             })
         })
         .collect()
-}
-
-pub(super) fn load(config: &ConfigWriter) -> Result<(Vec<Source>, Option<bool>)> {
-    let values = config.overrides()?;
-    // 仅缺省时采用默认值；类型错误时停用自动更新，但仍允许手动管理。
-    let auto_update = values
-        .get(AUTO_UPDATE)
-        .map_or(Some(DEFAULT_AUTO_UPDATE), Value::as_bool);
-    Ok((configured(values.get(SOURCES))?, auto_update))
 }
 
 pub(super) fn edit(
@@ -471,7 +461,7 @@ fn candidates(
             listed.extend(
                 releases
                     .into_iter()
-                    .filter_map(|r| Some((version(&r.version).ok()?, r))),
+                    .filter_map(|r| Some((version(&r.entry.version).ok()?, r))),
             );
             listed.sort_unstable_by_key(|v| Reverse(v.0));
             listed.dedup_by_key(|v| v.0);
@@ -488,9 +478,10 @@ fn candidates(
             let Ok(found) = result else { continue };
             let (id, downloads) = &batch[i];
             while found.last().is_none_or(|c| c.incompatible.is_some()) {
-                let Some((_, release)) = remaining[i].next() else {
+                let Some((_, listing)) = remaining[i].next() else {
                     break;
                 };
+                let release = &listing.entry;
                 // NuShelf 版本不可覆盖，只有注册页仍列出的版本才可复用验签结果。
                 let cached = cache
                     .get(id)

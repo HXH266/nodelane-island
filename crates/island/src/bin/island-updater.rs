@@ -52,7 +52,7 @@ fn apply(app: &Path, id: &str, digest: &str, host: UpdateHost) -> Result<()> {
     let runner = updates.join("zip-runner");
     let _runner = package::lock_directory(&runner, false)?;
     let index = read(&runner.join("latest.json"), MAX_INDEX)?;
-    let AppUpdate::Available(installer, ..) =
+    let (AppUpdate::Available(installer, ..), _) =
         Kind::Zip.parse(&index, env!("CARGO_PKG_VERSION"), PUBLIC_KEY)?
     else {
         bail!("未找到适用的 ZIP 更新");

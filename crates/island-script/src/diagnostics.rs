@@ -19,7 +19,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock, RwLock, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::SyncSender,
     },
     time::{Instant, SystemTime},
@@ -58,8 +58,21 @@ pub struct PluginDiagnostics {
     pub activities: Vec<Activity>,
     pub commands: Arc<CommandTargets>,
     pub recent_log: Vec<PluginLogEntry>,
+    pub pump: Option<PumpStats>,
     /// Last observed default, including the previous session. None means not yet observed.
     pub reported_priority: Option<u8>,
+}
+
+/// 本代开启统计期间的累计值。一次唤醒也可能分发多个到期的定时器。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PumpStats {
+    pub thread_id: u32,
+    pub process_exits: u64,
+    pub other_handles: u64,
+    pub inbox_wakes: u64,
+    pub message_wakes: u64,
+    pub timeouts: u64,
+    pub timer_callbacks: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,6 +122,7 @@ pub struct UndoNotice {
 #[derive(Clone, Debug, Default)]
 pub struct DiagnosticsSnapshot {
     pub globals: GlobalPreferences,
+    pub pump_stats: bool,
     /// 目录与各插件可能还在分批发布，此时不能断定未见的插件已卸载。
     pub scanning: bool,
     pub placements: Vec<DetachedGroup>,
@@ -194,6 +208,12 @@ impl History {
 pub(crate) struct Observations {
     pub settings_revision: AtomicU64,
     pub watchdog_hits: AtomicU64,
+    pub process_exits: AtomicU64,
+    pub other_handles: AtomicU64,
+    pub inbox_wakes: AtomicU64,
+    pub message_wakes: AtomicU64,
+    pub timeouts: AtomicU64,
+    pub timer_callbacks: AtomicU64,
     pub fatal: OnceLock<Arc<str>>,
     published: Mutex<Published>,
 }
@@ -279,6 +299,7 @@ struct Catalog {
 #[derive(Default)]
 pub(crate) struct Diagnostics {
     catalog: RwLock<Catalog>,
+    pub pump_stats: AtomicBool,
     priorities: RwLock<BTreeMap<String, u8>>,
     placements: RwLock<Vec<DetachedGroup>>,
     subscribers: Mutex<Vec<Weak<OwnedHandle>>>,
@@ -462,6 +483,13 @@ impl PluginRouter {
         self.diagnostics.changed();
     }
 
+    pub fn set_pump_stats(&self, enabled: bool) {
+        self.diagnostics
+            .pump_stats
+            .store(enabled, Ordering::Relaxed);
+        self.notify_diagnostics();
+    }
+
     pub fn set_undo(&self, undo: Option<UndoNotice>) {
         self.diagnostics
             .catalog
@@ -558,6 +586,7 @@ impl PluginRouter {
                 c.entries.values().cloned().collect::<Vec<_>>(),
                 c.quarantine.clone(),
                 DiagnosticsSnapshot {
+                    pump_stats: self.diagnostics.pump_stats.load(Ordering::Relaxed),
                     scanning: !c.scan_complete,
                     rejected: c.rejected.clone(),
                     config_error: c.config_error.clone(),
@@ -642,6 +671,22 @@ impl PluginRouter {
                     .filter(|_| detail)
                     .map(|g| g.notifications.choices(g.handle))
                     .unwrap_or_default();
+                let pump = active
+                    .filter(|_| detail && snapshot.pump_stats)
+                    .and_then(|g| {
+                        // 路由先于线程发布；消息队列就绪后才有本代可用的线程号。
+                        let thread_id = g.thread_id.load(Ordering::Acquire);
+                        let o = &g.observations;
+                        (thread_id != 0).then(|| PumpStats {
+                            thread_id,
+                            process_exits: o.process_exits.load(Ordering::Relaxed),
+                            other_handles: o.other_handles.load(Ordering::Relaxed),
+                            inbox_wakes: o.inbox_wakes.load(Ordering::Relaxed),
+                            message_wakes: o.message_wakes.load(Ordering::Relaxed),
+                            timeouts: o.timeouts.load(Ordering::Relaxed),
+                            timer_callbacks: o.timer_callbacks.load(Ordering::Relaxed),
+                        })
+                    });
                 PluginDiagnostics {
                     spec: entry.spec,
                     theme: sender
@@ -653,6 +698,7 @@ impl PluginRouter {
                     commands,
                     reported_priority,
                     recent_log,
+                    pump,
                     generation: current.map(|g| g.handle),
                     notification_sources,
                     notification_defaults,

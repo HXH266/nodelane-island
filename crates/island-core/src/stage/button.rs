@@ -30,28 +30,32 @@ pub(super) struct ButtonPress {
 }
 
 impl<M: TextMeasurer> Stage<M> {
-    fn button_options(&self, hit: &Hit) -> Option<&Button> {
-        let (id, path) = hit.button.as_ref()?;
+    fn control_paint(&self, hit: &Hit) -> Option<&Paint> {
+        let (id, path) = hit.control()?;
         let target = self.last_targets.iter().find(|t| t.id == hit.blob)?;
         let segment = target
             .segments
             .iter()
             .find(|s| Some(&s.owner) == hit.owner.as_ref())?;
-        segment.layout.buttons().find_map(|p| {
-            if &p.id == id
+        segment.layout.primitives.iter().find_map(|p| {
+            (&p.id == id
                 && p.path.same_scope(path)
                 && p.opacity > 0.
-                && self.content.current_page(&segment.owner, p)
-                && let Paint::Button(b) = &p.paint
-            {
-                Some(b)
-            } else {
-                None
-            }
+                && p.paint.interactive()
+                && self.content.current_page(&segment.owner, p))
+            .then_some(&p.paint)
         })
     }
 
-    /// 焦点随最新布局解析，不向读屏报告退场墨迹或菜单下的按钮。
+    fn button_options(&self, hit: &Hit) -> Option<&Button> {
+        hit.button.as_ref()?;
+        match self.control_paint(hit)? {
+            Paint::Button(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// 保留目标布局中的按钮信息，键盘焦点可以先于入场墨迹到位。
     pub fn focused_button(&self) -> Option<&Button> {
         let nav = self.navigation.as_ref()?;
         if self.menu_open() || self.page_drag_blob() == Some(nav.focus.blob) {
@@ -59,6 +63,57 @@ impl<M: TextMeasurer> Stage<M> {
         }
         self.button_options(&nav.focus)
             .or(nav.anchor_button.as_ref())
+    }
+
+    /// 读屏只取当前能接收键盘操作的焦点。命中身份用于区分同名、同值的相邻项。
+    pub fn focused_control(&mut self) -> Option<(&Hit, Paint)> {
+        let nav = self.navigation.as_ref()?;
+        let hit = &nav.focus;
+        // 指针按下到释放期间导航键暂停，包含翻页和滑块拖动的临时预览。
+        if self.menu_open()
+            || self.pointer_captured()
+            || hit.control().is_none() && nav.anchor_button.is_none()
+        {
+            return None;
+        }
+        // 与激活共用当前帧的可见性、代次和最上层命中检查，不能用焦点环的预定位。
+        let (contour, ..) = self.focus_contour(hit, false)?;
+        if hit.blob.more() && !self.more_ready(hit.blob) {
+            return None;
+        }
+        if hit.control().is_none() && matches!(hit.owner, Some(Owner::Alert(_))) {
+            // 提醒本体没有独立图元；与键盘激活一样，允许同一提醒的可用子项证明本体可见。
+            hit.alert_action(&self.arbiter)?;
+            let visible = |p| {
+                let front = self.hit_test(p)?;
+                (!front.blocked && front.blob == hit.blob && front.owner == hit.owner)
+                    .then_some(true)
+            };
+            if contour.rect().capsule_radius() <= 0.
+                || !self.alert_ready(hit)
+                || !navigation::contour_hit(contour, visible, || None)
+            {
+                return None;
+            }
+        }
+        let paint = match self.control_paint(hit) {
+            Some(p @ (Paint::Button(_) | Paint::Choice(_) | Paint::Toggle(_))) => p.clone(),
+            Some(Paint::Slider(progress)) => {
+                // 方向键按目标值累进，回传或拒绝也会重设目标；不读弹簧途中的每帧位置。
+                let mut progress = *progress;
+                let body = self.bodies.iter().find(|b| b.id == hit.blob)?;
+                let (_, _, spring) = self.content.slider(
+                    body,
+                    self.reduced,
+                    hit.owner.as_ref()?,
+                    &mut hit.slider.clone()?,
+                )?;
+                progress.value = spring.target;
+                Paint::Slider(progress)
+            }
+            _ => Paint::Button(nav.anchor_button.clone()?),
+        };
+        Some((hit, paint))
     }
 
     pub(super) fn holding_pointer(&self) -> bool {

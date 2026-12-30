@@ -180,6 +180,51 @@ fn vertical_fallback_maps_solids_but_keeps_gradient_stops() {
 }
 
 #[test]
+fn zero_theme_header_keeps_the_only_s_row_and_allows_bottom_only_larger_tiers() {
+    let mut t = Theme::default();
+    let layout = &mut t.layout;
+    for tier in [&mut layout.s, &mut layout.m, &mut layout.l, &mut layout.xl] {
+        tier.header_height = Some(0.);
+    }
+    let text = Themed(t.into());
+    let mut views = snapshot("notice", 1).views;
+    views.expanded.size = ExpandedSize::S;
+    views.expanded.trailing = Some(View::button(View::symbol("Dismiss")).key("dismiss"));
+    let default = layout::expanded(&views, ExpandedSize::S, 900., &Monospace);
+    assert_eq!(
+        layout::expanded(&views, ExpandedSize::S, 900., &text),
+        default
+    );
+    let button = default
+        .primitives
+        .iter()
+        .find(|p| matches!(p.paint, Paint::Button(_)))
+        .unwrap();
+    for reduced in [false, true] {
+        let mut h = Host::new(reduced);
+        h.input(Input::Theme(Some(text.0.clone())));
+        let alert = AlertSnapshot::new(id("notice"), views.clone());
+        h.input(Input::Command(HostCommand::Alert(Box::new(alert))));
+        h.ticks(180);
+        let r = h.blob(&CARD).contour.rect();
+        let p = button.rect.midpoint();
+        h.click(Point::new(r.x + p.x, r.y + p.y));
+        assert!(h.stage.drain_events().any(|e| matches!(e,
+            StageEvent::Click { owner, node, path, .. }
+                if owner == Owner::Alert(id("notice")) && node == button.id && path.slot == Slot::Trailing
+        )));
+    }
+
+    views.expanded.bottom = Some(View::canvas(600., 600., []));
+    for tier in [ExpandedSize::M, ExpandedSize::L, ExpandedSize::Xl] {
+        views.expanded.size = tier;
+        let card = layout::expanded(&views, tier, 900., &text);
+        assert_eq!(card.primitives.len(), 1);
+        assert_eq!(card.primitives[0].path.slot, Slot::Bottom);
+    }
+}
+
+#[test]
 fn themed_slot_budgets_preserve_explicit_sizes_fit_and_header_removal() {
     let text = Themed(theme());
     let fill = || Some(View::canvas(600., 600., []));
@@ -232,6 +277,57 @@ fn themed_slot_budgets_preserve_explicit_sizes_fit_and_header_removal() {
     assert_eq!(explicit.primitives[0].rect, Rect::new(15., 9., 530., 192.));
     let narrow = layout::expanded(&views, ExpandedSize::M, 200., &text);
     assert_eq!(narrow.size.width, 168.);
+}
+
+#[test]
+fn themed_preview_reserves_the_anchor_and_uses_the_active_tier() {
+    use InterruptionLevel::{Banner, Peek, Prominent};
+    use island_core::{
+        activity::Presentation::{Compact, Expanded},
+        prefs::PreviewResponse,
+        stage::preview,
+    };
+
+    let mut style = theme();
+    let layout = &mut Arc::make_mut(&mut style).layout;
+    layout.m.height = Some(360.);
+    layout.xl.width = Some(640.);
+    layout.capsule.idle_height = 52.;
+    layout.capsule.compact_height = 40.8;
+    layout.capsule.attachment_gap = 16.;
+    let mut sample = PreviewResponse {
+        views: snapshot("a", 1).views,
+        accent: None,
+    };
+    let card = |sample: &PreviewResponse, mode, level| {
+        preview::settled_with_theme(sample, mode, level, Monospace, Some(style.clone()))
+            .unwrap()
+            .frame()
+            .blobs
+            .iter()
+            .find(|b| b.id == CARD)
+            .map(|b| {
+                let rect = b.contour.rect();
+                if level.is_none() {
+                    // 分数 DIP 的净距不能因工作区差一个浮点末位而翻面、遮住锚点。
+                    near(rect.y, 8. + 40.8 + 16.);
+                }
+                (rect.width, rect.height)
+            })
+    };
+    assert_eq!(card(&sample, Expanded, None), Some((510., 360.)));
+    assert_eq!(card(&sample, Expanded, Some(Peek)), None);
+    assert_eq!(card(&sample, Compact, Some(Banner)), Some((510., 360.)));
+    assert_eq!(card(&sample, Compact, Some(Prominent)), Some((640., 260.)));
+    sample.views.expanded.width = Some(500.);
+    assert_eq!(card(&sample, Expanded, None), Some((500., 360.)));
+    sample.views.expanded.height = Some(311.1);
+    assert_eq!(card(&sample, Expanded, None), Some((500., 311.1)));
+    sample.views.expanded.width = Some(f32::MAX);
+    sample.views.expanded.height = Some(f32::MAX);
+    let (width, height) = card(&sample, Expanded, None).unwrap();
+    assert_eq!(width, 3840.);
+    near(height + 40.8 + 16., 2160. + 34. + 6.);
 }
 
 #[test]

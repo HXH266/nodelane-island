@@ -1,6 +1,6 @@
 # 加载与事件
 
-一个插件代次独占一条插件线程和一个 LuaJIT VM。加载入口时 `island.settings` 已就绪。
+一个插件代次独占一条插件线程和一个 LuaJIT VM。加载入口时即可读取 `island.settings` 和[插件数据 `island.storage`](storage.md)。
 插件是受信任的进程内代码，可使用 `ffi`、`io`、`os`、`debug` 和 Lua C 模块。
 
 ## 开发目录
@@ -44,18 +44,18 @@ island.on("unload", function() check:cancel() end)
 | `island.after(ms, fn)` / `island.every(ms, fn)` | 延迟一次或周期执行。动效由宿主驱动 |
 | [`island.clock {position_ms, rate?}`](views/progress.md#时钟快照与进度绑定) | 0.4.7 起，创建不可变时钟快照；`clock:at(target_ms, fn)` 订阅一次时间节点 |
 | `island.wait_once(handle, fn)` | 首次触发后，在调用 `fn()` 前自动取消订阅。适合等待进程或线程退出 |
-| `island.wait(handle, fn)` | 持续等待，每次触发都调用 `fn()`，直到取消订阅或插件卸载 |
+| `island.wait(handle, fn)` | 确认是进程句柄时仅在退出后调用一次 `fn()`，其他句柄持续等待直到取消订阅或插件卸载 |
 | `island.notifications.watch(filter, fn)` | 订阅[指定或所有应用的 Windows 系统通知](notifications.md)，接收状态和合并后的变化 |
 | `island.log.debug/info/warn/error(...)` | 写带插件 ID 的宿主日志。`print` 等同 `info` |
 
 ### 等待 Win32 句柄
 
-进程或线程退出后，其句柄会持续有信号。用 `wait` 等待这类句柄而不取消订阅，会让消息泵反复唤醒，形成忙循环。等待退出时用 `wait_once`，即使回调报错也不会再次触发。
+仅需一次通知时用 `island.wait_once`，例如等待线程退出或手动复位事件首次触发。宿主在调用 Lua 前释放等待槽位，即使回调报错也不会再次触发。
 
 ```lua
--- process 是插件已获得的进程句柄（不是进程 ID）
-local ticket = island.wait_once(process, function()
-    island.log.info("子进程已退出")
+-- thread 是插件已获得的线程句柄（不是线程 ID）
+local ticket = island.wait_once(thread, function()
+    island.log.info("子线程已退出")
 end)
 -- 如果提前放弃等待，在取消或超时路径调用 ticket:cancel()
 ```
@@ -63,6 +63,21 @@ end)
 两种等待都返回可取消的订阅。宿主注册时复制句柄，取消订阅只释放宿主的副本。插件负责关闭原句柄，关闭原句柄不会取消订阅。
 
 需要反复接收信号时可用 `island.wait`，例如监听自动重置事件。使用手动重置事件时，插件须按事件协议及时复位或取消订阅。仅从回调返回不会复位事件。
+
+### 等待进程退出
+
+`island.wait` 注册时复制句柄。宿主确认是进程句柄后，每次订阅仅通知一次退出，进入回调前已解除该订阅。即使进程在注册前已经退出，回调也在消息泵中执行。不同订阅互不影响，仍可提前 `:cancel()`。
+
+```lua
+-- process 是调用方持有的可等待进程句柄。注册成功后即可关闭原句柄。
+island.wait(process, function()
+  island.log.info("进程已退出")
+end)
+```
+
+事件等其他句柄和无法确认类型的句柄沿用重复等待语义。手动复位事件只要保持有信号就会重复唤醒；需要单次通知时用 `island.wait_once`。
+
+排查高频唤醒时，在「关于 → 诊断与文件」开启「统计插件消息泵唤醒次数」。进入插件的「渠道与诊断」可查看或复制当前代次的线程号和累计值。进程退出、其他句柄、收件箱、Windows 消息和超时按等待返回来源计数。定时器按实际回调次数另计，一轮可触发多个。统计不测 CPU 耗时，重新进入诊断可读取新值。关闭后暂停累计，重载插件从零开始，重启宿主后开关恢复关闭。
 
 ## 卸载与交接
 

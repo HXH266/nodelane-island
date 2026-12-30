@@ -189,6 +189,7 @@ impl Worker {
         install_log(lua, &island, &self.state)?;
         let credentials = crate::Credentials::for_plugin(&spec).map_err(mlua::Error::external)?;
         island.set("secrets", credentials.lua_table(lua, &self.state)?)?;
+        island.set("storage", crate::storage::table(lua, &spec, &self.state)?)?;
         native::install(lua, &island, native_dir, self.state.handle)?;
         let subs =
             Subscriptions::install(lua, &island, self.state.clone(), spec.notification_key())?;
@@ -340,8 +341,13 @@ impl Pump<'_> {
     fn run(&self) -> mlua::Result<()> {
         let state = &self.worker.state;
         let mut last_wait = None;
+        // 等待结束后再收集到期定时器，两组订阅 ID 共用缓冲区。回调可能增删订阅，每轮重建快照。
+        let mut handles = Vec::new();
+        let mut ids = Vec::new();
         while state.is_active() {
-            let (handles, ids, timeout) = self.subs.wait_set(state.inbox.handle(), last_wait);
+            let timeout =
+                self.subs
+                    .wait_set(state.inbox.handle(), last_wait, &mut handles, &mut ids);
             // SAFETY: All handles are owned by the inbox or this thread's registrations.
             // No callback mutates the registrations during this non-alertable wait.
             let result = unsafe {
@@ -365,16 +371,41 @@ impl Pump<'_> {
             } else {
                 result.0 - WAIT_OBJECT_0.0
             };
+            // 每次等待返回只归到一个来源；同轮顺带处理的收件箱和消息不重复算唤醒。
+            // 计数不触发诊断通知。
+            let stats = state
+                .diagnostics
+                .pump_stats
+                .load(Ordering::Relaxed)
+                .then_some(&state.observations);
             if let Some(&id) = ids.get(index as usize) {
                 last_wait = Some(id);
-                if let Some(f) = self.subs.fire_wait(id)
-                    && self.worker.call(|| f.call(())).is_break()
-                {
-                    break;
+                if let Some((f, process)) = self.subs.fire_wait(id) {
+                    if let Some(stats) = stats {
+                        let counter = if process {
+                            &stats.process_exits
+                        } else {
+                            &stats.other_handles
+                        };
+                        counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if self.worker.call(|| f.call(())).is_break() {
+                        break;
+                    }
                 }
+            } else if let Some(stats) = stats {
+                let counter = if result == WAIT_TIMEOUT {
+                    &stats.timeouts
+                } else if index as usize == ids.len() {
+                    &stats.inbox_wakes
+                } else {
+                    &stats.message_wakes
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
             }
             // Service every ready source class even under continuous native events or messages.
-            for _ in 0..state.inbox.batch_len() {
+            let batch = state.inbox.batch_len();
+            for _ in 0..batch {
                 if !state.is_active() {
                     return Ok(());
                 }
@@ -389,18 +420,29 @@ impl Pump<'_> {
                     return Ok(());
                 }
             }
-            state.inbox.finish_batch();
+            // 空队列变为非空时由生产者唤醒；仅定时器或外部句柄就绪时无需复位事件。
+            if batch != 0 {
+                state.inbox.finish_batch();
+            }
             if self.messages().is_break() {
                 break;
             }
-            for id in self.subs.due(Instant::now()) {
+            self.subs.due(Instant::now(), &mut ids);
+            for &id in &ids {
                 if !state.is_active() {
                     return Ok(());
                 }
-                if let Some(f) = self.subs.fire_timer(id)
-                    && self.worker.call(|| f.call(())).is_break()
-                {
-                    return Ok(());
+                if let Some(f) = self.subs.fire_timer(id) {
+                    // 上一个回调可能耗时较长，按实际分发时的开关计数。
+                    if state.diagnostics.pump_stats.load(Ordering::Relaxed) {
+                        state
+                            .observations
+                            .timer_callbacks
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    if self.worker.call(|| f.call(())).is_break() {
+                        return Ok(());
+                    }
                 }
             }
         }

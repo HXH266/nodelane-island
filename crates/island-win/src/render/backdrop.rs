@@ -224,10 +224,15 @@ impl Output {
             }) {
                 return output;
             }
+            let duplication = duplicate(device, monitor);
+            #[cfg(test)]
+            if let Err(error) = &duplication {
+                eprintln!("DXGI 桌面复制创建失败，目标屏幕 {monitor:?}，{error:?}");
+            }
             let output = Rc::new(RefCell::new(Self {
                 device: device.clone(),
                 monitor,
-                duplication: duplicate(device, monitor).ok(),
+                duplication: duplication.ok(),
                 frame: None,
                 sampled: None,
                 updated: None,
@@ -325,6 +330,78 @@ fn duplicate(device: &ID3D11Device, monitor: RECT) -> Result<IDXGIOutputDuplicat
                 return Ok(dup);
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl Renderer {
+    pub(super) fn waiting_for_desktop_frame(&self, i: usize) -> bool {
+        let output = self.backdrop.slots[i].as_ref().unwrap().output.borrow();
+        output.duplication.is_some() && output.updated.is_none()
+    }
+
+    // 只替代首帧的来源。沿用实际设备、簇位置和裁切路径，不创建桌面复制会话。
+    pub(super) fn synthetic_desktop(
+        &mut self,
+        i: usize,
+        size: (u32, u32),
+        now: Duration,
+    ) -> Result<()> {
+        let monitor = RECT {
+            right: size.0 as i32,
+            bottom: size.1 as i32,
+            ..Default::default()
+        };
+        self.begin_backdrop(Some(monitor), now);
+        let device = &self.pipeline.device;
+        let frame = Tile::new(device, size)?;
+        // SAFETY: 仅向同设备新建的测试纹理填色。没有读取桌面像素。
+        unsafe {
+            self.pipeline
+                .context
+                .ClearRenderTargetView(&frame.target, &[1.; 4])
+        };
+        self.backdrop.slots.resize_with(i + 1, || None);
+        self.backdrop.slots[i] = Some(Slot {
+            output: Rc::new(RefCell::new(Output {
+                device: device.clone(),
+                monitor,
+                duplication: None,
+                frame: Some(frame.texture.clone()),
+                sampled: Some(now),
+                updated: Some(now),
+                retry: false,
+            })),
+            tile: None,
+            used: now,
+        });
+        assert!(self.desktop_view(i).is_some());
+        let slot = self.backdrop.slots[i].as_ref().unwrap();
+        // 先确认源仍是合成纹理，再检查贴顶簇屏幕外透明、屏幕内纯白。
+        assert_eq!(slot.output.borrow().frame.as_ref(), Some(&frame.texture));
+        let tile = slot.tile.as_ref().unwrap();
+        assert!(tile.origin.1 < 0);
+        let pixels = self.pipeline.readback(&tile.texture)?;
+        let edge = tile.origin.1.unsigned_abs() as usize * pixels.width as usize * 4;
+        assert!(edge < pixels.bgra.len());
+        assert!(pixels.bgra[..edge].iter().all(|&v| v == 0));
+        assert!(pixels.bgra[edge..].iter().all(|&v| v == 255));
+        Ok(())
+    }
+
+    pub(super) fn assert_desktop_lifetime(&mut self, i: usize) {
+        let view = self
+            .desktop_view(i)
+            .expect("未取得桌面纹理，请检查 DXGI 桌面复制权限及主屏实际连接的显卡");
+        assert_eq!(self.desktop_view(i).as_ref(), Some(&view));
+        drop(view);
+        let slot = self.backdrop.slots[i].as_ref().unwrap();
+        assert_eq!(slot.tile.as_ref().unwrap().size, self.pool[i].size);
+        let output = Rc::downgrade(&slot.output);
+        self.begin_backdrop(None, self.backdrop.now);
+        assert!(self.desktop_view(i).is_none());
+        // 仅返回 None 不足以证明隐藏后最后一个簇已释放复制会话。
+        assert!(output.upgrade().is_none());
     }
 }
 

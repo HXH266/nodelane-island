@@ -19,12 +19,14 @@ use island_core::{
     arbiter::Owner,
     geometry::Point,
     hotkey::Bindings,
+    prefs::window::Target as PreferencesTarget,
     scene::{Anchor, BlobId, Frame},
-    stage::{Gesture, HidePolicy, Input, NavigationKey, StageEvent},
+    stage::{Gesture, HidePolicy, Input, MenuAction, NavigationKey, StageEvent},
 };
 use std::{
     os::windows::io::{AsRawHandle, OwnedHandle},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
+    thread,
     time::{Duration, Instant},
 };
 use windows::{
@@ -39,7 +41,7 @@ use windows::{
             SystemServices::{MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, MK_XBUTTON1, MK_XBUTTON2},
             Threading::INFINITE,
         },
-        UI::{Controls::WM_MOUSELEAVE, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        UI::{Controls::WM_MOUSELEAVE, Input::KeyboardAndMouse::*, Shell, WindowsAndMessaging::*},
     },
     core::w,
 };
@@ -79,6 +81,27 @@ fn cursor_position() -> Option<POINT> {
     let mut point = POINT::default();
     // SAFETY: USER32 writes a screen point when this thread can read the input desktop.
     unsafe { GetCursorPos(&mut point) }.ok().map(|()| point)
+}
+
+fn dropped_target(drop: Shell::HDROP) -> Option<PreferencesTarget> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+
+    if drop.is_invalid() {
+        return None;
+    }
+    let mut buffer = Vec::new();
+    // SAFETY: WM_DROPFILES 移交 HDROP。按不含 NUL 的长度读取，路径迭代结束后只释放一次。
+    unsafe {
+        let paths = (0..Shell::DragQueryFileW(drop, u32::MAX, None)).filter_map(|i| {
+            let len = Shell::DragQueryFileW(drop, i, None);
+            buffer.resize(len as usize + 1, 0);
+            (len != 0 && Shell::DragQueryFileW(drop, i, Some(&mut buffer)) == len)
+                .then(|| OsString::from_wide(&buffer[..len as usize]))
+        });
+        let target = crate::preferences::dropped_packages(paths);
+        Shell::DragFinish(drop);
+        target
+    }
 }
 
 // 窗口满批和试绘结束时只让未处理的新操作先行。保留原消息，由消息泵按顺序交给原窗口。
@@ -126,6 +149,7 @@ struct App {
     display: Display,
     desktop: Option<Desktop>,
     taskbar: Option<taskbar::Watcher>,
+    appearance_changed: Option<mpsc::SyncSender<()>>,
     gaps: Vec<taskbar::Gaps>,
     monitor_point: Arc<Mutex<(i32, i32)>>,
     inputs: Vec<Message>,
@@ -157,6 +181,8 @@ impl App {
     fn new(test: bool) -> Result<Self, Error> {
         let target = primary_monitor();
         let mut app = Self::on_monitor(test, target, IslandScale::default())?;
+        // SAFETY: 只给本线程的常驻输入窗注册拖放，由现有 HRGN 排除透明区域和胶囊间隙。
+        unsafe { Shell::DragAcceptFiles(app.input_window.0, true) };
         app._power = Some(DisplayPower::subscribe(app.render_window.0)?);
         app.inputs.reserve(mailbox::CAPACITY);
         Ok(app)
@@ -211,6 +237,7 @@ impl App {
             display,
             desktop: None,
             taskbar: None,
+            appearance_changed: None,
             gaps: Vec::new(),
             monitor_point: Arc::new(Mutex::new((display.work.left, display.work.top))),
             inputs: Vec::new(),
@@ -410,10 +437,12 @@ impl App {
     }
 
     fn sync_backdrop(&mut self) {
-        let requested = self
-            .stage
-            .theme()
-            .is_some_and(|t| t.backdrop && t.shader.is_some());
+        // 新色板主题关闭透明效果或进入高对比度后释放桌面取样，材质仍可绘制实色。
+        let requested = self.stage.theme().is_some_and(|t| {
+            t.backdrop
+                && t.shader.is_some()
+                && (t.palette.is_none() || !(t.high_contrast || t.reduce_transparency))
+        });
         if self.backdrop != requested {
             self.set_backdrop(requested);
         }
@@ -756,8 +785,8 @@ impl App {
                     }
                 }
                 Message::Input(Input::BeginNavigation) => self.begin_navigation(now)?,
-                Message::Input(Input::Theme(theme)) => {
-                    self.stage.handle(Input::Theme(theme), now);
+                Message::Input(input @ (Input::Theme(_) | Input::ThemeEnvironment(_))) => {
+                    self.stage.handle(input, now);
                     self.sync_backdrop();
                 }
                 Message::Input(Input::HidePolicy(policy, _)) => {
@@ -839,6 +868,15 @@ impl App {
                 return Ok(false);
             }
             let now = input_time(&msg, start);
+            if msg.hwnd == self.input_window.0 && msg.message == WM_DROPFILES {
+                // 先接收并释放 HDROP；有未松开的按压时，EndNavigation 会取消原手势。
+                if let Some(target) = dropped_target(Shell::HDROP(msg.wParam.0 as _))
+                    && self.surfaces().all(|w| w.captured.is_none())
+                {
+                    self.open_preferences(target, now)?;
+                }
+                continue;
+            }
             self.check_cursor_deadline(now)?;
             if self
                 .foreground
@@ -866,6 +904,17 @@ impl App {
             }
             if msg.hwnd == self.render_window.0 {
                 cursor_moved |= self.tracker.message(&msg);
+                // 仅主窗合并设置广播；移动、换屏和逐帧绘制都不触发注册表读取。
+                if (msg.message == APPEARANCE_CHANGED
+                    || msg.message == ENVIRONMENT
+                        && matches!(
+                            msg.wParam.0 as u32,
+                            WM_SETTINGCHANGE | WM_WTSSESSION_CHANGE | WM_POWERBROADCAST
+                        ))
+                    && let Some(signal) = &self.appearance_changed
+                {
+                    let _ = signal.try_send(());
+                }
                 if msg.message == taskbar::CHANGED
                     && let Some(gaps) = self.taskbar.as_ref().and_then(taskbar::Watcher::take)
                 {
@@ -1014,6 +1063,13 @@ impl App {
         }
     }
 
+    fn open_preferences(&mut self, target: PreferencesTarget, now: Duration) -> Result<(), Error> {
+        self.stage
+            .queue_command(StageEvent::Menu(MenuAction::Preferences(target)));
+        self.stage.handle(Input::EndNavigation, now);
+        self.sync_hook(now)
+    }
+
     fn hotkey_message(
         &mut self,
         msg: &MSG,
@@ -1033,14 +1089,9 @@ impl App {
         keys.trigger(&target);
         let serial = self.stage.next_interaction();
         match target {
-            Target::Preferences => {
-                self.stage.queue_command(StageEvent::Menu(
-                    island_core::stage::MenuAction::Preferences(Default::default()),
-                ));
-                self.stage.handle(Input::EndNavigation, now);
-                self.sync_hook(now)?;
-            }
+            Target::Preferences => self.open_preferences(PreferencesTarget::Home, now)?,
             Target::Pause => self.stage.queue_command(StageEvent::TogglePause),
+            Target::Navigation => self.begin_navigation(now)?,
             Target::Action {
                 plugin,
                 generation,
@@ -1189,6 +1240,10 @@ impl App {
             Input::Key(key)
         };
         self.handle_gesture(input, now);
+        if !up && let Some(focus) = &mut self.keyboard_focus {
+            use NavigationKey::*;
+            focus.slider_key = matches!(key, Left | Right | Up | Down);
+        }
         self.sync_hook(now)?;
         Ok(true)
     }
@@ -1264,7 +1319,7 @@ impl App {
         if !self.return_focus_after_press
             && let Some(focus) = &mut self.keyboard_focus
         {
-            focus.describe_button(self.stage.focused_button());
+            focus.describe_control(self.stage.focused_control());
         }
         if !navigating
             && !self.return_focus_after_press
@@ -1965,6 +2020,19 @@ impl Options<'_> {
     }
 }
 
+fn watch_appearance(out: InputSender, changes: mpsc::Receiver<()>) {
+    let mut previous = None;
+    loop {
+        let env = appearance::snapshot();
+        if previous.replace(env) != Some(env) && out.send(Input::ThemeEnvironment(env)).is_err() {
+            break;
+        }
+        if changes.recv().is_err() {
+            break;
+        }
+    }
+}
+
 pub fn run<F: FnMut(StageEvent)>(
     options: Options<'_>,
     connect: impl FnOnce(InputSender) -> Result<F, Error>,
@@ -1982,6 +2050,21 @@ pub fn run<F: FnMut(StageEvent)>(
         app.foreground = Some(foreground::Watcher::start()?);
         let bars = app.sync_top_bars(Duration::ZERO);
         app.sample_foreground_with(Duration::ZERO, None, Some(&bars));
+        // 启动时先采样一次，以后只在广播时唤醒。退出时 run_app 先释放邮箱和信号，再回收线程。
+        let (signal, changes) = mpsc::sync_channel(1);
+        app.appearance_changed = Some(signal);
+        return thread::scope(|scope| {
+            run_app(app, options, |out| {
+                let input = out.clone();
+                if let Err(error) = thread::Builder::new()
+                    .name("Island appearance".into())
+                    .spawn_scoped(scope, move || watch_appearance(input, changes))
+                {
+                    tracing::warn!(%error, "system appearance unavailable");
+                }
+                connect(out)
+            })
+        });
     }
     run_app(app, options, connect)
 }

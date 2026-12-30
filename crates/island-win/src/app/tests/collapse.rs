@@ -247,6 +247,73 @@ fn desktop_fixture<G>(
 }
 
 #[test]
+fn dropping_files_on_the_dock_opens_one_preview_for_local_packages() -> Result<(), Error> {
+    use windows::Win32::{System::Memory::*, UI::Shell::DROPFILES};
+
+    desktop_fixture(
+        vec![],
+        |app, _| {
+            let mut now = Duration::ZERO;
+            settle(&mut app.stage, &mut now);
+            app.draw(false, now)?;
+            let center = app.stage.frame().blobs[0].contour.center;
+            let mut pt = app.display.screen(center);
+            let input = app.input_window.0;
+            let rect = app.input_window.rect()?;
+            let (x, y) = (rect.left, rect.top);
+            assert!(app.input_at(pt) && !app.input_at(POINT { x, y }));
+            pt.x -= x;
+            pt.y -= y;
+            // SAFETY: 只读取私有桌面上两个窗口的拖放注册。
+            let accepts =
+                |w| unsafe { GetWindowLongPtrW(w, GWL_EXSTYLE) as u32 & WS_EX_ACCEPTFILES.0 != 0 };
+            assert!(accepts(input) && !accepts(app.render_window.0));
+
+            let (_tx, rx) = mailbox::channel(&app.monitor_point)?;
+            let start = Instant::now() - now;
+            let drop_files = |app: &mut App, paths: &[&str]| {
+                let names: Vec<_> = format!("{}\0\0", paths.join("\0")).encode_utf16().collect();
+                // SAFETY: 同线程投递，GMEM_FIXED 的句柄就是头和双 NUL 路径表的地址。
+                // 投递失败由 Owned 释放，成功后交给接收方 DragFinish。
+                unsafe {
+                    let size = size_of::<DROPFILES>() + size_of_val(names.as_slice());
+                    let block = Owned::new(GlobalAlloc(GMEM_FIXED, size)?);
+                    let data = block.0.cast::<DROPFILES>();
+                    data.write(DROPFILES {
+                        pFiles: size_of::<DROPFILES>() as u32,
+                        pt,
+                        fWide: true.into(),
+                        ..Default::default()
+                    });
+                    data.add(1)
+                        .cast::<u16>()
+                        .copy_from_nonoverlapping(names.as_ptr(), names.len());
+                    let handle = WPARAM(block.0 as usize);
+                    PostMessageW(Some(input), WM_DROPFILES, handle, LPARAM(0))?;
+                    std::mem::forget(block);
+                }
+                app.messages(&rx, start, &mut |_| {})
+            };
+            let first = r"C:\插件\时钟.island";
+            let last = r"C:\音乐.ISLAND";
+            let mixed = [first, r"C:\其他.txt", r"\\server\share\a.island", last];
+            drop_files(app, &mixed)?;
+            drop_files(app, &[r"C:\其他.txt", "relative.island"])?;
+            let target = PreferencesTarget::Import(vec![first.into(), last.into()]);
+            let preview = StageEvent::Menu(MenuAction::Preferences(target));
+            assert!(app.stage.drain_events().eq([preview]));
+
+            // 岛内按压仍持有捕获时，迟到的拖放不能打断原手势。
+            app.pointer_message(&mouse(app, WM_LBUTTONDOWN, center), now)?;
+            drop_files(app, &[first])?;
+            assert!(app.captured.is_some() && !app.stage.preferences_pending());
+            app.pointer_message(&mouse(app, WM_LBUTTONUP, center), now)
+        },
+        |_| {},
+    )
+}
+
+#[test]
 fn untracked_dock_releases_on_demand_after_leave_even_if_the_pixel_still_hits() -> Result<(), Error>
 {
     desktop_fixture(
@@ -661,10 +728,123 @@ fn failed_hook_install_during_navigation_keeps_prominent_until_timeout() -> Resu
 }
 
 #[test]
-fn shortcuts_open_on_demand_without_activating_keyboard_navigation() -> Result<(), Error> {
+fn navigation_exposes_only_the_focused_control_to_msaa() -> Result<(), Error> {
+    use island_core::view::{SegmentedOption, ViewKind};
+    use windows::{
+        Win32::{
+            System::Variant::VARIANT,
+            UI::Accessibility::{AccessibleObjectFromWindow, IAccessible},
+        },
+        core::Interface,
+    };
+    desktop_fixture(
+        vec![],
+        |app, _| {
+            keyboard::tests::FOREGROUND.set(Some(HWND::default()));
+            let input = app.input_window.0;
+            let read = || {
+                // SAFETY: 仅查询私有桌面上本线程输入窗的客户区，成功后接管一个 COM 引用。
+                unsafe {
+                    let mut raw = std::ptr::null_mut();
+                    AccessibleObjectFromWindow(
+                        input,
+                        OBJID_CLIENT.0 as u32,
+                        &IAccessible::IID,
+                        &mut raw,
+                    )
+                    .unwrap();
+                    assert!(!raw.is_null());
+                    let client = IAccessible::from_raw(raw);
+                    let id = VARIANT::from(CHILDID_SELF as i32);
+                    [
+                        client.get_accName(&id),
+                        client.get_accDescription(&id),
+                        client.get_accValue(&id),
+                    ]
+                    .map(|s| s.unwrap_or_default().to_string())
+                }
+            };
+            let panel = |on, value| {
+                let Input::Command(HostCommand::Upsert(mut a)) = activity("controls", 1) else {
+                    unreachable!()
+                };
+                let choices = View::new(ViewKind::Segmented {
+                    value: "a".into(),
+                    options: [("a", "甲"), ("b", "乙"), ("c", "丙")]
+                        .map(|(key, label)| SegmentedOption {
+                            key: key.into(),
+                            label: label.into(),
+                            disabled: key == "b",
+                        })
+                        .into(),
+                    generation: 1,
+                    color: None,
+                })
+                .key("group");
+                a.views.expanded.header_height = Some(0.);
+                a.views.expanded.bottom = Some(View::vstack(
+                    12.,
+                    vec![choices, View::toggle(on, None), View::slider(value, None)],
+                ));
+                Input::Command(HostCommand::Upsert(a))
+            };
+            let mut now = Duration::ZERO;
+            app.stage.handle(Input::ReducedMotion(false), now);
+            app.stage.handle(panel(false, 0.5), now);
+            app.open_activity(ActivityId::new("region", "controls"), false, now);
+            settle(&mut app.stage, &mut now);
+            app.draw(false, now)?;
+            let bare = read();
+            app.begin_navigation(now)?;
+            let press = |app: &mut App, key: VIRTUAL_KEY| -> Result<(), Error> {
+                let msg = MSG {
+                    hwnd: input,
+                    message: WM_KEYDOWN,
+                    wParam: WPARAM(key.0.into()),
+                    ..Default::default()
+                };
+                assert!(app.keyboard_message(&msg, now)?);
+                Ok(())
+            };
+            assert_eq!(read(), ["甲", "分段，已选中", ""]);
+            press(app, VK_TAB)?;
+            assert_eq!(read(), ["丙", "分段，未选中", ""]);
+            press(app, VK_TAB)?;
+            assert_eq!(read(), ["开关", "已关闭", ""]);
+            app.stage.handle(panel(true, 0.5), now);
+            app.sync_hook(now)?;
+            assert_eq!(read(), ["开关", "已开启", ""]);
+            press(app, VK_TAB)?;
+            assert_eq!(read(), ["滑块", "50%", "50%"]);
+            press(app, VK_RIGHT)?;
+            assert_eq!(read(), ["滑块", "51%", "51%"]);
+            app.stage.handle(panel(true, 0.5), now);
+            app.sync_hook(now)?;
+            assert_eq!(read(), ["滑块", "50%", "50%"]);
+            press(app, VK_TAB)?;
+            assert_eq!(read(), ["甲", "分段，已选中", ""]);
+            // 失焦消息尚未分发，即使此时切换焦点项也不能重新标注。
+            // SAFETY: 只释放当前私有桌面线程拥有的键盘焦点。
+            unsafe { SetFocus(None)? };
+            app.sync_hook(now)?;
+            assert_eq!(read(), bare);
+            press(app, VK_TAB)?;
+            assert_eq!(read(), bare);
+            app.stage.handle(Input::EndNavigation, now);
+            app.sync_hook(now)?;
+            assert!(app.keyboard_focus.is_none());
+            assert_eq!(read(), bare);
+            Ok(())
+        },
+        |_| {},
+    )
+}
+
+#[test]
+fn only_the_navigation_shortcut_takes_keyboard_focus_on_demand() -> Result<(), Error> {
     use island_core::{
         HotkeyConfig,
-        hotkey::{CommandTarget, PAUSE},
+        hotkey::{CommandTarget, NAVIGATION, PAUSE},
     };
     desktop_fixture(
         vec![],
@@ -678,9 +858,9 @@ fn shortcuts_open_on_demand_without_activating_keyboard_navigation() -> Result<(
                 enabled: true,
                 binding: "Ctrl+Alt+Shift+F22".parse().unwrap(),
             };
-            app.configure_hotkeys(Bindings::from([(PAUSE.into(), config)]), &rx);
+            app.configure_hotkeys(Bindings::from([(NAVIGATION.into(), config)]), &rx);
             assert_eq!(
-                tx.hotkey_status()[PAUSE],
+                tx.hotkey_status()[NAVIGATION],
                 HotkeyStatus::Registered(config.binding)
             );
             let mut now = Duration::ZERO;
@@ -698,17 +878,18 @@ fn shortcuts_open_on_demand_without_activating_keyboard_navigation() -> Result<(
                 Ok(())
             };
             let data = ((config.binding.vk() << 16) | config.binding.modifiers()) as isize;
+            let navigate = |app: &mut App| send(app, WM_HOTKEY, 1, data);
             for (name, priority) in [("first", 4), ("second", 3), ("third", 2), ("fourth", 1)] {
                 app.stage.handle(activity(name, priority), start.elapsed());
             }
             keyboard::tests::DENY_FOREGROUND.set(true);
-            app.begin_navigation(start.elapsed())?;
+            navigate(app)?;
             keyboard::tests::DENY_FOREGROUND.set(false);
             assert!(app.stage.arbiter().decision().dock.is_empty());
             assert!(app.keyboard_focus.is_none());
             app.draw(false, start.elapsed())?;
             assert_eq!(app.stage.frame().blobs[0].contour.blob.height, 8.);
-            app.begin_navigation(start.elapsed())?;
+            navigate(app)?;
             assert!(app.windows_visible && app.stage.navigating() && app.keyboard_focus.is_some());
             assert!(app.stage.focus_ring().is_some());
             let first = Owner::Activity(ActivityId::new("region", "first"));
@@ -746,7 +927,7 @@ fn shortcuts_open_on_demand_without_activating_keyboard_navigation() -> Result<(
             settle(&mut app.stage, &mut now);
 
             // 获得焦点后，三点与各行都应走正常键盘导航，不能仍只接收 Esc。
-            app.begin_navigation(start.elapsed())?;
+            navigate(app)?;
             send(app, WM_KEYDOWN, VK_TAB.0 as usize, 0)?;
             assert_eq!(
                 app.stage

@@ -1,3 +1,4 @@
+pub(crate) mod appearance;
 mod compat;
 mod desktop;
 pub use compat::FONTS;
@@ -27,6 +28,7 @@ pub(crate) const ENVIRONMENT: u32 = WM_APP + 1;
 pub(crate) const CHECK_DEVICE: u32 = WM_APP + 5;
 pub(crate) const FOCUS_LOST: u32 = WM_APP + 19;
 pub(crate) const EDITOR_CHANGED: u32 = WM_APP + 22;
+pub(crate) const APPEARANCE_CHANGED: u32 = WM_APP + 25;
 const CLASS: PCWSTR = w!("Island.Blob");
 const NON_RUDE: PCWSTR = w!("NonRudeHWND");
 const BASE: WINDOW_EX_STYLE =
@@ -149,6 +151,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 };
                 let _ = PostMessageW(Some(hwnd), ENVIRONMENT, WPARAM(msg as usize), LPARAM(state));
                 LRESULT(1)
+            }
+            WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+                // 纯外观广播无需重新枚举显示器，默认窗口过程仍须更新系统画刷。
+                let _ = PostMessageW(Some(hwnd), APPEARANCE_CHANGED, WPARAM(0), LPARAM(0));
+                DefWindowProcW(hwnd, msg, w, l)
             }
             WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_POWERBROADCAST
             | WM_WTSSESSION_CHANGE => {

@@ -22,16 +22,55 @@ pub fn settled<M: TextMeasurer>(
     level: Option<InterruptionLevel>,
     measurer: M,
 ) -> Option<Stage<M>> {
-    // 模拟工作区至少容纳 XL。自定义尺寸可扩大到 4K，避免极端请求撑爆离屏纹理。
-    let (mut width, mut height, _) = ExpandedSize::Xl.dimensions(f32::MAX);
-    let presentation = presentation.into();
-    if level.is_none() && presentation == Mode::Standard(Presentation::Expanded) {
+    settled_with_theme(response, presentation, level, measurer, None)
+}
+
+/// 在排版前装入主题，让预览与桌面使用相同的字号、控件度量和局部配色。
+pub fn settled_with_theme<M: TextMeasurer>(
+    response: &PreviewResponse,
+    presentation: impl Into<Mode>,
+    level: Option<InterruptionLevel>,
+    measurer: M,
+    theme: Option<Arc<crate::theme::Theme>>,
+) -> Option<Stage<M>> {
+    let mode = presentation.into();
+    let presentation = match (level, mode) {
+        (None, Mode::Standard(p)) => p,
+        (None, Mode::Vertical) | (Some(InterruptionLevel::Peek), _) => Presentation::Compact,
+        (Some(_), _) => Presentation::Expanded,
+    };
+    // 保留内置 XL 的模拟工作区，只为本次展开体和锚点补足空间。
+    let (mut width, xl_height, _) = ExpandedSize::Xl.dimensions(f32::MAX);
+    let default = CapsuleMetrics::default();
+    let default_reserve = 2. * TOP_MARGIN + default.compact_height + default.attachment_gap;
+    let mut height = xl_height + default_reserve;
+    if presentation == Presentation::Expanded {
         let v = &response.views.expanded;
-        width = v.width.unwrap_or(width).clamp(width, 3840.);
-        height = v.height.unwrap_or(height).clamp(height, 2160.);
+        let layout = LayoutMetrics::get(theme.as_deref());
+        let c = &layout.capsule;
+        // 独立预览的 Alert 附着在 Idle 上，只有 Activity 能按轴覆盖档位尺寸。
+        let (tier, anchor, w, h) = match level {
+            None => (v.size, c.compact_height, v.width, v.height),
+            Some(InterruptionLevel::Prominent) => (ExpandedSize::Xl, c.idle_height, None, None),
+            Some(_) => (v.size, c.idle_height, None, None),
+        };
+        let metrics = layout.tier(tier);
+        width = w.or(metrics.width).unwrap_or(width).clamp(width, 3840.);
+        let body = match h {
+            Some(_) => tier.preferred_size(w, h).height,
+            None => metrics.height.unwrap_or(tier.dimensions(f32::MAX).1),
+        };
+        // 只向上取整主题的模拟工作区，避免分数 DIP 舍入后误判下方放不下。
+        let reserve = 2. * TOP_MARGIN + anchor + c.attachment_gap;
+        let mut needed = reserve + body;
+        if theme.is_some() {
+            needed = needed.ceil();
+        }
+        // 展开体限高 2160 DIP，极大的锚点或净距也不能突破原离屏纹理预算。
+        height = needed.clamp(height, 2160. + reserve.min(default_reserve));
     }
     let width = width + 32.;
-    let area = Rect::new(-width * 0.5, 0., width, 2. * TOP_MARGIN + 34. + 6. + height);
+    let area = Rect::new(-width * 0.5, 0., width, height);
     let mut stage = Stage::new(
         Viewport {
             monitor: area,
@@ -40,22 +79,15 @@ pub fn settled<M: TextMeasurer>(
         false,
         measurer,
     );
-    let presentation = match presentation {
-        Mode::Standard(p) => p,
-        Mode::Vertical => {
-            if level.is_none() {
-                stage.dock_position = DockPosition::LeftCenter;
-            }
-            Presentation::Compact
-        }
-    };
-    stage.preview = Some(match level {
-        Some(InterruptionLevel::Peek) => Presentation::Compact,
-        Some(_) => Presentation::Expanded,
-        None => presentation,
-    });
+    if level.is_none() && mode == Mode::Vertical {
+        stage.dock_position = DockPosition::LeftCenter;
+    }
+    stage.preview = Some(presentation);
     // 只冻结循环动效，保留完整动效下的锚点、液桥和形状。
     stage.content.static_preview = true;
+    if theme.is_some() {
+        stage.set_theme(theme);
+    }
     let id = ActivityId::new("preview", "preview");
     if let Some(level) = level {
         let mut alert = AlertSnapshot::new(id, response.views.clone());

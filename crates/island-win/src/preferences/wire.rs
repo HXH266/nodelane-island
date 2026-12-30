@@ -517,53 +517,117 @@ mod tests {
     }
 
     #[test]
-    fn welcome_and_selected_tickets_round_trip_before_settings_activation() -> io::Result<()> {
-        use island_core::prefs::{store::Action, window::Target};
+    fn activation_targets_and_store_commands_round_trip() -> io::Result<()> {
+        use island_core::prefs::{
+            store::{Action, Item},
+            window::Target,
+        };
+        let paths = vec![PathBuf::from(r"C:\插件\一.island"), "二.island".into()];
+        let targets = [
+            (1, Target::Welcome),
+            (2, Target::Settings("test".into())),
+            (3, Target::PluginUpdates),
+            (4, Target::Import(paths.clone())),
+        ];
+        let mut pipe = std::collections::VecDeque::new();
         let mut out = Output::default();
-        let mut bytes = Vec::new();
-        out.down(
-            &mut bytes,
-            &Down::Start("test".into(), Target::Home, None, None),
-        )?;
-        out.down(&mut bytes, &Down::Activate(1, Target::Welcome))?;
-        out.down(
-            &mut bytes,
-            &Down::Activate(2, Target::Settings("test".into())),
-        )?;
-        out.down(&mut bytes, &Down::Activate(3, Target::PluginUpdates))?;
+        let start = Down::Start("test".into(), Target::Home, None, None);
+        out.down(&mut pipe, &start)?;
+        for (id, target) in targets.clone() {
+            out.down(&mut pipe, &Down::Activate(id, target))?;
+        }
         let mut inbox = Inbox::default();
-        let mut pipe = bytes.as_slice();
         assert!(matches!(
             inbox.down(&mut pipe)?,
             Down::Start(_, Target::Home, _, _)
         ));
-        assert!(matches!(
-            inbox.down(&mut pipe)?,
-            Down::Activate(1, Target::Welcome)
-        ));
-        assert!(
-            matches!(inbox.down(&mut pipe)?, Down::Activate(2, Target::Settings(id)) if &*id == "test")
-        );
-        assert!(matches!(
-            inbox.down(&mut pipe)?,
-            Down::Activate(3, Target::PluginUpdates)
-        ));
-        bytes.clear();
-        out.send(&mut bytes, &Up::Activated(1), MAX_COMMAND, false)?;
-        assert!(matches!(Up::read(&mut bytes.as_slice())?, Up::Activated(1)));
-        bytes.clear();
+        for expected in targets {
+            let Down::Activate(id, target) = inbox.down(&mut pipe)? else {
+                panic!()
+            };
+            assert_eq!((id, target), expected);
+        }
+        out.send(&mut pipe, &Up::Activated(1), MAX_COMMAND, false)?;
+        assert!(matches!(Up::read(&mut pipe)?, Up::Activated(1)));
+
         let tickets = vec!["a".repeat(64), "b".repeat(64)];
-        let action = Action::InstallSelected(tickets.clone());
-        out.send(
-            &mut bytes,
-            &Up::Batch(1, vec![Command::Store(action)]),
-            MAX_COMMAND,
-            false,
-        )?;
-        assert!(
-            matches!(Up::read(&mut bytes.as_slice())?, Up::Batch(1, commands)
-            if matches!(&commands[..], [Command::Store(Action::InstallSelected(got))] if got == &tickets))
-        );
+        let commands = vec![
+            Command::Store(Action::InstallSelected(tickets.clone())),
+            Command::Store(Action::Import(paths.clone())),
+            Command::Store(Action::InstallLocal(tickets.clone())),
+            Command::Store(Action::ShowScreenshots(false)),
+            Command::Store(Action::PluginAutoUpdate("probe".into(), true)),
+            Command::Store(Action::Uninstall {
+                id: "probe".into(),
+                clear_storage: true,
+            }),
+            Command::PumpStats(true),
+        ];
+        out.send(&mut pipe, &Up::Batch(1, commands), MAX_COMMAND, false)?;
+        let Up::Batch(1, commands) = Up::read(&mut pipe)? else {
+            panic!()
+        };
+        assert!(matches!(&commands[..], [
+            Command::Store(Action::InstallSelected(got)),
+            Command::Store(Action::Import(p)),
+            Command::Store(Action::InstallLocal(local)),
+            Command::Store(Action::ShowScreenshots(false)),
+            Command::Store(Action::PluginAutoUpdate(id, true)),
+            Command::Store(Action::Uninstall { id: removed, clear_storage: true }),
+            Command::PumpStats(true)
+        ] if got == &tickets && p == &paths && local == &tickets && id == "probe" && removed == id));
+
+        let mut snapshot = Snapshot::default();
+        snapshot.environment.pump_stats = true;
+        Arc::make_mut(&mut snapshot.store).imports.push(Item {
+            source: "一.island".into(),
+            ticket: tickets[0].clone(),
+            ..Default::default()
+        });
+        out.down(&mut pipe, &Down::Data(Box::new((1, snapshot))))?;
+        let Down::Data(data) = inbox.down(&mut pipe)? else {
+            panic!()
+        };
+        assert!(data.1.environment.pump_stats);
+        let imported = &data.1.store.imports[0];
+        assert_eq!(imported.ticket, tickets[0]);
+        assert_eq!(imported.source, "一.island");
+        Ok(())
+    }
+
+    #[test]
+    fn preview_pager_keeps_manual_pages_and_unpaginated_grid_items() -> io::Result<()> {
+        use island_core::{
+            prefs::PreviewResponse,
+            view::{Grid, MAX_GRID_ITEMS, TextStyle, View, ViewKind},
+        };
+
+        let grid = Grid {
+            min_w: 100.,
+            min_h: 56.,
+            spacing: 8.5,
+        };
+        for (grid, count) in [(None, 2), (Some(grid), MAX_GRID_ITEMS)] {
+            let mut preview = PreviewResponse {
+                views: Default::default(),
+                accent: None,
+            };
+            // 偏好进程按自己的内框重排，管道必须传完所有子项，不能按手排页数截断。
+            preview.views.expanded.bottom = Some(View::new(ViewKind::Pager {
+                pages: (1..=count)
+                    .map(|i| View::text(&i.to_string(), TextStyle::Label))
+                    .collect(),
+                grid,
+                initial_page: u8::from(grid.is_none()),
+                open_from: Default::default(),
+                notify: grid.is_none(),
+                generation: 42,
+            }));
+            let mut bytes = Vec::new();
+            Output::default().send(&mut bytes, &preview, MAX_SNAPSHOT, false)?;
+            let got: PreviewResponse = read(&mut bytes.as_slice(), MAX_SNAPSHOT, &[], &mut vec![])?;
+            assert_eq!(got, preview);
+        }
         Ok(())
     }
 
@@ -756,6 +820,7 @@ mod tests {
         use island_core::{
             activity::ChannelId,
             prefs::{PrefsNode, PreviewResponse, Subpage},
+            theme::palette::{Role, SurfaceId, Usage},
             view::{
                 CanvasBrush, CanvasGradient, CanvasOp, Color, GradientKind, Rect, TextStyle, View,
                 ViewKind,
@@ -782,12 +847,20 @@ mod tests {
             rect: Rect::new(0., 0., 48., 26.),
             ops: [tile].into(),
         };
-        let body = View::new(ViewKind::ScrollText {
+        let mut body = View::new(ViewKind::ScrollText {
             content: "预览🙂\r\n\n".repeat(300).into(),
             style: TextStyle::Caption,
-            color: Some(Color::rgba(0x12345678)),
+            color: Some(Color {
+                role: Role::Adaptive,
+                usage: Usage::Text,
+                ..Color::rgba(0x12345678)
+            }),
             generation: 42,
         });
+        // 预览跨进程传的是未解析的 View；同色值的引用不能在传输时丢掉用途。
+        body = View::hstack(0., vec![body]);
+        body.common.surface = SurfaceId::Warning;
+        body.common.tint = Some(Color::semantic(Role::Accent));
         preview.views.expanded.background = Some(View::canvas(48., 26., [tile]).key("reader"));
         preview.views.expanded.bottom = Some(body.key("reader"));
         let previews =

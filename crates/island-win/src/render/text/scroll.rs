@@ -467,7 +467,7 @@ mod tests {
         layouts.cache_scroll(&next, 5..17)?;
         assert_eq!(layouts.scroll_rows(&next)?.len(), 12);
         assert_eq!(layouts.scroll_rows(&next)?[1].1, kept);
-        assert!(layouts.0.runs.borrow().is_empty());
+        assert!(layouts.0.runs.borrow().entries.is_empty());
         drop((run, next));
         layouts.next_frame();
         assert!(layouts.0.scroll.borrow().is_empty());

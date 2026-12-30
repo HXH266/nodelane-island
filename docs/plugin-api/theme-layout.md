@@ -60,7 +60,7 @@ Transient 的紧凑态按一个横排完整单元排版，左右各加 `segment_
 
 ## 分栏展开体
 
-分别在 `layout.s`、`layout.m`、`layout.l`、`layout.xl` 设置默认值，适用于 Activity、Alert 和分栏 Transient。业务插件显式声明的 `width`、`height` 和 `header_height` 按原有规则逐轴优先。各档默认值如下：
+分别在 `layout.s`、`layout.m`、`layout.l`、`layout.xl` 设置默认值，适用于 Activity、Alert 和分栏 Transient。业务插件显式声明的 [`expanded.size.w`、`expanded.size.h`](views/index.md#自定义展开体尺寸) 和 [`expanded.header_height`](views/index.md#展开体顶行高度) 分别优先。各档默认值如下：
 
 | 字段 | `s` | `m` | `l` | `xl` |
 | --- | ---: | ---: | ---: | ---: |
@@ -72,9 +72,11 @@ Transient 的紧凑态按一个横排完整单元排版，左右各加 `segment_
 | `column_gap` | 12 | 12 | 12 | 12 |
 | `row_gap` | 无底栏 | 12 | 14 | 16 |
 
-`padding_x`、`padding_y` 分别是每侧的水平、垂直内边距。顶行中相邻 Slot 间留 `column_gap`，leading 使用指定宽度，trailing 按内容在范围内取宽，center 使用余宽。`row_gap` 位于顶行与 bottom 之间。M、L、XL 的顶行高度为零时，bottom 独占内框；S 始终只有居中的顶行。
+`padding_x`、`padding_y` 分别是每侧的水平、垂直内边距。顶行中相邻 Slot 间留 `column_gap`，leading 使用指定宽度，trailing 按内容在范围内取宽，center 使用余宽。`row_gap` 位于顶行与 bottom 之间。
 
-多页 `ui.pager` 的页码占用右侧 18 DIP。两行共用这片区域，已有的右内边距可以抵扣，空间不足时只补足差额，避免页码覆盖控件。单页不额外留白。
+S 只有居中的顶行。从宿主 0.4.16 起，`layout.s.header_height = 0` 按省略该字段处理，避免隐藏唯一的内容行。M / L / XL 仍允许显式设为 `0`，此时省去顶行和行距，`bottom` 独占内框。
+
+多页 `ui.pager` 的页码占用右侧 18 DIP。两行共用这片区域，已有的右内边距可以抵扣，单页不额外留白。若补足差额会耗尽网格的内容宽度，宿主省去页码，保留内容和翻页操作。切换主题后，仅显式选择[网格分页](views/navigation.md#网格分页)的分页器按净空间重新分列、分页；手排页保留原分组。
 
 ## 空间约束
 

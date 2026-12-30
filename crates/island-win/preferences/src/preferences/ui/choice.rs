@@ -251,7 +251,17 @@ pub fn selector(
     selected: usize,
     change: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> Div {
-    let count = labels.len();
+    keyed_selector(id, labels.into_iter().enumerate(), selected, change)
+}
+
+// 动态分段用值标识单选项，插入、重排或改名时焦点仍跟随原项。
+pub fn keyed_selector<T: Hash + Clone + 'static>(
+    id: u64,
+    items: impl ExactSizeIterator<Item = (T, SharedString)> + 'static,
+    selected: usize,
+    change: impl Fn(T, &mut Window, &mut App) + 'static,
+) -> Div {
+    let count = items.len();
     let change = Rc::new(change);
     let bar = div()
         .w_full()
@@ -271,7 +281,7 @@ pub fn selector(
             handle.clone()
         });
         let t = cx.theme();
-        let segments = labels.into_iter().enumerate().map(|(i, label)| {
+        let segments = items.enumerate().map(|(i, (value, label))| {
             let change = change.clone();
             let chosen = i == selected;
             let (hover, pressed) = if chosen {
@@ -279,7 +289,7 @@ pub fn selector(
             } else {
                 (t.list_hover, t.list_active)
             };
-            Radio::new(i)
+            Radio::new(key(&value))
                 .checked(chosen)
                 .set_position(i + 1, count)
                 .accessibility_label(label.clone())
@@ -300,7 +310,7 @@ pub fn selector(
                 .active(|s| s.bg(pressed))
                 .focus_visible(|s| s.border_color(t.ring))
                 .child(div().min_w_0().truncate().child(label))
-                .on_change(move |_, _, w, cx| change(i, w, cx))
+                .on_change(move |_, _, w, cx| change(value.clone(), w, cx))
         });
         // 单选组让方向键同步移动焦点和选择，整条分段控件只占一次 Tab。
         RadioGroup::new(("selector", id))

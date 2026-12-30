@@ -54,8 +54,8 @@ zh.DataTitle=卸载 {#Product}
 en.DataTitle=Uninstall {#Product}
 zh.DataPrompt=默认保留当前用户的 {#Product} 数据
 en.DataPrompt=Keep this user's {#Product} data by default
-zh.DataDetail=勾选后会永久删除本用户所有副本共享的设置、受管插件、日志、缓存、运行状态、下载的更新及插件账号凭据。此操作无法撤销。
-en.DataDetail=Checking the box permanently deletes settings, managed plugins, logs, caches, runtime state, downloaded updates and plugin credentials shared by all copies for this user. This cannot be undone.
+zh.DataDetail=勾选后会永久删除本用户所有副本共享的设置、受管插件、插件数据、日志、缓存、运行状态、下载的更新及插件账号凭据。此操作无法撤销。
+en.DataDetail=Checking the box permanently deletes settings, managed plugins, plugin data, logs, caches, runtime state, downloaded updates and plugin credentials shared by all copies for this user. This cannot be undone.
 zh.ClearData=同时清空所有 {#Product} 用户数据
 en.ClearData=Also delete all {#Product} user data
 zh.DataFailed=未能清空全部数据。请检查 {#Product} 数据目录是否有链接、占用或权限限制，并检查 Windows 凭据管理器中的插件凭据。
@@ -340,7 +340,7 @@ begin
   try
     repeat
       Name := Lowercase(Info.Name);
-      if (Local and ((Name = 'packages') or (Name = 'logs') or (Name = 'store-cache')
+      if (Local and ((Name = 'packages') or (Name = 'storage') or (Name = 'logs') or (Name = 'store-cache')
         or (Name = 'shadow') or (Name = 'state') or (Name = 'updates')))
         or (not Local and IsConfig(Name)) then begin
         { 大小写敏感卷上 LOGS 可能是另一个目录，歧义项只提示，不递归。 }

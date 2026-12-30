@@ -198,10 +198,21 @@ mod tests {
             .eval()?,
         )?;
         let deadline = epoch() + live.deadline(1.).unwrap();
-        assert!(subs.due(deadline - Duration::from_nanos(1)).is_empty());
-        assert_eq!(subs.due(deadline).len(), 1);
+        let mut ids = Vec::new();
+        let mut handles = Vec::new();
+        subs.due(deadline - Duration::from_nanos(1), &mut ids);
+        assert!(ids.is_empty());
+        subs.due(deadline, &mut ids);
+        assert_eq!(ids.len(), 1);
         lua.load("ticket:cancel(); ticket:cancel()").exec()?;
-        assert_eq!(subs.wait_set(state.inbox.handle(), None).2, INFINITE);
+        for _ in 0..2 {
+            assert_eq!(
+                subs.wait_set(state.inbox.handle(), None, &mut handles, &mut ids),
+                INFINITE
+            );
+            assert!(ids.is_empty());
+            assert_eq!(handles, [state.inbox.handle()]);
+        }
         lua.load("idle:cancel(); idle:cancel()").exec()?;
         state.stop();
         watchdog.close();

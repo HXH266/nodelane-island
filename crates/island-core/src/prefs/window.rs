@@ -26,7 +26,7 @@ pub enum Target {
     #[default]
     Home,
     About,
-    Import(PathBuf),
+    Import(Vec<PathBuf>),
     Channel(ChannelId),
     Diagnostic(Arc<str>),
     Settings(Arc<str>),
@@ -278,6 +278,7 @@ pub struct Environment {
     pub hotkey_error: Option<String>,
     pub notification_error: Option<String>,
     pub log_failed: bool,
+    pub pump_stats: bool,
     pub version: String,
     pub luajit: String,
     pub update: AppUpdate,
@@ -306,6 +307,7 @@ impl Default for Environment {
             hotkey_error: None,
             notification_error: None,
             log_failed: false,
+            pump_stats: false,
             version: String::new(),
             luajit: String::new(),
             update: AppUpdate::default(),
@@ -378,6 +380,7 @@ pub enum Open {
     Logs,
     State,
     Source(PathBuf),
+    PluginDirectory(Arc<str>),
 }
 
 /// 来源和槽名一起绑定，防止迟到的编辑投给同 ID 的另一个来源。
@@ -394,6 +397,7 @@ pub enum Command {
     Resume,
     Reload(Arc<str>),
     Retry(Arc<str>),
+    OpenActivity(ActivityId),
     Enable(Arc<str>, bool),
     NotificationSource(u64, String, bool),
     Priorities(Vec<(Arc<str>, Option<u8>)>),
@@ -443,6 +447,7 @@ pub enum Command {
     ScreenshotHide(bool),
     AllowApp(WindowMode, String, bool),
     Autostart(bool),
+    PumpStats(bool),
     Hotkey {
         target: ShortcutSelection,
         next: Option<HotkeyConfig>,

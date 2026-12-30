@@ -968,6 +968,35 @@ fn interrupting_a_font_migration_keeps_visible_ink_on_the_upper_silhouette() -> 
 }
 
 #[test]
+fn reduced_drag_refreshes_stationary_text_even_if_the_crossing_frame_was_skipped() -> Result<()> {
+    let mut d = Desktop::new(1.5, true)?;
+    d.input(Input::ExpandOnHover(false));
+    d.restore(vec![ActivityId::new("test", "moving")], 0.5, 0.7);
+    let label = |color| ActivityViews {
+        compact_leading: Some(View::text_with("MMMMM", TextStyle::Label, color, None)),
+        ..Default::default()
+    };
+    let id = d.activity("moving", 1, label(None));
+    d.activity("resident", 2, label(Some(Color::rgb(0xff0000))));
+    d.settle();
+    let from = d
+        .blob(BlobId::Anchor(d.stage.anchor_for(&id).unwrap()))
+        .contour
+        .center;
+    let dock = d.blob(BlobId::Anchor(Anchor::Dock)).contour.center;
+    d.input(Input::Down(from, Gesture::Left));
+    // 错开半行宽，实色前景没盖住的左半行也必须随避让一起消失、恢复。
+    for (dy, visible) in [(39., true), (0., false), (39., true)] {
+        d.input(Input::Move(Point::new(dock.x + 24., dock.y + dy)));
+        d.settle();
+        let image = d.capture(None)?;
+        let pixels = image.bgra.as_chunks::<4>().0;
+        assert_eq!(pixels.iter().any(|p| p[2] > 128 && p[1] < 32), visible);
+    }
+    Ok(())
+}
+
+#[test]
 fn connected_deep_overlap_has_no_internal_hairline_in_expansion_and_drag() -> Result<()> {
     for expanded in [false, true] {
         let mut d = Desktop::new(2., false)?;
@@ -1064,6 +1093,10 @@ fn coincident_top_edges_in_a_short_work_area_show_only_the_upper_accent_stroke()
     use island_core::{
         activity::{AlertSnapshot, ChannelPolicy, InterruptionLevel},
         arbiter::PluginPolicy,
+        theme::{
+            Theme,
+            palette::{Palette, Role, Scheme, SurfaceId, Usage},
+        },
     };
     let mut d = Desktop::new(2., true)?;
     d.input(Input::Viewport(Viewport {
@@ -1082,7 +1115,10 @@ fn coincident_top_edges_in_a_short_work_area_show_only_the_upper_accent_stroke()
     d.input(Input::Configure("test".into(), policy));
     let mut alert = AlertSnapshot::new(ActivityId::new("test", "urgent"), ActivityViews::default());
     alert.channel = "urgent".into();
-    alert.accent = Some(Color::rgb(0xff0000));
+    alert.accent = Some(Color {
+        role: Role::Adaptive,
+        ..Color::rgba(0xff000040)
+    });
     d.input(Input::Command(HostCommand::Alert(Box::new(alert))));
     for _ in 0..80 {
         d.advance(Duration::from_millis(8));
@@ -1092,9 +1128,30 @@ fn coincident_top_edges_in_a_short_work_area_show_only_the_upper_accent_stroke()
     let upper = d.blob(BlobId::Expanded(Anchor::Dock)).contour;
     assert_eq!(anchor.rect().y, upper.rect().y);
     assert!(d.stage.frame().clusters[0].couplings().is_empty());
+    let top = Point::new(anchor.center.x, anchor.rect().y);
+    let bottom = Point::new(upper.center.x, upper.rect().bottom() - 1. / d.scale);
+    let raw = d.capture(None)?;
+    assert!(d.pixel(&raw, top)[2].abs_diff(38) <= 2);
+    assert!(d.pixel(&raw, bottom)[2].abs_diff(19) <= 2);
+
+    // 色板将强调色改为不透明，上下描边仍各自保留 60% 和 30% 的强度。
+    let mut dark = Scheme::default();
+    dark.rules[SurfaceId::Root as usize][Usage::Stroke as usize].opaque = true;
+    let palette = Palette {
+        dark: Some(dark),
+        ..Default::default()
+    };
+    let theme = Theme {
+        palette: Some(palette.into()),
+        ..Default::default()
+    };
+    d.input(Input::Theme(Some(theme.into())));
+    d.advance(Duration::from_millis(8));
+    assert!(d.stage.is_settled());
     let image = d.capture(None)?;
-    let [blue, green, red, alpha] = d.pixel(&image, Point::new(anchor.center.x, anchor.rect().y));
-    assert!(blue < 4 && green < 4 && red > 130 && alpha == 255);
+    let [blue, green, red, alpha] = d.pixel(&image, top);
+    assert!(blue < 4 && green < 4 && red.abs_diff(153) <= 2 && alpha == 255);
+    assert!(d.pixel(&image, bottom)[2].abs_diff(77) <= 2);
     Ok(())
 }
 

@@ -20,6 +20,7 @@ pub mod publisher;
 mod pump;
 mod secrets;
 mod shadow;
+mod storage;
 mod subscriptions;
 mod supervisor;
 mod theme;
@@ -29,7 +30,7 @@ mod watchdog;
 
 pub use diagnostics::{
     ConfigDiagnostic, DiagnosticsSnapshot, DiagnosticsSubscription, GlobalPreferences, LogLevel,
-    PluginDiagnostics, PluginLogEntry, UndoNotice,
+    PluginDiagnostics, PluginLogEntry, PumpStats, UndoNotice,
 };
 pub use discovery::{
     Discovery, DiscoveryError, OverrideDiagnostic, PluginCommand, PluginSpec, RejectedEntry,

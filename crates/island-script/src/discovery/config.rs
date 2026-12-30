@@ -150,7 +150,7 @@ fn monitor_policy<'de, D: serde::Deserializer<'de>>(input: D) -> Result<MonitorP
     }
 }
 
-// 固定位置在读取与写回时共用拼写，自定义位置单独校验沿边万分比。
+// 固定位置共用拼写；贴边和自由停放的中心都按工作区万分比保存。
 const DOCK_NAMES: &[(DockPosition, &str)] = &[
     (DockPosition::TopLeft, "top_left"),
     (DockPosition::TopCenter, "top_center"),
@@ -165,13 +165,12 @@ const DOCK_NAMES: &[(DockPosition, &str)] = &[
 ];
 
 pub fn dock_position_to_toml(position: DockPosition) -> Option<Value> {
-    if let DockPosition::Custom { edge, offset } = position {
-        return (offset <= 10000).then(|| Value::String(format!("{}:{offset}", edge.name())));
-    }
-    DOCK_NAMES
-        .iter()
-        .find(|(p, _)| *p == position)
-        .map(|&(_, name)| name.into())
+    use DockPosition::*;
+    Some(match position {
+        Custom { edge, offset } if offset <= 10000 => format!("{}:{offset}", edge.name()).into(),
+        Free { x, y } if x.max(y) <= 10000 => format!("free:{x}:{y}").into(),
+        _ => DOCK_NAMES.iter().find(|(p, _)| *p == position)?.1.into(),
+    })
 }
 
 fn dock_position<'de, D: serde::Deserializer<'de>>(input: D) -> Result<DockPosition, D::Error> {
@@ -179,14 +178,19 @@ fn dock_position<'de, D: serde::Deserializer<'de>>(input: D) -> Result<DockPosit
     if let Some(&(position, _)) = DOCK_NAMES.iter().find(|(_, name)| *name == value) {
         return Ok(position);
     }
-    value
-        .split_once(':')
-        .and_then(|(name, n)| {
-            let edge = island_core::DockEdge::parse(name)?;
-            let offset = n.parse::<u16>().ok()?;
-            (offset <= 10000).then_some(DockPosition::Custom { edge, offset })
-        })
-        .ok_or_else(|| serde::de::Error::custom(format!("invalid dock_position: {value}")))
+    let custom = || {
+        let offset = |s: &str| s.parse::<u16>().ok().filter(|&n| n <= 10000);
+        let (name, n) = value.split_once(':')?;
+        if name == "free" {
+            let (x, y) = n.split_once(':')?;
+            let (x, y) = (offset(x)?, offset(y)?);
+            return Some(DockPosition::Free { x, y });
+        }
+        let edge = island_core::DockEdge::parse(name)?;
+        let offset = offset(n)?;
+        Some(DockPosition::Custom { edge, offset })
+    };
+    custom().ok_or_else(|| serde::de::Error::custom(format!("invalid dock_position: {value}")))
 }
 
 fn auto_hide_delay<'de, D: serde::Deserializer<'de>>(input: D) -> Result<AutoHideDelay, D::Error> {

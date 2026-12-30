@@ -147,13 +147,8 @@ impl Portal {
             JSON_LIMIT,
         )?;
         let [link]: [serde_json::Value; 1] = reply(response, 201)?;
-        // 比较时规范化主机名和默认端口，写清单时保留平台要求逐字匹配的原始直链。
         let url = link["url"].as_str().context("截图回执缺少直链")?;
-        let expected = format!("{}/screenshots/{}.png", self.0, package::sha256(png));
-        ensure!(
-            address(url)?.as_str() == expected && link["alt"] == alt,
-            "截图回执与原图不符"
-        );
+        ensure!(link["alt"] == alt, "截图回执与说明不符");
         Ok(serde_json::json!([{"url": url, "alt": alt}]).to_string())
     }
 }

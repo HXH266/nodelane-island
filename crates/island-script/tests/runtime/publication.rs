@@ -8,6 +8,7 @@ use island_core::{
     arbiter::Owner,
     layout::{self, Monospace},
     stage::{Gesture, Input, NavigationKey, StageEvent, TextEdit},
+    theme::palette::{Role, SurfaceId},
     view::{Color, ContentTransition, EditorEvent, Rect, TextStyle, View, ViewKind},
 };
 use island_script::{HostAction, PluginEvent, PluginHost, UnloadResult};
@@ -384,7 +385,14 @@ fn chip_fits_measured_content_and_keeps_its_label_when_the_icon_appears() {
         };
         assert_eq!(&*run.text.content, expected);
         assert_eq!(run.text.transition, Some(ContentTransition::Fade));
-        assert_eq!(run.text.color, Some(Color::SEMANTIC_POSITIVE));
+        assert!(matches!(base.paint, layout::Paint::Surface(c) if c.surface == SurfaceId::Neutral));
+        assert_eq!(
+            run.text.color,
+            Some(Color {
+                surface: SurfaceId::Neutral,
+                ..Color::SEMANTIC_POSITIVE
+            })
+        );
         assert_eq!(compact(None).primitives[1].id, label.id);
         if let [icon] = icons {
             assert_eq!(icon.rect.width, 12.);
@@ -467,6 +475,7 @@ fn alert_view_tables_publish_and_update_in_place_and_replacement_retires_old_han
         old = island.alert {
             id = "shared", duration = 2.5, ttl = 9.25, accent = "#FF9F0A", on_end = ended,
             view = show("first", function()
+                assert(not pcall(function() old:update {ttl = 1, accent = ui.text("bad")} end))
                 assert(not pcall(function() old:update {ttl = 1, view = {expanded = {center = false}}} end))
                 assert(not pcall(function() old:update {view = {compact = {leading = ui.text("only")}}} end))
                 assert(not pcall(function() old:update {ttl = 1, view = {
@@ -763,7 +772,7 @@ fn transient_validates_before_replacement_and_stops_actions_at_end() {
         t = island.transient {
             anchor = once {align_y = 0.75},
             view = once {compact = compact, expanded = {size = "xl", header_height = 0, bottom = ui.pager {label, ui.text("more")}}},
-            accent = "#ff9f0a",
+            accent = ui.color.warning,
             on_expand = function()
                 ready()
                 assert(not pcall(function() t:update {view = {compact = compact}} end))
@@ -798,7 +807,7 @@ fn transient_validates_before_replacement_and_stops_actions_at_end() {
         first.anchor,
         island_core::activity::TransientAnchor::work_area(0.5, 0.75)
     );
-    assert_eq!(first.accent, Some(Color::rgb(0xff9f0a)));
+    assert_eq!(first.accent, Some(Color::semantic(Role::Warning)));
     assert_eq!(first.views.expanded.header_height, Some(0.));
     let expanded = StageEvent::TransientExpanded(first.id.clone());
     assert!(host.route(expanded.clone()));
@@ -1118,6 +1127,50 @@ fn delayed_end_from_a_retired_vm_keeps_the_successors_published_alert() {
 }
 
 #[test]
+fn publication_and_badge_keep_color_references_and_plain_button_callbacks() {
+    let f = Fixture::new();
+    f.plugin("colors", r##"
+        local ui, p = island.ui, require "island.presentation"
+        local C = ui.color
+        assert(p.color.accent .. "80" == "#0A84FF80")
+        local accent = C.adaptive("#12345680")
+        assert(not pcall(island.activity, {accent=ui.text("bad")}))
+        island.activity {accent=accent, view=function()
+            return p.activity {size="m", icon="Info", color=accent, title="状态",
+                trailing=p.badge("Check", p.color.positive),
+                bottom=ui.button(ui.text("操作"), function()
+                    island.alert {accent=C.destructive, view=p.alert {
+                        size="s", icon="Error", color=C.destructive, background=C.divider, title="失败",
+                    }}
+                end, {style="plain"}),
+            }
+        end}
+    "##);
+    let host = f.start();
+    let a = activity(&host);
+    let accent = Color {
+        role: Role::Adaptive,
+        ..Color::rgba(0x12345680)
+    };
+    assert_eq!(a.accent, Some(accent));
+    assert!(
+        matches!(&a.views.expanded.leading.as_ref().unwrap().kind, ViewKind::Symbol(s)
+        if s.color == Some(accent) && s.badge == Some(Color {a: 26, ..accent}))
+    );
+    assert!(
+        matches!(&a.views.expanded.trailing.as_ref().unwrap().kind, ViewKind::Symbol(s)
+        if s.badge == Some(Color::rgba(0x30d15833)))
+    );
+    assert!(host.route(button(Owner::Activity(a.id), &a.views, 0)));
+    let alert = alert(&host);
+    assert_eq!(alert.accent, Some(Color::semantic(Role::Destructive)));
+    assert!(
+        matches!(&alert.views.expanded.leading.unwrap().kind, ViewKind::Symbol(s)
+        if s.badge == Some(Color::semantic(Role::Divider)))
+    );
+}
+
+#[test]
 fn feedback_alert_only_keeps_the_action_for_the_current_result() {
     let f = Fixture::new();
     f.plugin(
@@ -1155,8 +1208,8 @@ fn feedback_alert_only_keeps_the_action_for_the_current_result() {
     assert_eq!(text(&saved.views.expanded.center), "已导出");
     assert!(saved.views.expanded.bottom.is_none());
     for (view, color) in [
-        (&failed.views, Color::SEMANTIC_DESTRUCTIVE),
-        (&saved.views, Color::SEMANTIC_POSITIVE),
+        (&failed.views, Color::semantic(Role::Destructive)),
+        (&saved.views, Color::semantic(Role::Positive)),
     ] {
         let icon = view.expanded.leading.as_ref().unwrap();
         assert!(matches!(&icon.kind, ViewKind::Symbol(s) if s.color == Some(color)));
@@ -2204,6 +2257,93 @@ fn pager_recovers_invalid_pages_and_resolves_the_latest_action_after_reorder() {
 }
 
 #[test]
+fn pager_grid_reflows_one_lua_snapshot_and_recovers_the_original_action() {
+    use island_core::{
+        prefs::PreviewRequest,
+        theme::{ExpandedMetrics, Theme},
+    };
+
+    let f = Fixture::new();
+    f.plugin(
+        "queue",
+        r#"
+        local ui, builds, act, current = island.ui, 0
+        island.preferences {
+            mount=function() error("unexpected mount") end,
+            preview=function() return {view=current} end,
+        }
+        act = island.activity {view=function(s)
+            builds = builds + 1
+            local jobs = {key="jobs", grid={min_w=100, min_h=56, spacing=s.bad and -1 or 8}}
+            for i=1,9 do
+                local function pick()
+                    assert(i == 5)
+                    if builds == 1 then act:set {bad=true} end
+                    assert(builds == 2 and not act.state.bad)
+                    island.activity {id="picked"..i}
+                end
+                jobs[i] = ui.hstack {key="job"..i, ui.button(ui.text(tostring(i)), pick)}
+            end
+            current = {compact={leading=ui.text("打印")}, expanded={
+                size="xl", header_height=0, bottom=ui.pager(jobs),
+            }}
+            return current
+        end}
+        "#,
+    );
+    let host = f.start();
+    let a = activity(&host);
+    let preview = host
+        .router()
+        .request_preview(
+            "queue",
+            PreviewRequest::Activity {
+                channel: a.channel.to_string(),
+            },
+        )
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(preview.views.expanded, a.views.expanded);
+    let mut stage = expanded_stage(HostCommand::Upsert(Box::new(a)), true);
+    let mut now = Duration::ZERO;
+    for _ in 0..4 {
+        stage.handle(Input::Key(NavigationKey::Tab), now);
+    }
+    // 同一份快照中，第五项随正文宽度换页，内部按钮始终按原始相对路径路由。
+    for (width, expected) in [(368., 0..6), (268., 4..8), (368., 0..6)] {
+        let mut theme = Theme::default();
+        theme.layout.xl = ExpandedMetrics {
+            width: Some(width),
+            height: Some(160.),
+            padding_x: Some(24.),
+            padding_y: Some(20.),
+            ..Default::default()
+        };
+        stage.handle(Input::Theme(Some(theme.into())), now);
+        settle_stage(&mut stage, &mut now);
+        let mut visible = Vec::new();
+        stage.draw_commands(|c| {
+            if c.interactive && matches!(c.paint, layout::Paint::Button(_)) {
+                visible.push(c.path.children[0]);
+            }
+        });
+        assert_eq!(visible, expected.collect::<Vec<_>>());
+        let point = stage.focus_ring().unwrap().contour.center;
+        let (_, path) = stage.hit_test(point).unwrap().button.unwrap();
+        assert_eq!(path.children.as_ref(), [4, 0]);
+    }
+    let point = stage.focus_ring().unwrap().contour.center;
+    stage.handle(Input::Down(point, Gesture::Left), now);
+    stage.handle(Input::Up(point), now);
+    let click = stage_event(&mut stage);
+    assert!(host.route(click.clone()));
+    assert!(text(&alert(&host).views.expanded.center).contains("pager grid"));
+    assert!(host.route(click));
+    assert_eq!(activity(&host).id, ActivityId::new("queue", "picked5"));
+}
+
+#[test]
 fn pager_can_reclaim_the_header_and_restore_it_without_losing_the_current_page() {
     let f = Fixture::new();
     f.plugin(
@@ -2374,7 +2514,7 @@ fn timeline_seeks_in_seconds_and_rejects_commits_for_the_previous_target() {
             };
             assert_eq!(&*run.text.content, time);
             assert_eq!(run.text.style, TextStyle::Caption);
-            assert_eq!(run.text.color, Some(Color::TEXT_TERTIARY));
+            assert_eq!(run.text.style.color(run.text.color), Color::TEXT_TERTIARY);
             assert_eq!(run.text.transition, Some(transition));
         }
         l

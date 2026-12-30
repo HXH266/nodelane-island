@@ -1,11 +1,11 @@
 //! 商店只在裁剪区内订阅图片，下载、去重和完成通知交给 GPUI Asset。
 use super::ui::{self, Colors, tile};
 use async_lock::Semaphore;
-use gpui::{App, Asset, Div, Pixels, RenderImage, Window};
+use gpui::{App, Asset, Div, ObjectFit, Pixels, RenderImage, Window, img, prelude::*};
 use gpui_component::ElementExt;
 use island_core::prefs::{
     PluginIcon,
-    store::{Item, StoreImage},
+    store::{Item, Screenshot, StoreImage},
 };
 use island_http::{Cancellation, Network, sha256};
 use std::{
@@ -141,11 +141,12 @@ pub(super) struct StoreImages {
 
 impl StoreImages {
     #[cfg(test)]
-    pub fn screenshot_loaded(&self) -> bool {
-        self.entries
-            .borrow()
-            .iter()
-            .any(|(key, entry)| key.edge.is_none() && matches!(entry.result, Some(Ok(_))))
+    pub fn screenshots_loaded(&self, count: usize) -> bool {
+        let entries = self.entries.borrow();
+        let mut shots = entries.iter().filter(|(key, _)| key.edge.is_none());
+        // 关闭截图时也检查在途订阅，避免把尚未完成的请求算作零张。
+        shots.clone().count() == count
+            && shots.all(|(_, entry)| matches!(entry.result, Some(Ok(_))))
     }
 
     pub fn begin(&mut self, cache: &Arc<PathBuf>, w: &mut Window, cx: &mut App) {
@@ -171,7 +172,30 @@ impl StoreImages {
         }
     }
 
-    pub fn display(
+    pub fn screenshot(&self, c: Colors, shot: Option<&Screenshot>) -> Div {
+        let stage = ui::row()
+            .w_full()
+            .flex_shrink_0()
+            .justify_center()
+            .rounded(ui::radius::ITEM)
+            .overflow_hidden()
+            .border(ui::stroke::LINE)
+            .border_color(c.line)
+            .bg(c.stage);
+        let Some(shot) = shot else {
+            return stage
+                .child(ui::icon("\u{eb9f}").text_color(c.secondary))
+                .child(ui::caption(c, "暂无截图"));
+        };
+        // 卡片与详情共用原图，显示尺寸只影响排版，不拆分下载和纹理。
+        self.display(&shot.image, None, |result| match result {
+            Some(Ok(im)) => stage.child(img(im.clone()).size_full().object_fit(ObjectFit::Contain)),
+            Some(Err(())) => stage.child(ui::caption(c, "截图暂不可用")),
+            None => stage.child(ui::caption(c, "正在加载截图…")),
+        })
+    }
+
+    fn display(
         &self,
         image: &Arc<StoreImage>,
         edge: Option<u32>,

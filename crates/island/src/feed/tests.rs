@@ -1,4 +1,4 @@
-use crate::feed::{Feed, Portal, Sort, normalize, screenshot};
+use crate::feed::{Feed, Portal, Sort, normalize};
 use anyhow::Result;
 use std::{io::Read, net::TcpListener, sync::mpsc, thread, time::Duration};
 #[path = "test_server.rs"]
@@ -109,30 +109,14 @@ fn portal_requires_an_exact_pending_receipt_without_following_redirects() -> Res
 }
 
 #[test]
-fn screenshot_keeps_the_original_link_but_checks_its_origin_and_digest() -> Result<()> {
+fn screenshot_keeps_the_returned_link() -> Result<()> {
     let png = b"\x89PNG\r\n\x1a\n";
     let token = format!("kfr_{}", "a".repeat(40));
-    let links = |base: &str| {
-        let url = format!(
-            "{base}/screenshots/{}.png",
-            island_script::package::sha256(png)
-        );
-        serde_json::json!([{"url": url, "alt": "界面+"}]).to_string()
-    };
-    let (origin, _requests) = server(|base| {
-        vec![
-            reply(201, &links(&base.replace("http:", "HTTP:"))),
-            reply(201, &links("https://example.org")),
-            reply(201, &links(base).replace(".png", "0.png")),
-        ]
-    });
+    let mirror =
+        serde_json::json!([{"url":"http://img.local/asset?v=a%2Bb","alt":"界面+"}]).to_string();
+    let (origin, _requests) = server(|_| vec![reply(201, &mirror)]);
     let portal = Portal::new(&origin)?;
-    assert_eq!(
-        portal.screenshot(&token, png, "界面+")?,
-        links(&origin.replace("http:", "HTTP:"))
-    );
-    assert!(portal.screenshot(&token, png, "界面+").is_err());
-    assert!(portal.screenshot(&token, png, "界面+").is_err());
+    assert_eq!(portal.screenshot(&token, png, "界面+")?, mirror);
     Ok(())
 }
 
@@ -183,14 +167,14 @@ fn root_and_named_feeds_use_the_same_scoped_protocol() -> Result<()> {
         assert_eq!(page.items[1].downloads, None);
         let versions = feed.versions("timer")?;
         assert_eq!(versions.len(), 2);
-        assert_eq!(versions[0].version, "1.0.0");
-        assert_eq!(versions[1].version, "1.2.0");
-        assert!(versions.iter().all(|v| v.published.is_none()));
+        assert_eq!(versions[0].entry.version, "1.0.0");
+        assert_eq!(versions[1].entry.version, "1.2.0");
+        assert!(versions.iter().all(|v| v.entry.published.is_none()));
         assert!(feed.versions("missing")?.is_empty());
         assert_eq!(feed.manifest("timer", "1.2.0")?, b"<package/>");
-        assert_eq!(feed.download("timer", "1.2.0")?, b"PK\0package");
+        assert_eq!(feed.download("timer", &versions[1])?, b"PK\0package");
         assert_eq!(
-            feed.icon_url("timer", "1.2.0")?,
+            feed.icon_url("timer", "1.2.0", None)?,
             format!("{origin}{prefix}/api/packages/timer/1.2.0/icon")
         );
         assert_eq!(
@@ -230,6 +214,44 @@ fn root_and_named_feeds_use_the_same_scoped_protocol() -> Result<()> {
                 assert_eq!(data, b"PK\0\xff");
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn separate_package_base_and_version_links_are_anonymous() -> Result<()> {
+    let (cdn, files) = server(|_| vec![reply(200, "file"); 4]);
+    let (base, requests) = server(|base| {
+        let registration = serde_json::json!({"items":[{"items":[
+            {"catalogEntry":{"version":"1.0.0","listed":true,"packageContent":format!("{base}/v3/flatcontainer/a/1.0.0/a.1.0.0.nupkg")}},
+            {"packageContent":format!("{cdn}/objects/abc"),"catalogEntry":{"version":"2.0.0","listed":true}},
+            {"packageContent":format!("{base}/v3/flatcontainer/a/3.0.0/a.3.0.0.nupkg"),
+             "catalogEntry":{"version":"3.0.0","listed":true,"packageContent":format!("{cdn}/objects/inner?sig=a%2Bb&v=3")}}
+        ]}]});
+        let index = index(base).replace(
+            &format!("{base}/v3/flatcontainer/"),
+            &format!("{cdn}/files/?sig=a%2Bb"),
+        );
+        vec![reply(200, &index), reply(200, &registration.to_string())]
+    });
+    let feed = Feed::connect(&base)?;
+    let releases = feed.versions("a")?;
+    assert_eq!(feed.manifest("a", "1.0.0")?, b"file");
+    assert_eq!(releases.len(), 3);
+    for release in &releases {
+        assert_eq!(feed.download("a", release)?, b"file");
+    }
+    assert_eq!(requests.try_iter().count(), 2);
+    for path in [
+        "/files/a/1.0.0/a.nuspec?sig=a%2Bb",
+        "/files/a/1.0.0/a.1.0.0.nupkg?sig=a%2Bb",
+        "/objects/abc",
+        "/objects/inner?sig=a%2Bb&v=3",
+    ] {
+        let (headers, _) = files.try_recv()?;
+        assert!(headers.starts_with(&format!("GET {path} ")));
+        let headers = headers.to_ascii_lowercase();
+        assert!(!headers.contains("authorization:") && !headers.contains("x-nuget-apikey:"));
     }
     Ok(())
 }
@@ -342,11 +364,12 @@ fn rejects_oversized_truncated_and_redirected_responses() -> Result<()> {
         });
     let feed = Feed::connect(&origin)?;
     assert!(feed.search("island", 0, 0, Sort::Relevance).is_err());
-    assert!(feed.download("timer", "1.0.0").is_err());
+    let release = serde_json::from_str(r#"{"catalogEntry":{"version":"1.0.0","listed":true}}"#)?;
+    assert!(feed.download("timer", &release).is_err());
     assert!(feed.manifest("timer", "1.0.0").is_err());
-    assert!(feed.download("timer", "1.0.0").is_err());
-    assert!(feed.download("timer", "1.0.0").is_err());
-    assert_eq!(feed.download("timer", "1.0.0")?, b"ok");
+    assert!(feed.download("timer", &release).is_err());
+    assert!(feed.download("timer", &release).is_err());
+    assert_eq!(feed.download("timer", &release)?, b"ok");
     Ok(())
 }
 
@@ -398,26 +421,5 @@ fn loopback_and_publishing_ignore_environment_proxies() -> Result<()> {
         String::from_utf8_lossy(&child.stdout)
     );
     assert!(requests.try_recv().is_err());
-    Ok(())
-}
-
-#[test]
-fn screenshot_never_connects_to_loopback() -> Result<()> {
-    let trap = TcpListener::bind("127.0.0.1:0")?;
-    let port = trap.local_addr()?.port();
-    for host in [
-        "http://127.0.0.1",
-        "https://127.1",
-        "https://localhost",
-        "https://[::ffff:127.0.0.1]",
-        "https://user:pass@127.0.0.1",
-    ] {
-        assert!(screenshot(&format!("{host}:{port}/image.png")).is_err());
-    }
-    trap.set_nonblocking(true)?;
-    assert_eq!(
-        trap.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
     Ok(())
 }

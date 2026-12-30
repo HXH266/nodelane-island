@@ -145,8 +145,7 @@ impl<M: TextMeasurer> Stage<M> {
             // 自由停放优先向下；放不下整列时选余量较大的一侧，避免列表越界。
             let up = match edge {
                 None => below < row_step * count as f32 && above > below,
-                Some(_) if parent == Anchor::Dock => self.dock_position.bottom(),
-                _ => edge == Some(DockEdge::Bottom),
+                Some(edge) => edge == DockEdge::Bottom,
             };
             (up, if up { above } else { below })
         };

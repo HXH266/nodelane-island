@@ -1,20 +1,27 @@
 # 主题的桌面取样
 
-在[主题](theme.md)中显式设置 `backdrop = true`，HLSL 即可取样当前簇背后的桌面。默认关闭。下面的玻璃材质用低亮度底色保证白色正文的对比度；桌面不可用时保留底色和内置阴影。
+在[主题](theme.md)中显式设置 `backdrop = true`，HLSL 即可取样当前簇背后的桌面。默认关闭。下例要求 `@min_host 0.4.15`。玻璃以色板的 `s.base` 为底，弱化插件背景；高对比度或降低透明度时只保留实色和投影。
 
 ```lua
 assert(island.theme.apply {
+    appearance = "dark",
+    palette = { dark = { surface = { fill = "#101A29", on_fill = "#FFFFFF" } } },
     backdrop = true,
     material = [[
         float4 material(IslandSurface s) {
+            float alpha = s.mask + (1.0 - s.mask) * s.shadow;
+            if (theme_high_contrast || theme_reduce_transparency)
+                return float4(s.base.rgb * s.mask, alpha);
             float4 desktop = desktop_blur(s.position, 5.0);
-            float3 tint = float3(0.06, 0.10, 0.16);
-            float3 glass = tint * (1.0 - 0.3 * desktop.a) + 0.3 * desktop.rgb;
-            return float4(glass * s.mask, s.mask + (1.0 - s.mask) * s.shadow);
+            float3 glass = s.base.rgb * (1.0 - 0.2 * desktop.a) + 0.2 * desktop.rgb;
+            float4 decor = 0.1 * s.background;
+            return decor + float4(glass * s.mask, alpha) * (1.0 - decor.a);
         }
     ]],
 })
 ```
+
+`s.background` 是已预乘的插件装饰，缩淡时四个分量一起乘。声明 `palette` 后宿主把这层交给材质合成一次。桌面取样失败时 `desktop` 为透明黑，公式仍保留色板底色。
 
 ## 坐标和刷新
 
@@ -28,4 +35,4 @@ assert(island.theme.apply {
 
 为避免反复采到 Island 自身，宿主在启用期间将绘制窗、输入窗和临时岛一起排除在系统捕获之外。**使用系统捕获接口的截图、录屏和屏幕共享工具也可能看不到 Island。** 撤销主题或关闭 `backdrop` 后恢复用户当前的截图隐藏偏好。
 
-无可用帧时 `theme_desktop` 取样返回透明黑。常见情况包括窗口无法排除、显示器属于其他显卡、屏幕旋转、会话切换、系统限制桌面复制，以及预览和诊断回读。受保护的窗口内容可能由 Windows 遮黑。请为这些情况设计可独立阅读的底色。
+无可用帧时 `theme_desktop` 取样返回透明黑。使用 `palette` 时，系统开启高对比度或关闭透明效果会停止桌面取样，材质仍可绘制。其他常见情况包括窗口无法排除、显示器属于其他显卡、屏幕旋转、会话切换、系统限制桌面复制，以及预览和诊断回读。受保护的窗口内容可能由 Windows 遮黑。请为这些情况设计可独立阅读的底色。

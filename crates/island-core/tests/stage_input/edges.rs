@@ -137,6 +137,93 @@ fn dismissing_a_side_readout_does_not_cancel_a_pending_command() {
 }
 
 #[test]
+fn side_readouts_keep_compact_shapes_until_expansion_and_through_retirement() {
+    use island_core::{geometry::Polygon, theme::Theme};
+
+    // 上下相反的凹口；探针远离液桥，且都在回退圆角框内。
+    let notch = |edge: f32| {
+        Polygon::new(vec![
+            Point::new(0., edge),
+            Point::new(0.5, if edge == 0. { 0.35 } else { 0.65 }),
+            Point::new(1., edge),
+            Point::new(1., 1. - edge),
+            Point::new(0., 1. - edge),
+        ])
+        .unwrap()
+    };
+    let check = |h: &mut Host, shape: &Polygon, edge: f32| {
+        let b = h.blob(&CARD);
+        assert_eq!(b.shape.as_ref(), Some(shape));
+        let r = b.contour.rect();
+        let at = |v| Point::new(r.midpoint().x, r.y + v * r.height);
+        let cut = at(0.2 + 0.6 * edge);
+        let keep = at(0.8 - 0.6 * edge);
+        for (p, inside) in [(cut, false), (keep, true)] {
+            near(b.sdf(p), shape.sdf(b.contour, p));
+            assert_eq!(h.stage.frame().hit(p).map(|b| b.id), inside.then_some(CARD));
+            assert_eq!(h.stage.hit_test(p).map(|v| v.blob), inside.then_some(CARD));
+        }
+        h.stage.set_theme_shader_active(false);
+        assert_eq!(h.stage.hit_test(cut).unwrap().blob, CARD);
+        h.stage.set_theme_shader_active(true);
+        assert!(h.stage.hit_test(cut).is_none());
+        keep
+    };
+    let retire = |h: &mut Host, shape: &Polygon| {
+        assert!(h.stage.theme_motion(CARD).retiring);
+        h.stage.set_theme_shader_active(false);
+        h.tick();
+        assert!(h.blob(&CARD).shape.is_none());
+        h.stage.set_theme_shader_active(true);
+        for _ in 0..180 {
+            if let Some(b) = h.stage.frame().blobs.iter().find(|b| b.id == CARD) {
+                assert_eq!(b.shape.as_ref(), Some(shape));
+                assert!(!b.interactive);
+            }
+            h.tick();
+        }
+        assert!(h.stage.frame().blobs.iter().all(|b| b.id != CARD));
+    };
+    for pos in [DockPosition::LeftCenter, DockPosition::RightCenter] {
+        for reduced in [false, true] {
+            for edge in [0., 1.] {
+                let mut h = Host::new(reduced);
+                h.input(Input::DockPosition(pos));
+                h.input(with_peek(PluginPolicy::default()));
+                let compact = notch(edge);
+                let expanded = notch(1. - edge);
+                let theme = Theme {
+                    shape: Some(compact.clone()),
+                    expanded_shape: Some(expanded.clone()),
+                    ..Default::default()
+                };
+                h.input(Input::Theme(Some(theme.into())));
+                h.upsert(snapshot("minimal", 1));
+                h.ticks(180);
+                h.input(alert("peek", "brief"));
+                h.ticks(180);
+                assert_eq!(h.blob(&CARD).owner, Some(Owner::Alert(id("peek"))));
+                let keep = check(&mut h, &compact, edge);
+                h.click(keep);
+                retire(&mut h, &compact);
+
+                h.input(Input::Move(h.segment_center("minimal")));
+                h.ticks(180);
+                let item = id("minimal");
+                assert_eq!(h.stage.presentation(&item), Some(Presentation::Compact));
+                let keep = check(&mut h, &compact, edge);
+                h.click(keep);
+                h.ticks(180);
+                assert_eq!(h.stage.presentation(&item), Some(Presentation::Expanded));
+                check(&mut h, &expanded, 1. - edge);
+                h.input(Input::OutsideDown);
+                retire(&mut h, &expanded);
+            }
+        }
+    }
+}
+
+#[test]
 fn side_fallback_readout_and_expansion_keep_the_other_slots_still() {
     for (pos, reduced) in [
         (DockPosition::LeftCenter, false),
@@ -221,7 +308,15 @@ fn dock_whole_drag_saves_on_release_only_and_cancel_restores_idle() {
     h.ticks(180);
     let start = h.center(Anchor::Dock);
     let right = Point::new(work.right() - 8., work.y + work.height * 0.35);
-    h.input(Input::Down(start, Gesture::Right));
+    let grab = |p: Point| Point::new(p.x + 4., p.y - 8.);
+    let down = grab(start);
+    h.input(Input::Down(down, Gesture::Right));
+    // 首次自由预览和最后贴底的轮廓重合，不能停在中途的 150 DIP 处。
+    for dy in [28., 150., 8.] {
+        h.input(Input::Move(Point::new(down.x, work.bottom() - dy)));
+    }
+    h.ticks(90);
+    near(h.center(Anchor::Dock).y, work.bottom() - 20.);
     h.input(Input::Move(right));
     h.ticks(180);
     assert!(h.stage.capturing() && h.stage.needs_escape());
@@ -231,22 +326,23 @@ fn dock_whole_drag_saves_on_release_only_and_cancel_restores_idle() {
     h.ticks(180);
     assert!(!h.stage.capturing());
     near(h.center(Anchor::Dock).distance(start), 0.);
-    for (gesture, p, edge, offset) in [
-        (Gesture::Right, right, DockEdge::Right, 3500),
-        (
-            Gesture::AltLeft,
-            Point::new(start.x, work.bottom() - 180.),
-            DockEdge::Bottom,
-            5000,
-        ),
-    ] {
-        h.input(Input::Down(h.center(Anchor::Dock), gesture));
-        h.input(Input::Up(p));
-        h.ticks(180);
-        assert!(!h.stage.menu_open());
-        assert_eq!(dock_drop(&mut h), DockPosition::Custom { edge, offset });
-        assert_eq!(h.detached().count(), 0);
-    }
+    h.input(Input::Down(start, Gesture::Right));
+    h.input(Input::Up(right));
+    h.ticks(180);
+    let (edge, offset) = (DockEdge::Right, 3500);
+    assert_eq!(dock_drop(&mut h), DockPosition::Custom { edge, offset });
+    // 从竖排偏心抓取，首帧前松手也应按横排胶囊的实际中心停放。
+    let target = Point::new(start.x, work.bottom() - 180.);
+    h.input(Input::Down(grab(h.center(Anchor::Dock)), Gesture::AltLeft));
+    h.input(Input::Up(grab(target)));
+    h.ticks(180);
+    assert_eq!(dock_drop(&mut h), DockPosition::Free { x: 5000, y: 8200 });
+    assert_eq!(h.center(Anchor::Dock), target);
+    assert!(!h.stage.menu_open());
+    assert_eq!(h.detached().count(), 0);
+    h.input(Input::Hidden(true));
+    h.ticks(8);
+    assert_eq!(h.center(Anchor::Dock), target);
 }
 
 // 落点在任务栏内、胶囊吸附框外，用来区分同侧排队和主动合体。
@@ -311,15 +407,10 @@ fn taskbar_preview_commit_cancellation_and_drag_out_are_distinct() {
     near(h.blob(&DOCK).contour.rect().right(), 1322.);
     assert!(h.stage.drain_events().next().is_none());
     h.input(Input::Down(h.center(Anchor::Dock), Gesture::Right));
-    h.input(Input::Up(Point::new(640., 990.)));
+    // 指针距左边 30 DIP，未吸附；保存 Idle 留出边距后的中心（56 / 1920）。
+    h.input(Input::Up(Point::new(viewport().work.x + 30., 990.)));
     assert!(h.blob(&DOCK).contour.rect().bottom() < viewport().work.bottom());
-    assert_eq!(
-        dock_drop(&mut h),
-        DockPosition::Custom {
-            edge: DockEdge::Bottom,
-            offset: 5000
-        }
-    );
+    assert_eq!(dock_drop(&mut h), DockPosition::Free { x: 292, y: 9580 });
     assert!(h.stage.taskbar_slot().is_none());
 }
 
@@ -548,7 +639,7 @@ fn taskbar_folds_then_retreats_and_recovers_on_the_same_side() {
 }
 
 #[test]
-fn maximized_windows_fold_the_dock_only_outside_the_taskbar() {
+fn maximized_windows_fold_only_an_edge_docked_capsule_in_the_work_area() {
     let mut h = Host::new(false);
     h.stage.set_taskbars(taskbar(184.));
     h.input(Input::DockPosition(DockPosition::TaskbarLeft));
@@ -611,6 +702,14 @@ fn maximized_windows_fold_the_dock_only_outside_the_taskbar() {
     assert_eq!(h.stage.next_deadline(), None);
     h.input(Input::HidePolicy(policy, None));
     h.input(Input::AutoHideDock(true));
+    h.input(Input::DockPosition(DockPosition::Free { x: 3500, y: 6200 }));
+    h.input(Input::Foreground(Foreground::Normal));
+    h.input(Input::Foreground(Foreground::Maximized));
+    assert_eq!(h.stage.next_deadline(), None);
+    h.ticks(600);
+    near(h.blob(&DOCK).contour.rect().height, compact.height);
+    assert_eq!(h.stage.next_deadline(), None);
+    h.input(Input::DockPosition(DockPosition::TaskbarRight));
     h.ticks(600);
     near(h.blob(&DOCK).contour.rect().height, 8.);
     h.input(Input::AutoHideDock(false));
@@ -1137,14 +1236,15 @@ fn taskbar_accepts_return_by_pointer_and_attaches_expansion_inside_work_area() {
 }
 
 #[test]
-fn releasing_near_a_corner_keeps_only_the_eight_dip_switch_margin() {
+fn dock_release_keeps_the_preview_edge_until_the_pointer_enters_a_nearer_edge() {
+    use DockEdge::{Left, Top};
     let work = viewport().work;
-    for (x, expected) in [(34., DockEdge::Left), (39., DockEdge::Top)] {
+    for (x, y, expected) in [(32., 24., Left), (39., 26., Left), (33., 24., Top)] {
         let mut h = Host::new(true);
         h.input(Input::DockPosition(DockPosition::LeftCenter));
         h.ticks(180);
         h.input(Input::Down(h.center(Anchor::Dock), Gesture::Right));
-        h.input(Input::Up(Point::new(work.x + x, work.y + 26.)));
+        h.input(Input::Up(Point::new(work.x + x, work.y + y)));
         assert!(matches!(dock_drop(&mut h), DockPosition::Custom { edge, .. } if edge == expected));
     }
 }
@@ -1213,20 +1313,34 @@ fn dock_drag_uses_pointer_screen_for_snap_and_keeps_monitor_policy() {
     let point = Point::new(b.work.x + 3., b.work.y + b.work.height * 0.35);
     h.input(Input::Down(h.center(Anchor::Dock), Gesture::Right));
     h.input(Input::Move(point));
-    assert!(
-        b.work
-            .contains(h.center(Anchor::Dock).x, h.center(Anchor::Dock).y)
-    );
+    let preview = h.center(Anchor::Dock);
+    assert!(b.work.contains(preview.x, preview.y));
     h.input(Input::Up(point));
     near(h.center(Anchor::Dock).x, a.work.x + 20.);
     near(h.center(Anchor::Dock).y, a.work.y + a.work.height * 0.35);
-    assert_eq!(
-        dock_drop(&mut h),
-        DockPosition::Custom {
-            edge: DockEdge::Left,
-            offset: 3500
-        }
-    );
+    let (edge, offset) = (DockEdge::Left, 3500);
+    assert_eq!(dock_drop(&mut h), DockPosition::Custom { edge, offset });
+    h.upsert(snapshot("main", 1));
+    h.ticks(180);
+    let free = Placement::clamped(0.25, 0.5);
+    let point = b.restore(free);
+    h.input(Input::Down(h.center(Anchor::Dock), Gesture::Right));
+    h.input(Input::Move(a.work.midpoint()));
+    // 小屏上横幅会临时下移锚点，松手只能记住用户拖到的位置。
+    let mut banner = AlertSnapshot::new(id("banner"), snapshot("main", 1).views);
+    banner.views.expanded.size = island_core::activity::ExpandedSize::L;
+    h.input(Input::Command(HostCommand::Alert(Box::new(banner))));
+    h.input(Input::Move(b.work.midpoint()));
+    h.input(Input::Move(point));
+    h.ticks(90);
+    assert!(h.blob(&DOCK).contour.rect().y > h.blob(&CARD).contour.rect().bottom());
+    h.input(Input::Up(point));
+    assert_eq!(dock_drop(&mut h), DockPosition::Free { x: 2500, y: 5000 });
+    assert_eq!(h.center(Anchor::Dock), a.restore(free));
+    h.input(Input::Command(HostCommand::Dismiss(id("banner"))));
+    h.stage.set_desktop(b, [(1, a), (2, b)], h.now);
+    h.ticks(180);
+    assert_eq!(h.center(Anchor::Dock), point);
 }
 
 #[test]

@@ -10,6 +10,159 @@ fn restored_pair(parked: Point, moving: Point) -> Host {
     h
 }
 
+fn lines(h: &Host) -> String {
+    let collect = |text: &mut String, c: island_core::DrawCommand<'_>| {
+        if let Paint::Text(run) = c.paint {
+            assert_eq!(c.opacity, 1.);
+            text.push_str(&run.text.content);
+        }
+    };
+    let (mut global, mut text) = (String::new(), String::new());
+    h.stage.draw_commands(|c| collect(&mut global, c));
+    for cluster in &h.stage.frame().clusters {
+        h.stage.draw_cluster(cluster, |c| collect(&mut text, c));
+    }
+    assert_eq!(global, text);
+    text
+}
+
+#[test]
+fn connected_drag_and_merge_yield_only_the_resident_lines_they_cross() {
+    use island_core::theme::Theme;
+
+    // 等宽测量下标题为 37.5 DIP，64 DIP 的固定框右侧仍有留白。
+    for reduced in [false, true] {
+        for narrow in [false, true] {
+            let mut h = Host::new(reduced);
+            if narrow {
+                let mut theme = Theme::default();
+                let c = &mut theme.layout.capsule;
+                c.compact_min_width = 80.;
+                c.compact_gap = 6.;
+                c.compact_padding_x = Some(6.);
+                h.input(Input::Theme(Some(theme.into())));
+            }
+            h.input(restore(id("a"), Placement::clamped(0.5, 0.65)));
+            for (key, title, value) in [("a", "AAA", "1"), ("b", "BBB", "2")] {
+                let mut a = snapshot(key, 1);
+                a.views.compact_leading =
+                    Some(View::text(title, TextStyle::Label).frame(Some(64.), None));
+                a.views.compact_trailing =
+                    Some(View::text(value, TextStyle::Metric).frame(Some(28.), None));
+                h.upsert(a);
+            }
+            h.ticks(240);
+            let moving = h.anchor("a");
+            let start = h.center(moving);
+            let r = dock_rect(&h);
+            assert_eq!(r.width, if narrow { 110. } else { 168. });
+            let at = Point::new(r.x + r.width * 0.75, r.midpoint().y);
+            h.begin_drag(moving, at);
+            h.ticks(180);
+            assert!(h.stage.capturing());
+            assert_eq!(h.stage.hit_test(at).unwrap().blob, BlobId::Anchor(moving));
+            assert_eq!(
+                coupling(&h, &DOCK, &BlobId::Anchor(moving)),
+                (!reduced).then_some(0.)
+            );
+            let held = if narrow { "2AAA1" } else { "BBB2AAA1" };
+            assert_eq!(lines(&h), held);
+            assert_eq!(h.ticks(60), 0);
+            assert_eq!(lines(&h), held);
+
+            // 只沿短轴错开，仍在拉伸液桥内。降动效下目标另有缓存，也应立即恢复。
+            let revision = h.blob(&DOCK).content_revision;
+            h.input(Input::Move(Point::new(at.x, at.y + 39.)));
+            while h.center(moving).y - at.y < 17. {
+                assert!(h.tick());
+            }
+            assert_eq!(lines(&h), "BBB2AAA1");
+            h.ticks(180);
+            assert_eq!(h.blob(&DOCK).content_revision != revision, narrow);
+            assert_eq!(
+                coupling(&h, &DOCK, &BlobId::Anchor(moving)).is_some(),
+                !reduced
+            );
+            h.input(Input::Move(start));
+            h.ticks(180);
+            assert_eq!(lines(&h), "BBB2AAA1");
+            assert_eq!(coupling(&h, &DOCK, &BlobId::Anchor(moving)), None);
+            h.input(Input::Move(at));
+            h.ticks(180);
+            h.input(Input::Up(at));
+            assert!(!h.stage.capturing());
+            assert_eq!(h.stage.hit_test(at).unwrap().blob, DOCK);
+            assert_eq!(lines(&h), held);
+            let mut crossed = false;
+            for _ in 0..180 {
+                if h.detached().next().is_none() {
+                    break;
+                }
+                let text = lines(&h);
+                assert!(text.ends_with("AAA1"));
+                crossed |= text == "BBBAAA1";
+                assert!(h.tick());
+            }
+            assert!(crossed);
+            assert_eq!(h.detached().count(), 0);
+            h.ticks(180);
+            assert_eq!(lines(&h), "BBB2AAA1");
+            assert_eq!(
+                owners(&h, Anchor::Dock),
+                ["b", "a"].map(|s| Owner::Activity(id(s)))
+            );
+            assert_eq!(h.ticks(60), 0);
+        }
+    }
+}
+
+#[test]
+fn detached_merge_preserves_the_moving_stack_and_target_controls() {
+    let at = Point::new(700., 400.);
+    let mut h = restored_pair(at, Point::new(900., 650.));
+    let text = |s| View::text(s, TextStyle::Label);
+    let mut dial = View::ring(0.5, None);
+    let island_core::view::ViewKind::Ring(r) = &mut dial.kind else {
+        unreachable!()
+    };
+    r.center = Some(Box::new(text("D")));
+    for (name, children) in [
+        ("parked", vec![text("B"), View::button(text("C")), dial]),
+        ("moving", vec![text("A"), text("X")]),
+    ] {
+        let mut a = snapshot(name, 1);
+        a.views.compact_leading = Some(View::zstack(Align::Center, children));
+        h.upsert(a);
+    }
+    h.ticks(180);
+    h.begin_drag(h.anchor("moving"), at);
+    h.ticks(180);
+    assert_eq!(lines(&h), "CDAX");
+    h.input(Input::CancelInteraction);
+    assert_eq!(lines(&h), "BCDAX");
+    assert!(!h.stage.capturing());
+}
+
+#[test]
+fn restoring_a_placement_from_the_dock_does_not_hide_its_text() {
+    let mut h = Host::new(true);
+    h.upsert(snapshot("resident", 2));
+    h.ticks(180);
+    h.input(restore(id("moving"), Placement::clamped(0.5, 0.25)));
+    h.upsert(snapshot("moving", 1));
+    h.tick();
+    // 恢复和起拖都从 Dock 连桥起步，只有起拖要避让。
+    let mut rows = Vec::new();
+    h.stage.draw_commands(|c| {
+        if matches!(c.paint, Paint::Text(_)) {
+            rows.push(c.rect);
+        }
+    });
+    assert_eq!(rows.len(), 2);
+    let r = rows[0].intersection(rows[1]);
+    assert!(r.width > 0. && r.height > 0.);
+}
+
 #[test]
 fn dragging_a_merging_group_across_screens_keeps_both_members_visible() {
     let (a, b) = (viewport(), small_monitor());
@@ -127,6 +280,9 @@ fn release_with_velocity_passes_a_parked_blob_without_forming_a_new_bridge() {
     for _ in 0..180 {
         h.tick();
         nearest = nearest.min(gap(&h));
+        if gap(&h) <= 6.5 {
+            assert_eq!(lines(&h), "compactcompact");
+        }
         assert!(
             coupling(&h, &a, &b).is_none(),
             "independent parking formed a bridge at gap {}",

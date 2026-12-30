@@ -18,12 +18,13 @@ use gpui_component::{
 use island_core::{
     activity::ChannelId,
     prefs::{
-        store::Action,
+        store::{Action, Catalog},
         window::{AppUpdate, Open},
     },
 };
 use std::{
     collections::{HashSet, VecDeque},
+    rc::Weak,
     sync::Arc,
 };
 
@@ -58,6 +59,7 @@ pub(super) struct Panel {
     pub detail: Option<Detail>,
     pub plugin_focus: Option<(Arc<str>, FocusHandle)>,
     pub leaving: Option<Leave>,
+    pub confirming_leave: Weak<Leave>,
     pub cancel_sent: Option<(u64, u64)>,
     pub received: u64,
     pub channel_target: Option<ChannelId>,
@@ -81,7 +83,8 @@ pub(super) struct Panel {
     pub submitted: HashSet<u64>,
     tracking_channels: bool,
     pub error: Option<Arc<str>>,
-    pub install_errors: VecDeque<String>,
+    // 换批时宿主会释放上一批本地结果，未关闭的提示须保留原票据和原因。
+    pub install_errors: VecDeque<(String, SharedString)>,
     pub store_request: Option<(u64, Action)>,
     install_requests: Vec<Action>,
     check_request: Option<u64>,
@@ -93,6 +96,11 @@ pub(super) struct Panel {
     message: Option<(String, Task<()>)>,
     #[cfg(test)]
     pub sample: Option<super::tests::Sample>,
+}
+
+fn has_card(catalog: &Catalog, ticket: &str) -> bool {
+    let mut cards = catalog.items.iter().chain(&catalog.updates);
+    cards.any(|item| item.ticket == ticket)
 }
 
 impl Panel {
@@ -118,11 +126,12 @@ impl Panel {
         })
         .detach();
         focus.focus(window, cx);
-        // 慢源可能在返回前后移除原按钮。焦点路径消失后，仅接管仍指向它的焦点。
+        // 录制行或返回的插件卡片可能被撤下。只接回仍指向旧控件的焦点，保留用户的新选择。
         cx.on_focus_lost(window, |p, w, cx| {
-            if p.plugin_focus
-                .as_ref()
-                .is_some_and(|(_, f)| f.is_focused(w))
+            if p.shortcuts.focus.is_focused(w)
+                || p.plugin_focus
+                    .as_ref()
+                    .is_some_and(|(_, f)| f.is_focused(w))
             {
                 p.focus.focus(w, cx);
             }
@@ -159,6 +168,7 @@ impl Panel {
             detail: None,
             plugin_focus: None,
             leaving: None,
+            confirming_leave: Weak::new(),
             cancel_sent: None,
             received: 0,
             channel_target: None,
@@ -260,16 +270,23 @@ impl Panel {
         };
         let request = match &command {
             Command::Store(action) if !action.quiet() => {
-                // 已运行的宿主可能还在检查更新；接受外部导入，先显示读取状态。
                 let blocked = match action {
                     Action::Discover(..) | Action::More => self.search_busy(),
+                    // 启动检查期间仍可接受外部导入，先显示读取状态。
                     Action::Import(_) => self.store_request.is_some(),
+                    Action::ShowScreenshots(_)
+                    | Action::AutoUpdate(_)
+                    | Action::PluginAutoUpdate(..) => self.store_toggle_locked(),
                     _ => self.store_busy(),
                 };
                 if blocked {
                     return None;
                 }
-                Some(action.clone())
+                Some(match action {
+                    // 路径随原命令发出，窗口只跟踪读取状态。
+                    Action::Import(_) => Action::Import(Vec::new()),
+                    _ => action.clone(),
+                })
             }
             _ => None,
         };
@@ -293,9 +310,12 @@ impl Panel {
             cx.notify();
         }
         if let Some(action) = request {
-            if !action.install_tickets().is_empty() {
-                // 全局提示只跟随本次安装；其他票据的错误仍由各自的卡片展示。
-                self.install_errors.clear();
+            let tickets = action.install_tickets();
+            if !tickets.is_empty() {
+                // 重试覆盖旧回执，有卡片的错误就地展示，其余提示仍须逐条关闭。
+                self.install_errors.retain(|(ticket, _)| {
+                    !tickets.contains(ticket) && !has_card(&self.snapshot.store, ticket)
+                });
             }
             self.message = None;
             if matches!(action, Action::Refresh | Action::RefreshAll) {
@@ -310,6 +330,11 @@ impl Panel {
 
     pub fn store_busy(&self) -> bool {
         self.search_busy() || self.check_request.is_some() || self.snapshot.store.checking
+    }
+
+    pub fn store_toggle_locked(&self) -> bool {
+        // 后台检查和下载不阻塞偏好写入；回执前不能覆盖在途的商店请求。
+        self.snapshot.config_error.is_some() || self.store_request.is_some()
     }
 
     pub fn installing_selected(&self) -> bool {
@@ -354,25 +379,26 @@ impl Panel {
     }
 
     pub fn pick(&mut self, kind: Pick, w: &Window, cx: &mut Context<Self>) {
-        if self.picking || matches!(kind, Pick::Package) && self.store_busy() {
+        if self.picking {
             return;
         }
         self.picking = true;
         cx.notify();
         cx.spawn_in(w, async move |weak, cx| {
-            let result = pick_file(kind.clone()).await;
+            let result = pick_files(kind.clone()).await;
             let _ = weak.update_in(cx, |p, w, cx| {
                 p.picking = false;
-                match (kind, result) {
-                    (Pick::Sound(id), Ok(Some(path))) if p.snapshot.config_error.is_none() => {
-                        p.send(Command::ImportSound(id, path), cx)
+                cx.notify();
+                let paths = result.unwrap_or_else(|error| {
+                    p.error = Some(error.into());
+                    Vec::new()
+                });
+                match (kind, paths.as_slice()) {
+                    (Pick::Package, [_, ..]) => p.refresh(Some(Target::Import(paths)), w, cx),
+                    (Pick::Sound(id), [path]) if p.snapshot.config_error.is_none() => {
+                        p.send(Command::ImportSound(id, path.clone()), cx)
                     }
-                    (Pick::Package, Ok(Some(path)))
-                        if p.page == Page::Plugins && p.detail.is_none() =>
-                    {
-                        p.open_package(path, w, cx)
-                    }
-                    (Pick::Application(mode), Ok(Some(path)))
+                    (Pick::Application(mode), [path])
                         if p.page == Page::Environment && p.snapshot.config_error.is_none() =>
                     {
                         // 白名单跨安装目录生效，偏好进程只向宿主传文件名。
@@ -381,13 +407,35 @@ impl Panel {
                             None => p.error = Some("无法读取应用文件名".into()),
                         }
                     }
-                    (_, Err(error)) => p.error = Some(error.into()),
                     _ => {}
                 }
-                cx.notify();
             });
         })
         .detach();
+    }
+
+    // Windows 只在进入时给路径，交给 GPUI 持有并在取消时释放。
+    fn package_drop(cx: &Context<Self>) -> impl IntoElement {
+        let mut drop = Interactivity::new();
+        drop.on_drop(cx.listener(|p, files: &ExternalPaths, w, cx| {
+            if let Some(target) = crate::native::dropped_packages(files.paths()) {
+                p.refresh(Some(target), w, cx);
+            }
+        }));
+        canvas(
+            |bounds, w, _| w.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hit, w, cx| {
+                // Tab 或浮层会抑制悬停。只为本次松手恢复命中，on_drop 仍按类型分发。
+                drop.on_mouse_up_out(MouseButton::Left, move |_, w, cx| {
+                    if cx.has_active_drag() {
+                        w.capture_pointer(hit.id);
+                    }
+                });
+                drop.paint(None, None, bounds, Some(&hit), w, cx, |_, _, _| {});
+            },
+        )
+        .absolute()
+        .inset_0()
     }
 
     pub fn action(
@@ -477,42 +525,17 @@ impl Panel {
                 .store_request
                 .take_if(|(id, _)| serial >= *id && !next.store.busy);
             let accepted = next.store.error.is_none();
-            if (delivered.is_some() || checked.is_some())
-                && !matches!(self.page, Page::Plugins | Page::Store)
-                && let Some(e) = &next.store.error
-            {
-                self.error = Some(e.as_str().into());
-            }
-            let replaced = self
-                .snapshot
-                .session
-                .as_ref()
-                .is_some_and(|old| next.session.as_ref().is_none_or(|new| old.id != new.id));
-            // 同一轮唤醒也可能同时带来输入拒绝和新的外部直达，先处理失败。
-            if (self.leaving.is_some() || (self.detail.is_some() && self.target.is_some()))
-                && (failure.is_some()
-                    || replaced
-                    || next
-                        .session
-                        .as_ref()
-                        .and_then(|s| s.error.as_ref())
-                        .is_some_and(|e| {
-                            self.snapshot
-                                .session
-                                .as_ref()
-                                .and_then(|s| s.error.as_ref())
-                                .is_none_or(|old| !Arc::ptr_eq(old, e))
-                        }))
-            {
-                if replaced
-                    && failure.is_none()
-                    && next.session.as_ref().is_none_or(|s| s.error.is_none())
-                {
-                    self.error = Some("插件会话已更改，请确认设置后重试。".into());
-                }
-                self.leaving = None;
-                self.target = None;
-            }
+            let store_finished = delivered.is_some() || checked.is_some();
+            let old = self.snapshot.session.as_ref();
+            let session = next.session.as_ref();
+            let replaced = old.is_some_and(|s| session.is_none_or(|new| s.id != new.id));
+            let session_error = session.and_then(|s| s.error.as_ref());
+            let silent_replacement = replaced && failure.is_none() && session_error.is_none();
+            let rejected = failure.is_some()
+                || session_error.is_some_and(|error| {
+                    old.and_then(|s| s.error.as_ref())
+                        .is_none_or(|e| !Arc::ptr_eq(e, error))
+                });
             self.images.replace(images, w);
             self.ready = true;
             let previous = self.snapshot.store.clone();
@@ -530,8 +553,21 @@ impl Panel {
             if self.installing() {
                 self.page = Page::About;
             }
-            if self.draft().is_none() {
+            let draft = self.draft().map(|(id, d)| (id, d.draft_id));
+            if draft.is_none() {
                 self.cancel_sent = None;
+            }
+            // 等待和确认只允许已同意放弃的原草稿。拒绝或换会话还要撤销同轮收到的直达。
+            let waiting = self.leaving.is_some() || self.confirming_leave.strong_count() != 0;
+            let new_draft = waiting && draft != self.cancel_sent;
+            let redirect = self.detail.is_some() && self.target.is_some();
+            if new_draft || (waiting || redirect) && (rejected || replaced) {
+                if silent_replacement {
+                    self.error = Some("插件会话已更改，请确认设置后重试。".into());
+                }
+                self.leaving = None;
+                self.target = None;
+                self.confirming_leave = Weak::new();
             }
             if !self.pending_actions() {
                 self.submitted.clear();
@@ -566,8 +602,13 @@ impl Panel {
                 .collect();
             for action in actions {
                 let catalog = &self.snapshot.store;
-                let installed =
-                    |ticket: &String| matches!(catalog.install_results.get(ticket), Some(Ok(())));
+                let results = &catalog.install_results;
+                let installed = |ticket: &String| matches!(results.get(ticket), Some(Ok(())));
+                let tickets = action.install_tickets();
+                // 本地失败已在预览中逐项提示；关闭或换批后才需要窗口提示。
+                let preview = self.market.store_open()
+                    && !catalog.imports.is_empty()
+                    && self.target.is_none();
                 let success = match action {
                     Action::Install(ticket) => {
                         let item = catalog
@@ -580,20 +621,23 @@ impl Panel {
                             .chain(&previous.detail)
                             .chain(&previous.items)
                             .find(|i| i.ticket == ticket);
-                        match catalog.install_results.get(&ticket) {
+                        match results.get(&ticket) {
                             Some(Ok(())) => Some(item.map_or_else(
                                 || "插件已安装".into(),
                                 |i| format!("已安装 {} {}", i.name, i.version),
                             )),
-                            Some(Err(_)) => {
-                                self.install_errors.push_back(ticket);
+                            Some(Err(reason)) => {
+                                self.install_errors.push_back((ticket, reason.into()));
                                 None
                             }
                             _ => None,
                         }
                     }
-                    Action::Uninstall(id) if !catalog.managed.contains(&id) => {
+                    Action::Uninstall { id, .. } if !catalog.managed.contains(&id) => {
                         Some("已卸载插件".into())
+                    }
+                    Action::UninstallSelected(ids, _) => {
+                        Some(format!("已卸载 {} 个插件", ids.len()))
                     }
                     Action::SaveSource { .. } => {
                         self.source_saved();
@@ -610,9 +654,12 @@ impl Panel {
                     }
                     Action::RemoveSource(_) => Some("已移除插件源".into()),
                     // 部分失败时保留底栏和卡片错误，不能用完成通知盖过重试提示。
-                    Action::InstallSelected(tickets) if tickets.iter().all(installed) => {
+                    Action::InstallSelected(_) | Action::InstallLocal(_)
+                        if tickets.iter().all(installed) =>
+                    {
                         // 下载期间可能另有勾选或提交，旧批次完成不能关闭新选择。
-                        if !self.installing_selected()
+                        if matches!(action, Action::InstallSelected(_))
+                            && !self.installing_selected()
                             && self
                                 .market
                                 .welcome
@@ -623,23 +670,21 @@ impl Panel {
                         }
                         Some(format!("已安装 {} 个插件", tickets.len()))
                     }
-                    Action::UpdateAll(tickets) if tickets.iter().all(installed) => {
+                    Action::UpdateAll(_) if tickets.iter().all(installed) => {
                         Some(format!("已更新 {} 个插件", tickets.len()))
                     }
-                    Action::InstallSelected(tickets) | Action::UpdateAll(tickets) => {
+                    Action::InstallLocal(_) if preview => None,
+                    Action::InstallSelected(tickets)
+                    | Action::InstallLocal(tickets)
+                    | Action::UpdateAll(tickets) => {
                         // 换搜索或移除来源后没有卡片的失败项，逐条提示，避免长列表挤占窗口。
-                        self.install_errors
-                            .extend(tickets.into_iter().filter(|ticket| {
-                                catalog
-                                    .install_results
-                                    .get(ticket)
-                                    .is_some_and(Result::is_err)
-                                    && !catalog
-                                        .items
-                                        .iter()
-                                        .chain(&catalog.updates)
-                                        .any(|i| i.ticket == *ticket)
-                            }));
+                        for ticket in tickets {
+                            if let Some(Err(reason)) = results.get(&ticket)
+                                && !has_card(catalog, &ticket)
+                            {
+                                self.install_errors.push_back((ticket, reason.into()));
+                            }
+                        }
                         None
                     }
                     _ => None,
@@ -655,10 +700,17 @@ impl Panel {
             {
                 self.leave_detail(w, cx);
             }
+            // 卸载回执可能和插件移除合并。按返回后的页面决定是否需要全局提示。
+            if store_finished
+                && !matches!(self.page, Page::Plugins | Page::Store)
+                && let Some(e) = &self.snapshot.store.error
+            {
+                self.error = Some(e.as_str().into());
+            }
             cx.notify();
         }
         if self.ready && self.leaving.is_none() && self.target.is_some() {
-            self.route_target(w, cx);
+            self.route_target(false, w, cx);
         }
     }
 
@@ -670,11 +722,13 @@ impl Panel {
         cx: &mut Context<Self>,
     ) -> Div {
         let c = self.colors;
-        let item = |button: Button, selected: bool, height: Pixels| {
+        let item = |button: Button, selected: Option<bool>, height: Pixels| {
             let button = focus_target(button)
                 .ghost()
-                .disabled(self.leaving.is_some() || self.installing())
-                .toggled(selected)
+                .when_some(selected, |b, selected| {
+                    b.disabled(self.leaving.is_some() || self.installing())
+                        .toggled(selected)
+                })
                 .w_full()
                 .h(height)
                 .px(if compact { Pixels::ZERO } else { space::MD });
@@ -683,7 +737,7 @@ impl Panel {
                 .flex_shrink_0()
                 .rounded(radius::ITEM)
                 .child(button)
-                .when(selected, |d| {
+                .when(selected == Some(true), |d| {
                     d.bg(tint(c.accent)).child(
                         div()
                             .absolute()
@@ -706,7 +760,9 @@ impl Panel {
             .bg(c.nav)
             .border_r(stroke::LINE)
             .border_color(c.line);
-        if !compact {
+        // 矮窗省去品牌行，在 QQ 入口上方保留完整的二级菜单项。
+        if !compact && w.viewport_size().height >= layout::MIN.height + layout::NAV_ITEM + space::XS
+        {
             nav = nav.child(
                 row()
                     .flex_shrink_0()
@@ -722,7 +778,13 @@ impl Panel {
             if page == Page::Store {
                 nav = nav.child(div().py(space::SM).child(divider(c)));
             } else if page == Page::About {
-                nav = nav.child(div().flex_1());
+                let qq = super::environment::qq_button(
+                    compact,
+                    cx.listener(|p, message: &str, _, cx| p.completed(message.into(), cx)),
+                );
+                nav = nav
+                    .child(div().flex_1())
+                    .child(item(qq, None, layout::NAV_ITEM));
             }
             let selected = page == self.page && self.detail.is_none();
             let updates = page == Page::Plugins && count > 0;
@@ -745,7 +807,8 @@ impl Panel {
                 .when(compact || updates, |b| b.tooltip(name))
                 .child(content)
                 .on_click(cx.listener(move |p, _, w, cx| p.navigate(page, w, cx)));
-            nav = nav.child(item(button, selected, layout::NAV_ITEM).when(updates, |d| {
+            let entry = item(button, Some(selected), layout::NAV_ITEM);
+            nav = nav.child(entry.when(updates, |d| {
                 // 角标放在按钮裁剪区外；窄窗超过两位数时由提示和读屏给出准确数量。
                 let text = if compact && count > 99 {
                     "99+".into()
@@ -810,7 +873,7 @@ impl Panel {
                     .on_click(cx.listener(move |p, _, w, cx| {
                         p.go_settings(id.clone(), Some(focus.clone()), w, cx);
                     }));
-                list = list.child(item(button, selected, control::HEIGHT));
+                list = list.child(item(button, Some(selected), control::HEIGHT));
             }
             // 只有二级菜单收缩、滚动，插件再多也能直接访问后面的一级入口。
             let height = (control::HEIGHT + space::XS) * plugins.len() - space::XS;
@@ -928,25 +991,32 @@ impl Render for Panel {
         if let Err(e) = self.previews.finish(&self.service, w) {
             self.error = Some(e.to_string().into());
         }
-        let mut notification = if let Some((id, label)) = &self.snapshot.undo {
-            Some(
-                notice(c, format!("已删除「{label}」")).child(
-                    self.action(key(("undo", id)), "撤销", Command::Undo(*id), cx)
-                        .disabled(self.snapshot.config_error.is_some()),
-                ),
-            )
-        } else {
-            self.message.as_ref().map(|(text, _)| {
-                notice(c, text.clone()).child(
-                    icon_button("close-notice", "\u{e711}", "关闭通知").on_click(cx.listener(
-                        |p, _, _, cx| {
-                            p.message = None;
-                            cx.notify();
-                        },
-                    )),
-                )
-            })
-        };
+        // 共用一个播报节点，两条消息各自过期；关闭完成提示不影响撤销。
+        let mut notification = match (&self.snapshot.undo, &self.message) {
+            (Some((_, label)), Some((text, _))) => Some(format!("{text} · 已删除「{label}」")),
+            (Some((_, label)), None) => Some(format!("已删除「{label}」")),
+            (None, Some((text, _))) => Some(text.clone()),
+            (None, None) => None,
+        }
+        .map(|text| {
+            notice(c, text)
+                .when_some(self.snapshot.undo.as_ref(), |bar, (id, _)| {
+                    bar.child(
+                        self.action(key(("undo", id)), "撤销", Command::Undo(*id), cx)
+                            .disabled(self.snapshot.config_error.is_some()),
+                    )
+                })
+                .when(self.message.is_some(), |bar| {
+                    bar.child(
+                        icon_button("close-notice", "\u{e711}", "关闭完成提示").on_click(
+                            cx.listener(|p, _, _, cx| {
+                                p.message = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                })
+        });
         let drawer = self.drawer(w, &mut notification, cx);
         let content = column()
             .flex_1()
@@ -956,7 +1026,7 @@ impl Render for Panel {
             .when_some(notification, |d, bar| {
                 d.child(row().justify_center().pb(space::LG).child(bar))
             })
-            .children(self.welcome_bar(pad, cx));
+            .children(self.selection_bar(pad, cx));
         let images = self.store_images.clone();
         row()
             .on_children_prepainted(move |_, w, cx| images.finish(w, cx))
@@ -971,12 +1041,13 @@ impl Render for Panel {
             .on_key_down(cx.listener(|p, e: &KeyDownEvent, w, cx| {
                 if e.keystroke.key == "escape" && !e.keystroke.modifiers.modified() {
                     p.back(w, cx);
-                } else if p.market.open() {
-                    p.gallery_key(&e.keystroke, cx);
+                } else {
+                    p.drawer_key(&e.keystroke, cx);
                 }
             }))
             .child(self.navigation(compact, nav_width, w, cx))
             .child(content)
             .children(drawer)
+            .child(Self::package_drop(cx))
     }
 }

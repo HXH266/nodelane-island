@@ -386,9 +386,8 @@ fn preview_views(t: &Table) -> Result<PreviewResponse> {
         ));
     }
     let accent = t
-        .raw_get::<Option<String>>("accent")?
-        .as_deref()
-        .map(ui::color)
+        .raw_get::<Option<_>>("accent")?
+        .map(ui::color_value)
         .transpose()?;
     Ok(PreviewResponse { views, accent })
 }

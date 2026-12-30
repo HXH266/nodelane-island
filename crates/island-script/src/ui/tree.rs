@@ -3,13 +3,13 @@ mod stepper;
 pub(super) use list::list;
 pub(super) use stepper::stepper;
 
-use super::options::{Finite, Options};
+use super::options::{Finite, Options, Target};
 use island_core::{
     activity::{ActivityViews, ExpandedSize, ExpandedViews, Extent, Presentation, TransientRoot},
     layout::{Identity, NodeId, Slot, ViewPath, segmented_cell},
     view::{
-        Align, Button, ButtonHold, Common, EditorEvent, Key, MAX_PAGES, Rect, Ring, RingView,
-        SegmentedOption, Size, Stack, View, ViewKind,
+        Align, Button, ButtonHold, Common, EditorEvent, Grid, Key, MAX_GRID_ITEMS, MAX_PAGES, Rect,
+        Ring, RingView, SegmentedOption, Size, Stack, View, ViewKind,
     },
 };
 use mlua::{AnyUserData, Error, FromLua, Function, Lua, Result, Table, Value};
@@ -39,6 +39,7 @@ enum Kind {
         align: Align,
     },
     Pager {
+        grid: Option<Grid>,
         generation: u64,
         initial_page: u8,
         open_from: Arc<BTreeMap<Key, Key>>,
@@ -50,7 +51,11 @@ enum Kind {
 
 pub(super) fn leaf(lua: &Lua, opts: &Options, kind: ViewKind) -> Result<AnyUserData> {
     lua.create_any_userdata(Element {
-        common: opts.common()?,
+        common: opts.common(if matches!(kind, ViewKind::Image(_)) {
+            Target::Image
+        } else {
+            Target::View
+        })?,
         placed: !matches!(kind, ViewKind::PageIndicator { count: 1, .. }),
         kind: Kind::Built(kind),
     })
@@ -103,6 +108,60 @@ fn children(lua: &Lua, args: &Table) -> Result<(Table, usize, bool)> {
     Ok((children, count, placed))
 }
 
+fn pager_grid(args: &Table, spec: Table) -> Result<Grid> {
+    spec.for_each(|field: Value, _: Value| match field {
+        Value::String(s) if s == "min_w" || s == "min_h" || s == "spacing" => Ok(()),
+        _ => Err(Error::runtime(
+            "pager grid only accepts min_w, min_h and spacing",
+        )),
+    })?;
+    let min_w = spec.raw_get::<Finite>("min_w")?.0;
+    let min_h = spec.raw_get::<Finite>("min_h")?.0;
+    // 在 Lua 精度下排除负间距，极小的负数转成 DIP 后可能已经是 -0。
+    let spacing = spec
+        .raw_get::<Option<Value>>("spacing")?
+        .map_or(Ok(0.), super::options::number)?;
+    if min_w <= 0. || min_h <= 0. || spacing < 0. || !(spacing as f32).is_finite() {
+        return Err(Error::runtime(
+            "pager grid requires positive min_w and min_h and finite nonnegative spacing",
+        ));
+    }
+
+    // 手排页允许稀疏下标；网格按原始下标路由动作，不能压紧空洞或丢弃尾项。
+    let len = args.raw_len();
+    let invalid = || Error::runtime("pager grid requires 1–32 consecutive items");
+    if !(1..=MAX_GRID_ITEMS).contains(&len) {
+        return Err(invalid());
+    }
+    let mut count = 0;
+    args.for_each(|key: Value, value: Value| {
+        match key {
+            Value::Integer(i) if (1..=len as i64).contains(&i) => count += 1,
+            Value::String(s) if s == "grid" || s == "padding" || s == "opacity" => {}
+            Value::String(s) if s == "key" => {
+                if !matches!(value, Value::String(k) if super::valid_key(&k.to_str()?)) {
+                    return Err(Error::runtime(
+                        "pager grid key must be nonempty text without NUL",
+                    ));
+                }
+            }
+            Value::String(s) => {
+                return Err(Error::runtime(format!("pager grid does not accept {s:?}")));
+            }
+            _ => return Err(invalid()),
+        }
+        Ok(())
+    })?;
+    if count != len {
+        return Err(invalid());
+    }
+    Ok(Grid {
+        min_w,
+        min_h,
+        spacing: spacing as f32,
+    })
+}
+
 pub(super) fn pager(lua: &Lua, args: Table, generation: u64) -> Result<AnyUserData> {
     // 按原类型读两端，避免数字被转换成 Key，或命中 ui.list 的内部身份。
     fn key(value: Value) -> Result<Key> {
@@ -116,11 +175,25 @@ pub(super) fn pager(lua: &Lua, args: Table, generation: u64) -> Result<AnyUserDa
             "pager open_from keys and values must be nonempty strings without NUL",
         ))
     }
+    let grid = args
+        .raw_get::<Option<Table>>("grid")?
+        .map(|spec| pager_grid(&args, spec))
+        .transpose()?;
     let (pages, _, placed) = children(lua, &args)?;
     let count = pages.raw_len();
-    if !(1..=usize::from(MAX_PAGES)).contains(&count) {
+    if grid.is_none() && !(1..=usize::from(MAX_PAGES)).contains(&count) {
         return Err(Error::runtime("pager requires 1–8 pages"));
     }
+    // 网格铺满正文，只读取显式声明的通用选项，防止 __index 补入 frame 或手排路由。
+    let args = if grid.is_some() && args.metatable().is_some() {
+        let opts = lua.create_table()?;
+        for field in ["key", "padding", "opacity"] {
+            opts.raw_set(field, args.raw_get::<Value>(field)?)?;
+        }
+        opts
+    } else {
+        args
+    };
     // 与 on_change 共用从 1 开始的页码，按实际页数校验后再换算为宿主下标。
     let initial_page = match args.raw_get("initial_page")? {
         Value::Nil => 0,
@@ -140,8 +213,9 @@ pub(super) fn pager(lua: &Lua, args: Table, generation: u64) -> Result<AnyUserDa
     }
     let change: Option<Function> = args.raw_get("on_change")?;
     let element = lua.create_any_userdata(Element {
-        common: Options(Some(args)).common()?,
+        common: Options(Some(args)).common(Target::View)?,
         kind: Kind::Pager {
+            grid,
             generation,
             initial_page,
             open_from: Arc::new(open_from),
@@ -159,7 +233,7 @@ pub(super) fn pager(lua: &Lua, args: Table, generation: u64) -> Result<AnyUserDa
 pub(super) fn stack(lua: &Lua, args: Table, build: fn(Stack) -> ViewKind) -> Result<AnyUserData> {
     let (children, count, placed) = children(lua, &args)?;
     let opts = Options(Some(args));
-    let common = opts.common()?;
+    let common = opts.common(Target::Stack)?;
     let spacing = opts.number("spacing")?.unwrap_or_default();
     let element = lua.create_any_userdata(Element {
         common,
@@ -215,7 +289,7 @@ pub(super) fn ring(lua: &Lua, (v, opts): (Value, Options), gauge: bool) -> Resul
         (true, false) => 135.,
     };
     let element = lua.create_any_userdata(Element {
-        common: opts.common()?,
+        common: opts.common(Target::View)?,
         placed: true,
         kind: Kind::Ring(Ring {
             value,
@@ -272,6 +346,16 @@ pub(super) fn button(
     let long = opts.get::<Function>("on_long_press")?;
     let options = Button {
         accent: opts.color("accent")?,
+        plain: match opts.get::<String>("style")?.as_deref() {
+            None => false,
+            Some("plain") => true,
+            _ => return Err(Error::runtime("unknown button style")),
+        },
+        bounds: match opts.get::<String>("coverage")?.as_deref() {
+            None => false,
+            Some("bounds") => true,
+            _ => return Err(Error::runtime("unknown button coverage")),
+        },
         disabled: flag("disabled")?,
         loading: flag("loading")?,
         selected: flag("selected")?,
@@ -286,7 +370,7 @@ pub(super) fn button(
         return Err(Error::runtime("enabled button requires on_click"));
     }
     let element = lua.create_any_userdata(Element {
-        common: opts.common()?,
+        common: opts.common(Target::View)?,
         kind: Kind::Button(options, generation),
         placed: view_arg(&child)?.placed,
     })?;
@@ -476,7 +560,8 @@ struct Snapshot {
     expanded_background_size: Size,
     path: Vec<usize>,
     keys: HashSet<Key>,
-    pager: Option<Slot>,
+    // 所在 Slot 及是否由宿主按网格分页。
+    pager: Option<(Slot, bool)>,
 }
 
 impl Snapshot {
@@ -608,7 +693,10 @@ impl Snapshot {
                 }
             }
             Kind::Pager {
-                generation, notify, ..
+                grid,
+                generation,
+                notify,
+                ..
             } => {
                 if self.pager.is_some()
                     || !self.path.is_empty()
@@ -618,7 +706,10 @@ impl Snapshot {
                         "pager must be the root of one Expanded Slot",
                     ));
                 }
-                self.pager = Some(slot);
+                if grid.is_some() && slot != Slot::Bottom {
+                    return Err(Error::runtime("pager grid requires expanded.bottom"));
+                }
+                self.pager = Some((slot, grid.is_some()));
                 if *notify && room.is_some() {
                     register(*generation, Action::PageChanged, 2)?;
                 }
@@ -655,8 +746,8 @@ impl Snapshot {
             _ => {}
         }
         if matches!(element.kind, Kind::List) {
-            // 列表必须独占底栏、自由根或其中一整页；嵌套到栈内会压扁行高和命中区。
-            let page = self.pager == Some(slot) && self.path.len() == 1;
+            // 列表必须独占底栏、自由根或手排的一整页；网格子项无法保证行高和命中区。
+            let page = self.pager == Some((slot, false)) && self.path.len() == 1;
             if !matches!(slot, Slot::Bottom | Slot::Root)
                 || !(self.path.is_empty() || page)
                 || self.actions.expanded_size == ExpandedSize::S
@@ -738,16 +829,23 @@ impl Snapshot {
                 kind.clone()
             }
             Kind::Pager {
+                grid,
                 generation,
                 initial_page,
                 open_from,
                 notify,
             } => {
+                // 只快照业务子项，宿主重排时不向动作路径中插入页、行或列。
                 let pages = children(available)?;
                 if !pages.iter().all(content) {
-                    return Err(Error::runtime("pager pages require content"));
+                    return Err(Error::runtime(if grid.is_some() {
+                        "pager grid items require content"
+                    } else {
+                        "pager pages require content"
+                    }));
                 }
                 ViewKind::Pager {
+                    grid: *grid,
                     pages,
                     initial_page: *initial_page,
                     open_from: open_from.clone(),
@@ -919,7 +1017,7 @@ fn slot_views(
             "expanded.header_height = 0 requires bottom content",
         ));
     }
-    if views.expanded.size == ExpandedSize::S && tree.pager == Some(Slot::Bottom) {
+    if views.expanded.size == ExpandedSize::S && matches!(tree.pager, Some((Slot::Bottom, _))) {
         return Err(Error::runtime("Expanded-S has no bottom Slot for pager"));
     }
     Ok((views, tree.actions))

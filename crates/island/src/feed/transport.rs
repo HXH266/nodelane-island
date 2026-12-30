@@ -3,7 +3,6 @@ use island_http::{
     Network, Response,
     curl::easy::{Easy, Handler, List, ReadError},
 };
-use island_script::package;
 use std::{io::Read, time::Duration};
 use url::Url;
 
@@ -85,24 +84,4 @@ pub(super) fn authorized(
         ensure!(headers_complete, "响应头不完整");
     }
     Ok(response)
-}
-
-pub fn public_file(url: &str, limit: u64) -> Result<Vec<u8>> {
-    let url = package::public_https_url(url)?;
-    Ok(Network::System.bytes(url.as_str(), limit)?)
-}
-
-pub fn public_download(
-    url: &str,
-    limit: u64,
-    progress: impl FnMut(u64) -> Result<()>,
-) -> Result<Vec<u8>> {
-    let url = package::public_https_url(url)?;
-    Network::System
-        .prepare(url.as_str(), limit)?
-        .download(progress)
-}
-
-pub fn screenshot(url: &str) -> Result<Vec<u8>> {
-    public_file(url, island_core::prefs::store::StoreImage::MAX_SCREENSHOT)
 }

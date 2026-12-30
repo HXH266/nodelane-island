@@ -142,7 +142,7 @@ try {
     [IO.File]::WriteAllText("$target\config.toml", 'preserve')
     Assert-Rejected 'Destination contains NodeLane Island user data.'
     [IO.File]::Delete("$target\config.toml")
-    foreach ($name in 'state', 'packages', 'store-cache') {
+    foreach ($name in 'state', 'packages', 'storage', 'store-cache') {
         $null = [IO.Directory]::CreateDirectory("$target\$name")
         Assert-Rejected 'Destination contains NodeLane Island user data.'
         [IO.Directory]::Delete("$target\$name")

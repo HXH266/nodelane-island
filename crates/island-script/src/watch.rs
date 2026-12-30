@@ -91,12 +91,19 @@ impl Changes {
 struct Pending {
     stop: bool,
     preferences: bool,
+    cleanup: Option<StorageCleanup>,
     retry: Option<String>,
     reload_all: bool,
     reload_plugins: BTreeSet<Arc<str>>,
     changes: Changes,
     first_edit: Option<Instant>,
     due: Option<Instant>,
+}
+
+pub(crate) struct StorageCleanup {
+    pub id: String,
+    pub origin: Arc<str>,
+    pub done: mpsc::SyncSender<io::Result<()>>,
 }
 
 #[derive(Default)]
@@ -112,12 +119,23 @@ pub(crate) enum Wake {
     Rescan {
         changes: Changes,
         preferences: bool,
+        cleanup: Option<StorageCleanup>,
         reload_all: bool,
         reload_plugins: BTreeSet<Arc<str>>,
     },
 }
 
 impl Notifications {
+    // 商店串行卸载。清理请求随本次重扫一起取走，不能由先前已在进行的扫描确认。
+    pub fn cleanup(&self, request: StorageCleanup) {
+        let mut p = self.pending.lock().expect("file notifications");
+        if !p.stop {
+            p.cleanup = Some(request);
+            p.preferences = true;
+            self.wake.notify_one();
+        }
+    }
+
     pub fn refresh_preferences(&self) {
         self.pending.lock().expect("file notifications").preferences = true;
         self.wake.notify_one();
@@ -143,7 +161,9 @@ impl Notifications {
     }
 
     pub fn stop(&self) {
-        self.pending.lock().expect("file notifications").stop = true;
+        let mut p = self.pending.lock().expect("file notifications");
+        p.stop = true;
+        p.cleanup = None;
         self.wake.notify_one();
     }
 
@@ -197,6 +217,7 @@ impl Notifications {
                 return Wake::Rescan {
                     changes: std::mem::take(&mut p.changes),
                     preferences: std::mem::take(&mut p.preferences),
+                    cleanup: p.cleanup.take(),
                     reload_all: std::mem::take(&mut p.reload_all),
                     reload_plugins: std::mem::take(&mut p.reload_plugins),
                 };

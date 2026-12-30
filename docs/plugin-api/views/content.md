@@ -12,9 +12,9 @@ local file = ui.text("设计稿 / 冬季作品集 / 海报.pdf", {
 })
 ```
 
-- `style`：`label`、`title`、`subtitle`、`metric`、`kpi`、`caption`。后三种使用等宽数字。
+- `style`：`label`、`title`、`subtitle`、`metric`、`kpi`、`caption`。后三种使用等宽数字。根底面上 `subtitle`、`caption` 分别默认使用次要、三级文字色，其余默认使用主文字色。
 - `transition`：默认 `fade` 只绘制新文字，透明度从目标值的 72% 恢复至目标值。`numeric` 仅滚动变化的数位，`none` 直接替换同一节点的文字。保留 Key 可在迁移时平滑调整字号。
-- `color`：片段默认继承整段颜色，`highlight` 在可见文字后铺同色浅底。整段共用一个字号、Key 和 Transition。局部样式使 `numeric` 回退为整段淡入；仅更新颜色或高亮时直接重绘。不要拆分 emoji 或组合字符。
+- `color`：片段默认继承整段颜色，`highlight` 在可见文字后铺同色浅底。宿主 0.4.15 起也可传[颜色引用](index.md#颜色与局部底面)，如 `{ text = "3 分钟", color = ui.color.warning }`。整段共用一个字号、Key 和 Transition。局部样式使 `numeric` 回退为整段淡入；仅更新颜色或高亮时直接重绘。不要拆分 emoji 或组合字符。
 - `lines`：最大行数 1–255，默认 1，受 Slot 和 `frame.h` 限制。Compact 和 Minimal 始终单行。
 - `truncate`：单行省略位置 `tail`（默认）、`head` 或 `middle`。多行或含换行符时只在尾部省略。省略号沿用整段颜色、不高亮，放不下则留空。
 
@@ -112,7 +112,7 @@ note = island.activity {
 | `max_length` | 整数 1–32,767，默认 32,767，按 Windows UTF-16 单元计。换行占 CRLF 两个单元，替换选区后空间不足时按回车换行无效。粘贴后若有单个换行符无法补成 CRLF，会用空格保留分隔。传入正文超限会报错。编辑时调低上限不会截断已有草稿。 |
 | `readonly` | 默认 `false`。只读时可以聚焦、移动光标、选择和复制，不接受修改。 |
 | `autofocus` | 默认 `false`。设为 `true` 后，用户单击、键盘展开或在操作回调中显式展开 Activity 时自动聚焦一次。悬停展开、预览和刷新不抢焦点。 |
-| `style`、`font`、`font_size`、`color` | `style` 沿用 `ui.text` 的字号角色，默认 `subtitle`。可用本机字族名（最多 31 个 UTF-16 单元）和 8–48 DIP 的字号覆盖。正文颜色接受 `#RRGGBB` / `#RRGGBBAA`，默认为白色。 |
+| `style`、`font`、`font_size`、`color` | `style` 沿用 `ui.text` 的字号角色，默认 `subtitle`。可用本机字族名（最多 31 个 UTF-16 单元）和 8–48 DIP 的字号覆盖。正文默认使用主文字色，可传颜色字符串或[颜色引用](index.md#颜色与局部底面)。 |
 | `selection` | `{ start = 0, length = 0 }`，两项均为 0–32,767 的整数，省略 `length` 表示光标。进入编辑时优先于点击位置；在新快照中改变选区值可再次定位，越界截到文末。 |
 
 选区按 **从 0 开始的 Unicode 标量** 计数，和 `max_length` 的单位不同。`"😀\n甲"` 中的 `甲` 对应 `{ start = 2, length = 1 }`。组合字符可占多个位置。未指定 `selection` 时点击按字形定位，键盘激活和自动聚焦定位到末尾。
@@ -128,13 +128,15 @@ note = island.activity {
 | `on_selection_change` | 光标或选区改变，包括只移动光标。 |
 | `on_previous`、`on_next`（试验） | 仅 `multiline = false`。分别订阅无修饰键的 `↑`、`↓`，组词期间留给输入法。若严重积压导致无法接收方向键，宿主会取消同一草稿的下一次确认，避免执行错误选项。 |
 | `on_commit` | 结束时正文不同于入场值，且没有取消。 |
-| `on_submit` | `Ctrl+Enter` 或配置为确认的 `Enter`。在 `on_commit` 之后调用，正文未变也通知。 |
+| `on_submit` | `Ctrl+Enter` 或配置为确认的 `Enter`。在 `on_commit` 之后调用，正文未变也通知。确认会结束编辑、提交改动并归还焦点。宿主 0.4.16 起，若 Activity 编辑框订阅了 `on_submit`，宿主保留本组的用户展开，方便插件切回列表或显示下一个字段。移出、岛外按下等仍按原规则处理。未订阅时，确认仍结束导航并收起本组的用户展开。 |
 | `on_cancel` | **声明后才会使 `Esc` 放弃草稿**，传入入场正文和初始选区，跳过 `on_commit`、`on_submit`。若已在 `on_change` 更新插件状态，可在这里恢复。 |
 | `on_blur` | 结束编辑的最后一条通知。取消时传入恢复后的值。 |
 
 `Tab`、失焦和未声明 `on_cancel` 时的 `Esc` 都会提交改动，但不触发 `on_submit`。插件按钮（如「完成」）引起的提交先于按钮回调。在 `on_commit` 中将 `opacity` 设为 0 时，只要保留同一文档和回调，后续确认和失焦通知仍会送达。回调不授予打开偏好或激活通知的权限。
 
 同一文档相邻的同类草稿、选区或提交快照可合并，不能依赖回调逐键计数。严重积压时优先保留草稿、提交、确认、取消和失焦各自的最新值，保留确认所需的提交，撤销依赖被覆盖版本的待处理操作。切换 Key、撤回和换代后不再交付旧事件，即使使用原 ID 和 Key 重建也不会继承旧草稿。重载宽限期内旧快照只读。
+
+快速重开可能早于上次提交的快照，`on_focus` 收到的是屏幕上那一版正文。同 Key 的新快照不会替换已经开始编辑的内容。覆盖记录或发送前，请核对这次入场值与插件保存的版本；严重积压时聚焦通知可能缺失。无法确认修改起点时，可将改动另存，或暂停发送并提示用户核对。未改动也能触发 `on_submit`，此时没有新的 `on_commit`。
 
 ### 单行标题示例
 
@@ -209,7 +211,7 @@ island.commands {
 
 `ui.symbol("Sync", { size = 16, color = "#0A84FF" })` 接受 `IslandSymbolName` 语义名或单个系统图标字形，未知名称报错。与 `@icon`、偏好页共用符号名。优先使用语义名；直接传字形时需确认 Win11 的 Segoe Fluent Icons 和 Win10 的 Segoe MDL2 Assets 均有该码位。
 
-`size` 为正数字号；`badge` 指定底色，封面尺寸、圆角和默认字号随呈现变化。可点击图标放进[按钮](controls.md)，提供读屏名称。
+`size` 为正数字号；`badge` 指定底色，封面尺寸、圆角和默认字号随呈现变化。宿主 0.4.15 起可传 `badge = true`，须同时指定 `color`，以其 alpha 的 20% 派生底色。可点击图标放进[按钮](controls.md)，提供读屏名称。
 
 ## 图像
 
@@ -224,7 +226,9 @@ local cover = island.ui.image("lake.jpg", {
 
 `size` 为正数边长或 `{ w, h }`，默认取封面尺寸；`corner` 指定圆角半径。`fit` 取 `stretch`（默认拉伸）、`cover`（居中裁剪）或 `contain`（居中完整显示）。
 
-源未就绪时传 `nil` 和 `placeholder`，就绪后用相同 Key 更新。宿主不轮询。
+宿主 0.4.15 起，`rendering` 默认 `"original"`，保留图像颜色。只有 `"template"` 可指定 `color`，宿主按图像的 alpha 蒙版填色，省略时取当前强调色。例如 `ui.image("pin.png", { size = 16, rendering = "template", color = ui.color.icon })`。请用透明背景图片；完全不透明的图会填成整块颜色。
+
+源未就绪时传 `nil` 和 `placeholder`，就绪后用相同 Key 更新。宿主不轮询。图片和头像的占位色在构造时生成像素，建议使用颜色字符串；需要随主题着色的图标可用模板图像。
 
 读取、解码、图标拷贝失败或预缩放后任一边超过 16384 像素时，尝试一次 `fallback`。仍失败则用 `placeholder`，未提供时抛错。PNG 块截断或缺少完整 `IEND` 视为失败，块内损坏以 WIC 结果为准。参数类型错误直接报错。
 
@@ -256,7 +260,7 @@ island.activity {
 }
 ```
 
-`image:accent(opts?)` 从原图采样，按覆盖度和饱和度选色，返回颜色字符串。`background` 默认黑色，半透明色先叠在黑色上；对比度 `contrast` 为 `1..21`，默认 `4.5`。必要时把取样色调亮或调暗。透明图、灰阶图或对比度不可达时原样返回 `fallback`（默认 `#0A84FF`）。插件自行决定把结果用在哪里。
+`image:accent(opts?)` 从原图采样，按覆盖度和饱和度选色。`background` 和 `fallback` 只接受颜色字符串，返回值也是字符串。`background` 默认黑色，半透明色先叠在黑色上；对比度 `contrast` 为 `1..21`，默认 `4.5`。必要时把取样色调亮或调暗。透明图、灰阶图或对比度不可达时原样返回 `fallback`（默认 `#0A84FF`）。宿主 0.4.15 起，上例可用 `accent = ui.color.adaptive(accent)` 让强调色随实际底面调整。
 
 `ui.image` 支持三个非负有限参数：`blur` 为模糊半径（DIP，默认 `0`），`brightness`、`saturation` 为亮度、饱和度倍率（默认 `1`，饱和度 `0` 为灰度）。滤镜按声明尺寸或 Slot 设计尺寸在插件线程计算，不改变原图。相同源、纹理尺寸和效果复用仍存活的结果，过渡时只缩放已处理图像。
 

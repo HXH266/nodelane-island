@@ -598,6 +598,7 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     };
     for (position, saved) in [
         (dragged, "right:3500"),
+        (DockPosition::Free { x: 3500, y: 6200 }, "free:3500:6200"),
         (DockPosition::TaskbarLeft, "taskbar_left"),
         (DockPosition::TaskbarRight, "taskbar_right"),
     ] {
@@ -606,6 +607,7 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
         window.runtime.writers.config.flush()?;
         let file = fs::read_to_string(&config)?.parse::<toml::Table>()?;
         assert_eq!(file["dock_position"].as_str(), Some(saved));
+        assert_eq!(island_script::discover(&dir)?.dock_position, position);
     }
     let pinned_monitor = MonitorPolicy::Monitor(0x00ab_cdef);
     window.dispatch(Command::Monitor(pinned_monitor))?;
@@ -877,6 +879,38 @@ fn write_protection_keeps_delivered_settings_when_reopening_detail() -> Result<(
 }
 
 #[test]
+fn pump_stats_follow_the_host_across_preferences_windows() -> Result<()> {
+    isolated_window(|controls, dir| {
+        fs::write(
+            dir.join("plugins/probe.lua"),
+            "--[[\n==IslandPlugin==\n@id probe\n@name 探针\n@api 1\n@version 1\n==/IslandPlugin==\n]]\nisland.activity {}",
+        )?;
+        let runtime = Arc::new(start_runtime(|_| true)?);
+        let mut window = Window::connect(controls.clone(), runtime.clone())?;
+        let inspect = Command::Inspect("probe".into());
+        window.dispatch(inspect.clone())?;
+        let first = until(&mut window, |s| {
+            s.plugins.first().is_some_and(|p| !p.activities.is_empty())
+        });
+        assert!(!first.environment.pump_stats && first.plugins[0].log.is_empty());
+        window.dispatch(Command::PumpStats(true))?;
+        let summary = window.snapshot().plugins[0].log.clone();
+        assert!(summary.contains("消息泵") && summary.contains("定时器回调"));
+        drop(window);
+
+        let mut window = Window::connect(controls, runtime.clone())?;
+        assert!(window.snapshot().environment.pump_stats);
+        window.dispatch(inspect)?;
+        assert!(window.snapshot().plugins[0].log.contains("进程退出"));
+        window.dispatch(Command::PumpStats(false))?;
+        assert!(window.snapshot().plugins[0].log.is_empty());
+        drop(window);
+        Arc::into_inner(runtime).unwrap().supervisor.shutdown()?;
+        Ok(())
+    })
+}
+
+#[test]
 fn unavailable_disk_log_keeps_preferences_and_in_memory_diagnostics() -> Result<()> {
     isolated_window(|controls, dir| {
         let local = PathBuf::from(env::var_os("LOCALAPPDATA").unwrap());
@@ -919,11 +953,17 @@ fn shortcut_catalog_keeps_removed_bindings_and_rejects_stale_confirmation() -> R
         )?;
         let runtime = Arc::new(start_runtime(|_| true)?);
         let mut window = Window::connect(controls, runtime.clone())?;
-        let ready = until(&mut window, |s| s.environment.shortcuts.len() == 5);
+        let ready = until(&mut window, |s| s.environment.shortcuts.len() == 6);
         let rows = &ready.environment.shortcuts;
         assert_eq!(rows[0].key.as_ref(), PREFERENCES);
         assert_eq!(rows[1].key.as_ref(), "host.pause");
-        assert!(rows[..2].iter().all(|row| row.binding.is_none()));
+        assert_eq!(rows[2].key.as_ref(), "host.navigation");
+        assert_eq!(rows[2].label.as_ref(), "键盘导航");
+        assert!(
+            rows[..3]
+                .iter()
+                .all(|row| row.binding.is_none() && row.active.is_none())
+        );
         let live = rows
             .iter()
             .find(|r| r.plugin.as_deref() == Some("probe") && r.key.ends_with("/ready"))
@@ -966,7 +1006,7 @@ fn shortcut_catalog_keeps_removed_bindings_and_rejects_stale_confirmation() -> R
             binding: "Ctrl+Alt+Q".parse()?,
             enabled: true,
         })))?;
-        let cleaned = until(&mut window, |s| s.environment.shortcuts.len() == 4);
+        let cleaned = until(&mut window, |s| s.environment.shortcuts.len() == 5);
         assert!(
             cleaned
                 .environment
@@ -1156,7 +1196,7 @@ fn imported_package_hot_reloads_after_install_and_unloads_on_uninstall() -> Resu
         let runtime = Arc::new(start_runtime(|_| true)?);
         let mut window = Window::connect(controls, runtime.clone())?;
         pack("1.0.0", "", 1)?;
-        window.dispatch(Command::Store(Action::Import(path.clone())))?;
+        window.dispatch(Command::Store(Action::Import(vec![path.clone()])))?;
         let first = until(&mut window, |s| s.store.detail.is_some());
         assert!(first.plugins.is_empty());
         let item = first.store.detail.as_ref().unwrap();
@@ -1173,7 +1213,7 @@ fn imported_package_hot_reloads_after_install_and_unloads_on_uninstall() -> Resu
         let origin = installed.plugins[0].origin.clone();
         for (v, body) in [("1.1.0", "error('初始化失败')"), ("1.2.0", "")] {
             pack(v, body, 2)?;
-            window.dispatch(Command::Store(Action::Import(path.clone())))?;
+            window.dispatch(Command::Store(Action::Import(vec![path.clone()])))?;
             let preview = until(&mut window, |s| {
                 s.store.detail.as_ref().is_some_and(|d| d.version == v)
             });
@@ -1201,7 +1241,7 @@ fn imported_package_hot_reloads_after_install_and_unloads_on_uninstall() -> Resu
             s.plugins.first().is_some_and(|p| !p.health.running())
         });
         pack("1.3.0", "error('停用时不得运行')", 2)?;
-        window.dispatch(Command::Store(Action::Import(path.clone())))?;
+        window.dispatch(Command::Store(Action::Import(vec![path.clone()])))?;
         let saved = until(&mut window, |s| {
             s.store
                 .detail
@@ -1217,7 +1257,10 @@ fn imported_package_hot_reloads_after_install_and_unloads_on_uninstall() -> Resu
                 .is_some_and(|p| p.version == "1.3.0" && p.health == PluginHealth::Disabled)
         });
         assert_eq!(stopped.store.detail.as_ref().unwrap().error, None);
-        window.dispatch(Command::Store(Action::Uninstall("probe".into())))?;
+        window.dispatch(Command::Store(Action::Uninstall {
+            id: "probe".into(),
+            clear_storage: false,
+        }))?;
         let removed = until(&mut window, |s| {
             !s.scanning && s.store.managed.is_empty() && s.plugins.is_empty()
         });

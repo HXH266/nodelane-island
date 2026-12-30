@@ -879,7 +879,8 @@ fn check_ink(s: &DemoFrame<'_>, p: &Pixels, kinds: &[&str]) -> Result<(), Error>
         let mut found = false;
         s.stage().draw_commands(|c| {
             let name = match c.paint {
-                Paint::Image(..) => "image",
+                Paint::Image(..) | Paint::Template(..) => "image",
+                Paint::Surface(_) => "surface",
                 Paint::Text(_) | Paint::ScrollText(_) => "text",
                 Paint::Symbol(_) => "symbol",
                 Paint::Progress(_) | Paint::ProgressBar(_) => "progress",

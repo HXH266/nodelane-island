@@ -1,7 +1,7 @@
 use super::release::Candidate;
 use html5ever::{parse_document, tendril::TendrilSink};
 use island::feed::Feed;
-use island_core::prefs::store::StoreImage;
+use island_core::prefs::store::{Screenshot, StoreImage};
 use island_script::package;
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use std::sync::Arc;
@@ -16,11 +16,37 @@ pub(super) fn icon(
     Some(Arc::new(StoreImage {
         size: icon.size,
         sha256: icon.sha256.clone(),
-        url: feed.and_then(|f| f.icon_url(&r.id, &r.version).ok()),
+        url: feed.and_then(|f| f.icon_url(&r.id, &r.version, candidate.listing()).ok()),
         local: local
             .and_then(|bytes| package::read_store(bytes, &candidate.package, &icon.path).ok())
             .map(Vec::into_boxed_slice),
     }))
+}
+
+pub(super) fn screenshots(
+    candidate: &Candidate,
+    feed: Option<&Feed>,
+) -> impl Iterator<Item = Screenshot> {
+    // 镜像只能按签名清单的顺序替换地址；离线时仅凭摘要查缓存。
+    let listing = candidate.listing();
+    let store = &candidate.package.release.store;
+    store
+        .screenshots
+        .iter()
+        .enumerate()
+        .map(move |(i, shot)| Screenshot {
+            alt: shot.alt.clone(),
+            image: Arc::new(StoreImage {
+                url: feed.map(|_| {
+                    listing
+                        .and_then(|r| r.screenshot_url(i))
+                        .unwrap_or_else(|| shot.url.clone())
+                }),
+                size: shot.size,
+                sha256: shot.sha256.clone(),
+                local: None,
+            }),
+        })
 }
 
 pub(super) fn readme(

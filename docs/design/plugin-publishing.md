@@ -2,7 +2,7 @@
 
 ## 打包与发布
 
-首发和更新时，`@tags` 必须从以下 12 个商店分类中**至少选一个**：消息、效率、系统、影音、生活、开发、AI、网络、设备、财经、游戏、资讯。
+首发和更新时，`@tags` 必须从以下商店分类中**至少选一个**：消息、效率、系统、影音、生活、开发、AI、网络、设备、财经、游戏、资讯、主题。提供[桌面主题](../plugin-api/theme.md)的插件可写 `@tags 系统 主题`，商店会突出显示「主题」标签。
 
 **仓库插件**：按 `island-plugins` 的 [docs/guide/publish.md](https://github.com/Wy2926/nodelane-island-plugin/blob/main/docs/guide/publish.md) 执行，提交 `packages/` 中联测通过的原包。
 
@@ -57,7 +57,7 @@ if ($LASTEXITCODE) { throw '登录失败' }
 - `verify`：离线校验签名、内容及兼容性，不执行插件。[宿主打包脚本](../distribution.md#构建输入)读取成功输出的 `<id>-<version>.island`；失败退出码非零。
 - `submit` / `publish`：传源码则本地打包；传 `.island` 则原样上传，禁用 `--key`。
 - 签名：默认在 Windows 凭据管理器生成并复用 Ed25519 身份。`--key FILE` 只读 32 字节原始种子。私钥放在仓库和打包目录外，禁止上传或记录。
-- `login` 按平台根地址或源索引保存凭据，`logout` 仅清除对应登录。自建平台每条平台命令加 `--portal URL`；带截图须用公开 HTTPS 域名，回环 HTTP 只测无图提审。
+- `login` 按平台根地址或源索引保存凭据，`logout` 仅清除对应登录。自建平台每条平台命令加 `--portal URL`。
 
 ## 插件包契约
 
@@ -99,10 +99,10 @@ CLI 从 [Header](../plugin-api/header.md) 生成 [`.nuspec`](https://learn.micro
 
 - `README.md`：UTF-8。在线从源前缀下 `/api/packages/{id}/{version}/assets` 读取 `readmeHtml`，转静态文本展示。
 - `release-notes.md`：只写本次改动，例如 `- 修复暂停后剩余时间显示不准的问题`。[历史更新](updates-and-store.md#插件商店)取自每个旧版本自己的签名清单。
-- `icon.png`：打包为 `store/icon.png`，在线取同版本的[图标接口](https://github.com/MCKanpolat/NuShelf/blob/v0.2.0/docs/package-pages.md) `/api/packages/{id}/{version}/icon`。顶层 `icon` 仍用 Header 的 `@icon`。
+- `icon.png`：打包为 `store/icon.png`，在线取同版本的 `catalogEntry.iconUrl`，缺省取[图标接口](https://github.com/MCKanpolat/NuShelf/blob/v0.2.0/docs/package-pages.md) `/api/packages/{id}/{version}/icon`。顶层 `icon` 仍用 Header 的 `@icon`。
 - `screenshots.json`：按展示顺序列出 `url`、`alt`，首图作封面。打包时读取原图，签入链接、说明、大小和摘要，不内嵌原图。
 
-打包前用投稿账号[上传截图](https://island-dev.nodelane.net/publish)（最多 16 张静态 PNG，每张 ≤ 8 MiB，上传即公开）。官方提审只接受本账号的 `https://island-dev.nodelane.net/screenshots/<SHA-256>.png`，旧官网直链须更换。自管源可用其他稳定的公开 HTTPS 直链。
+打包前用投稿账号[上传截图](https://island-dev.nodelane.net/publish)（最多 16 张静态 PNG，每张 ≤ 8 MiB，上传即公开）。截图直链可跨域，打包和审核时直接读取该地址。官方提审按大小和 SHA-256 核对本账号托管的原图。截图链接已签入插件包，勿使用短期有效的地址。
 
 ## 插件源与归属
 
@@ -115,5 +115,9 @@ CLI 从 [Header](../plugin-api/header.md) 生成 [`.nuspec`](https://learn.micro
 | `Catalog/3.0.0` | 仅更新检测使用 `/v3/catalog/index.json` 的 ETag 和[提交时间](https://github.com/MCKanpolat/NuShelf/blob/v0.2.0/docs/catalog.md)，不含上游缓存填充 |
 | `SearchQueryService` | 按 [NuShelf 排序](updates-and-store.md#插件商店)分页搜索，`totalDownloads` 为该源该插件全版本累计下载量 |
 | `RegistrationsBaseUrl` | 读取各版本及其 `listed` 状态 |
-| `PackageBaseAddress` | 读取 `quota/1.2.0/quota.nuspec`；安装时取 `quota/1.2.0/quota.1.2.0.nupkg` |
+| `PackageBaseAddress` | 可跨域的包目录，读取 `quota/1.2.0/quota.nuspec` 和 `quota/1.2.0/quota.1.2.0.nupkg` |
 | `PackagePublish` | 在选定源发布或下架版本 |
+
+只分发插件包时，在注册页为对应版本提供 `packageContent` 直链。跳过 NuShelf 默认原站地址，先读版本条目，再读 `catalogEntry`，缺省按 `PackageBaseAddress` 取包。兼容旧版宿主时保留原服务索引，仅调整注册页。
+
+同版 `catalogEntry` 可用 `iconUrl` 和按签名清单顺序排列的 `screenshotUrls` 数组分发图片，缺少截图镜像时使用签名中的原地址。插件包和图片直链可跨域、可带查询参数，不携带发布凭据。镜像必须保留原文件字节，不能转码、压缩图片或重打包。

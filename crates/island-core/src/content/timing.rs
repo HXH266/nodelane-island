@@ -4,6 +4,7 @@ use crate::{
     clock::ProgressBinding,
     layout::SpanRun,
     scene::BlobId,
+    theme::palette::Usage,
     view::{ScrollMode, TextReveal, TextScroll, TextSpan},
 };
 use std::{ops::Range, sync::Arc, time::Duration};
@@ -333,9 +334,9 @@ impl Track {
             };
             let start = if super::fill_visible(
                 &self.item,
-                color.unwrap_or(self.accent),
+                color.unwrap_or(self.item.accent),
                 theme,
-                &mut self.canvas_visible,
+                &mut self.ink_visible,
             ) {
                 0.
             } else if let Some(buffer) = self.buffer
@@ -355,9 +356,17 @@ impl Track {
                 .is_some_and(|b| time.watch(b, distance, start..1.));
         };
         let text = &run.text;
-        let base = text.style.color(text.color).themed(theme);
-        let fill = text.fill_color.unwrap_or(self.accent).themed(theme);
-        let span_color = |span: &TextSpan| span.color.map_or(base, |c| c.themed(theme));
+        let base = text.style.color(text.color).resolve(theme, Usage::Text);
+        // 普通滚动文字没有进度片段，逐帧只需解析正文前景。
+        let fill = if text.spans.is_empty() {
+            base
+        } else {
+            text.fill_color
+                .unwrap_or(self.item.accent)
+                .resolve(theme, Usage::Text)
+        };
+        let span_color =
+            |span: &TextSpan| span.color.map_or(base, |c| c.resolve(theme, Usage::Text));
         let last = self.text_offset;
         let mut wait_for_ink = false;
         self.text_offset = if let Some(scroll) = text.scroll

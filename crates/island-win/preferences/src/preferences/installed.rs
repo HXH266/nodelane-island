@@ -1,27 +1,185 @@
-use super::{Command, Panel, navigation::Leave, ui::*};
-use gpui::{ClipboardItem, Div, Pixels, Window, div, prelude::*};
-use gpui_component::{Disableable, button::ButtonVariants, tooltip::Tooltip};
+use super::{
+    Command, Panel,
+    navigation::{Leave, PluginTab},
+    ui::*,
+};
+use gpui::{AssetSource, ClipboardItem, Div, Pixels, SharedString, Window, div, prelude::*};
+use gpui_component::{
+    Disableable, Icon, IconName,
+    button::ButtonVariants,
+    menu::{PopupMenu, PopupMenuItem},
+    tooltip::Tooltip,
+};
+use island_core::activity::{ActivityId, Residency};
 use island_core::prefs::{
     PluginHealth, Subpage,
     store::Action,
     window::{Open, Plugin},
 };
+use std::{collections::BTreeSet, sync::Arc};
 
-// 诊断是宿主分段，不占插件的子页 ID。动态页迟到或重排时，不能跟着旧下标切页。
-fn selected_tab(tabs: &[Subpage], saved: &mut Option<String>, diagnostics: bool) -> usize {
-    if diagnostics {
-        return tabs.len().max(1);
+// GPUI 默认图标集不含键盘和回收站，只补齐菜单需要的两枚图标。
+gpui_kit_assets::icon_assets!(MenuIcons, [Keyboard, Trash]);
+
+fn menu_icon(name: gpui_kit_assets::IconName) -> Icon {
+    let svg = MenuIcons
+        .load(&name.path())
+        .expect("内嵌资源")
+        .expect("已打包的菜单图标");
+    Icon::default().data(&svg)
+}
+
+fn reloadable(plugin: &Plugin) -> bool {
+    plugin.policy.enabled
+        && !matches!(
+            plugin.health,
+            PluginHealth::Disabled | PluginHealth::SafeMode { .. }
+        )
+}
+
+fn activity_targets(plugin: &Plugin, hidden: bool) -> Vec<(SharedString, Command)> {
+    if hidden || !plugin.health.running() {
+        return Vec::new();
     }
-    if let Some(i) = tabs.iter().position(|tab| Some(&tab.id) == saved.as_ref()) {
-        return i;
+    plugin
+        .activities
+        .iter()
+        // 按需、折叠的活动可能没有当前呈现，仍可展开；已关闭的渠道不能从这里绕过。
+        .filter(|a| plugin.policy.activity_channel(&a.channel).1 != Residency::Off)
+        .map(|a| {
+            // 同一渠道可能发布多个活动，保留 ID 供用户区分。
+            let id = a.id.escape_debug();
+            let meta = plugin.policy.channel_meta.get(&a.channel);
+            let label = match meta.and_then(|m| m.label.as_deref()) {
+                Some(name) => format!("{name}（{id}）"),
+                None => id.to_string(),
+            };
+            let target = ActivityId::new(&plugin.id, &a.id);
+            (label.into(), Command::OpenActivity(target))
+        })
+        .collect()
+}
+
+fn plugin_tabs(
+    tabs: &[Subpage],
+    saved: &mut PluginTab,
+    shortcuts: bool,
+) -> (Vec<(PluginTab, SharedString)>, usize) {
+    let mut items = Vec::with_capacity(tabs.len().max(1) + 2);
+    for tab in tabs {
+        let id = PluginTab::Settings(Some(tab.id.clone()));
+        items.push((id, tab.title.clone().into()));
     }
-    if let Some(first) = tabs.first() {
-        *saved = Some(first.id.clone());
+    if items.is_empty() {
+        items.push((PluginTab::Settings(None), "设置".into()));
     }
-    0
+    if shortcuts {
+        items.push((PluginTab::Shortcuts, "快捷键".into()));
+    } else if *saved == PluginTab::Shortcuts {
+        // 最后一项快捷命令消失时留在宿主分段，不为回退挂载业务页。
+        *saved = PluginTab::Diagnostics;
+    }
+    items.push((PluginTab::Diagnostics, "渠道与诊断".into()));
+    if let Some(i) = items.iter().position(|(tab, _)| tab == saved) {
+        return (items, i);
+    }
+    // 等动态页到达再决定是否回到首段，加载期间仍记住原子页 ID。
+    if !tabs.is_empty() {
+        *saved = items[0].0.clone();
+    }
+    (items, 0)
 }
 
 impl Panel {
+    pub(super) fn plugin_menu(
+        id: Arc<str>,
+        cx: &Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + Clone + use<> {
+        let panel = cx.weak_entity();
+        move |mut menu, w, cx| {
+            let Some(entity) = panel.upgrade() else {
+                return menu;
+            };
+            let p = entity.read(cx);
+            let snapshot = p.snapshot.clone();
+            let Some(plugin) = snapshot.plugins.iter().find(|s| s.id == id) else {
+                return menu;
+            };
+            let disabled = p.store_busy() || !p.can_uninstall(plugin);
+            let weak = panel.clone();
+            let send = move |label: SharedString, command: Command| {
+                let weak = weak.clone();
+                PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                    let _ = weak.update(cx, |p, cx| p.send(command.clone(), cx));
+                })
+            };
+            let tab = |label, tab: PluginTab| {
+                let panel = panel.clone();
+                let id = id.clone();
+                PopupMenuItem::new(label).on_click(move |_, w, cx| {
+                    let _ = panel.update(cx, |p, cx| {
+                        p.open_plugin(id.clone(), tab.clone(), None, w, cx)
+                    });
+                })
+            };
+            menu = menu
+                .min_w(control::COMBO)
+                .accessibility_label(format!("{} 的操作", plugin.name));
+            let targets = activity_targets(plugin, snapshot.hidden);
+            let expand = "在岛上展开";
+            let icon = IconName::Maximize;
+            menu = match targets.as_slice() {
+                [] => menu,
+                [(_, command)] => menu.item(send(expand.into(), command.clone()).icon(icon)),
+                _ => {
+                    let send = send.clone();
+                    menu.submenu_with_icon(Some(icon.into()), expand, w, cx, move |sub, _, _| {
+                        let mut sub = sub.scrollable(true);
+                        for (label, command) in &targets {
+                            sub = sub.item(send(label.clone(), command.clone()));
+                        }
+                        sub
+                    })
+                }
+            };
+            menu = menu.item(tab("插件设置", PluginTab::Settings(None)).icon(IconName::Settings));
+            let shortcuts = &snapshot.environment.shortcuts;
+            if shortcuts.iter().any(|s| s.plugin.as_ref() == Some(&id)) {
+                let keyboard = menu_icon(gpui_kit_assets::IconName::Keyboard);
+                menu = menu.item(tab("快捷键", PluginTab::Shortcuts).icon(keyboard));
+            }
+            menu = menu
+                .item(tab("渠道与诊断", PluginTab::Diagnostics).icon(IconName::Info))
+                .separator();
+            if reloadable(plugin) {
+                let reload = send("重载插件".into(), Command::Reload(id.clone()));
+                menu = menu.item(reload.icon(IconName::RefreshCw));
+            }
+            let open = Command::Open(Open::PluginDirectory(id.clone()));
+            menu = menu.item(send("打开插件目录".into(), open).icon(IconName::FolderOpen));
+            if snapshot.store.managed.contains(id.as_ref()) {
+                let id = id.clone();
+                let panel = panel.clone();
+                let uninstall = PopupMenuItem::new("卸载…")
+                    .icon(menu_icon(gpui_kit_assets::IconName::Trash))
+                    .danger()
+                    .disabled(disabled)
+                    .on_click(move |_, w, cx| {
+                        let _ = panel.update(cx, |p, cx| {
+                            // 两种菜单的收起时机不同。让确认框记住卡片，避免恢复到已销毁的菜单。
+                            let focus = cx.focus_handle();
+                            focus.focus(w, cx);
+                            p.plugin_focus = Some((id.clone(), focus));
+                            p.confirm_uninstall([id.to_string()].into(), w, cx);
+                            cx.notify();
+                        });
+                    });
+                menu = menu.separator().item(uninstall);
+            }
+            menu
+        }
+    }
+
     pub(super) fn installed_detail(
         &mut self,
         width: Pixels,
@@ -61,37 +219,21 @@ impl Panel {
         }
 
         let tabs = page.map_or(&[][..], |page| page.tabs.as_slice());
-        let selected = selected_tab(tabs, &mut detail.tab, detail.diagnostics);
-        let mut labels: Vec<_> = tabs.iter().map(|tab| tab.title.clone().into()).collect();
-        if labels.is_empty() {
-            labels.push("设置".into());
-        }
-        let diagnostics = labels.len();
-        labels.push("渠道与诊断".into());
-        let panel = cx.weak_entity();
-        let rendered = page.cloned();
-        let switch = selector(
+        let mut shortcuts = snapshot
+            .environment
+            .shortcuts
+            .iter()
+            .filter(|s| s.plugin.as_ref() == Some(&plugin.id))
+            .peekable();
+        let (items, selected) = plugin_tabs(tabs, &mut detail.tab, shortcuts.peek().is_some());
+        let count = items.len();
+        let host = !detail.tab.is_settings();
+        let diagnostics = detail.tab == PluginTab::Diagnostics;
+        let switch = keyed_selector(
             key(("plugin-tabs", &plugin.id)),
-            labels,
+            items.into_iter(),
             selected,
-            move |i, w, cx| {
-                if i == selected {
-                    return;
-                }
-                let _ = panel.update(cx, |p, cx| {
-                    if !p.commit_fields(w, cx) || !p.set_diagnostics(i == diagnostics, cx) {
-                        return;
-                    }
-                    if let Some(detail) = &mut p.detail {
-                        detail.tab = rendered
-                            .as_ref()
-                            .and_then(|page| page.tabs.get(i))
-                            .map(|t| t.id.clone());
-                        p.scroll.set_offset(Default::default());
-                        cx.notify();
-                    }
-                });
-            },
+            cx.processor(Self::set_plugin_tab),
         );
         let mut body = body
             .child(
@@ -106,20 +248,24 @@ impl Panel {
             })
             .child(
                 div()
-                    .w(layout::PLUGIN_TAB * (diagnostics + 1))
+                    .w(layout::PLUGIN_TAB * count)
                     .max_w_full()
                     .child(switch),
             )
             .children(feedback);
-        if selected == diagnostics {
-            // 诊断不绘制业务控件，也要接收当前会话的页面、拒绝和空闲回执。
+        if host {
+            // 宿主分段不绘制业务控件，也要接收当前会话的页面、拒绝和空闲回执。
             self.fields.begin(
-                key(("diagnostics", &plugin.id)),
+                key(("host-tab", &plugin.id)),
                 &snapshot,
                 session,
                 self.received,
             );
-            return body.child(self.channel_diagnostics(plugin, width, cx));
+            return body.child(if diagnostics {
+                self.channel_diagnostics(plugin, width, cx)
+            } else {
+                self.plugin_shortcuts(shortcuts, cx)
+            });
         }
         if let Some(generation) = plugin.generation {
             for (source, &enabled) in &plugin.notification_sources {
@@ -150,11 +296,8 @@ impl Panel {
                 body = body.child(group(c).child(setting(c, label, Some(description), switch)));
             }
         }
-        let shortcuts = self.plugin_shortcuts(plugin, cx);
         if let Some(session) = session.filter(|_| !tabs.is_empty()) {
-            return body
-                .child(self.business(plugin, session, selected, width, w, cx))
-                .children(shortcuts);
+            return body.child(self.business(plugin, session, selected, width, w, cx));
         }
         // 首次挂载失败仍可改 Header 声明的设置；停用和隔离时不等待动态页。
         if plugin.health.running()
@@ -164,14 +307,12 @@ impl Panel {
         {
             body.child(caption(c, "正在加载插件设置…"))
         } else if plugin.schema.is_empty() {
-            body.when(
-                plugin.notification_sources.is_empty() && shortcuts.is_none(),
-                |d| d.child(empty(c, "\u{e713}", "此插件没有可调整的设置")),
-            )
+            body.when(plugin.notification_sources.is_empty(), |d| {
+                d.child(empty(c, "\u{e713}", "此插件没有可调整的设置"))
+            })
         } else {
             body.child(self.settings(plugin, w, cx))
         }
-        .children(shortcuts)
     }
 
     fn installed_identity(&self, plugin: &Plugin, cx: &Context<Self>) -> Div {
@@ -206,6 +347,31 @@ impl Panel {
                     .id("installed-identity")
                     .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx)),
             );
+        let store = &self.snapshot.store;
+        let managed = store.managed.contains(plugin.id.as_ref());
+        if managed {
+            let id = plugin.id.clone();
+            // 总开关只影响执行，开关状态取自本插件的偏好。
+            let update = toggle(
+                key(("auto-update", &id)),
+                format!("自动更新「{}」", plugin.name),
+                !store.auto_update_excluded.contains(id.as_ref()),
+                self.store_toggle_locked(),
+                cx.listener(move |p, &on, _, cx| {
+                    p.send(
+                        Command::Store(Action::PluginAutoUpdate(id.to_string(), on)),
+                        cx,
+                    );
+                }),
+            );
+            let label = column()
+                .gap_0()
+                .child("自动更新")
+                .when(!store.auto_update, |d| {
+                    d.child(caption(c, "总开关已关，暂不生效"))
+                });
+            header = header.child(row().flex_none().child(label).child(update));
+        }
         if !matches!(plugin.health, PluginHealth::SafeMode { .. }) {
             let id = plugin.id.clone();
             header = header.child(row().flex_none().child("启用").child(toggle(
@@ -224,8 +390,7 @@ impl Panel {
                 }),
             )));
         }
-        let store = &self.snapshot.store;
-        if store.managed.contains(plugin.id.as_ref()) {
+        if managed {
             let installing = store.installing.contains_key(plugin.id.as_ref());
             let uninstall = cx.listener(move |p, _, w, cx| {
                 if p.commit_fields(w, cx) {
@@ -246,21 +411,59 @@ impl Panel {
     pub fn change_installation(&mut self, change: Leave, w: &mut Window, cx: &mut Context<Self>) {
         let Some(detail) = &self.detail else { return };
         let id = &detail.id;
-        let Some(plugin) = self.snapshot.plugins.iter().find(|p| p.id == *id) else {
+        if !self.snapshot.plugins.iter().any(|p| p.id == *id) {
             return;
-        };
+        }
         if matches!(change, Leave::Disable) {
             self.send(Command::Enable(id.clone(), false), cx);
         } else if self.snapshot.store.managed.contains(id.as_ref()) {
-            self.confirm(
-                format!("卸载「{}」？", plugin.name),
-                format!("将停止并移除插件 {id}。设置、渠道策略、停放位置和本机凭据会保留。重装同一签名的插件后会沿用已选的系统通知来源。"),
-                "卸载",
-                Command::Store(Action::Uninstall(id.to_string())),
-                w,
-                cx,
-            );
+            self.confirm_uninstall([id.to_string()].into(), w, cx);
         }
+    }
+
+    pub(super) fn confirm_uninstall(
+        &self,
+        ids: BTreeSet<String>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let single = ids.first().filter(|_| ids.len() == 1).cloned();
+        let (title, target) = if let Some(id) = &single {
+            let Some(p) = self.snapshot.plugins.iter().find(|p| &*p.id == id) else {
+                return;
+            };
+            (format!("卸载「{}」？", p.name), format!("插件 {id}"))
+        } else {
+            (
+                format!("卸载所选的 {} 个插件？", ids.len()),
+                "所选插件".into(),
+            )
+        };
+        let panel = cx.weak_entity();
+        confirm_with_option(
+            title,
+            format!(
+                "将停止并移除{target}。设置、渠道策略、停放位置和本机凭据会保留。重装同一签名的插件后会沿用已选的系统通知来源。"
+            ),
+            "卸载",
+            Some("同时清除插件数据（无法撤销）"),
+            move |clear_storage, w, cx| {
+                let _ = panel.update(cx, |p, cx| {
+                    let action = match &single {
+                        Some(id) => Action::Uninstall {
+                            id: id.clone(),
+                            clear_storage,
+                        },
+                        None => Action::UninstallSelected(ids.clone(), clear_storage),
+                    };
+                    if p.post(Command::Store(action), cx).is_some() {
+                        p.cancel_uninstall(w, cx);
+                    }
+                });
+            },
+            w,
+            cx,
+        );
     }
 
     fn health_bar(&self, plugin: &Plugin, cx: &Context<Self>) -> Option<Div> {
@@ -414,11 +617,7 @@ impl Panel {
                     Command::Reload(plugin.id.clone()),
                     cx,
                 )
-                .disabled(
-                    !plugin.policy.enabled
-                        || matches!(plugin.health, PluginHealth::Disabled)
-                        || self.pending_actions(),
-                ),
+                .disabled(!reloadable(plugin) || self.pending_actions()),
             );
         }
         // 快照日志按时间倒序；只排版最近几行，复制时再取全文。
@@ -439,19 +638,27 @@ impl Panel {
 
 #[test]
 fn detail_selection_survives_loading_and_reordering() {
+    let selected_tab =
+        |tabs: &[Subpage], saved: &mut PluginTab, shortcuts| plugin_tabs(tabs, saved, shortcuts).1;
     let tab = |id: &str| Subpage {
         id: id.into(),
         title: "同名".into(),
         actions: vec![],
         children: vec![],
     };
-    let mut saved = None;
+    let mut saved = PluginTab::Shortcuts;
     assert_eq!(selected_tab(&[], &mut saved, true), 1);
     let mut tabs = [tab("a"), tab("b")];
     assert_eq!(selected_tab(&tabs, &mut saved, true), 2);
+    assert_eq!(selected_tab(&tabs, &mut saved, false), 2);
+    assert_eq!(saved, PluginTab::Diagnostics);
+    assert_eq!(selected_tab(&tabs, &mut saved, true), 3);
+    assert_eq!(selected_tab(&[], &mut saved, false), 1);
+    saved = PluginTab::Settings(None);
     assert_eq!(selected_tab(&tabs, &mut saved, false), 0);
+    assert_eq!(selected_tab(&[], &mut saved, true), 0);
     tabs.swap(0, 1);
-    assert_eq!(selected_tab(&tabs, &mut saved, false), 1);
+    assert_eq!(selected_tab(&tabs, &mut saved, true), 1);
     assert_eq!(selected_tab(&tabs[..1], &mut saved, false), 0);
-    assert_eq!(saved.as_deref(), Some("b"));
+    assert_eq!(saved, PluginTab::Settings(Some("b".into())));
 }

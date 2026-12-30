@@ -16,22 +16,18 @@ local p = { color = color, gap = gap, size = size }
 ---@param background? IslandColor
 ---@return IslandView
 function p.badge(icon, tint, key, background)
-  -- 标准徽标底色取原色透明度的 20%，也可单独指定。
-  if not background then
-    local alpha = tonumber(tint:sub(8), 16) or 255
-    background = tint:sub(1, 7) .. string.format("%02X", math.floor(alpha * 0.2 + 0.5))
-  end
-  return ui.symbol(icon, { key = key, color = tint, badge = background })
+  -- 交给宿主从前景派生 20% 透明度的底色，颜色引用不能按字符串拆分。
+  return ui.symbol(icon, { key = key, color = tint, badge = background or true })
 end
 
 ---@param title string
 ---@param subtitle? string
 ---@return IslandView
 function p.titles(title, subtitle)
-  local main = ui.text(title, { key = "title", style = "title", color = color.primary, transition = "fade" })
+  local main = ui.text(title, { key = "title", style = "title", transition = "fade" })
   if not subtitle then return main end
   return ui.vstack { spacing = gap.title, align = "start", main,
-    ui.text(subtitle, { key = "sub", style = "subtitle", color = color.secondary, transition = "fade" }),
+    ui.text(subtitle, { key = "sub", style = "subtitle", transition = "fade" }),
   }
 end
 
@@ -83,11 +79,9 @@ function p.chip(spec)
   -- %c 只覆盖 NUL 等 ASCII 控制字符，还要拦截正文中的 Unicode 换行、分行和分段符。
   assert(not text:find("%c") and not text:find("\u{85}") and not text:find("\u{2028}")
       and not text:find("\u{2029}"), "single-line chip text required")
-  local tint = spec.color or color.secondary
+  local tint = spec.color or ui.color.text.secondary
   local inset, glyph = gap.controls, 12
-  return ui.zstack { key = key, frame = { w = "fit" }, align = "start",
-    -- 空轨道只提供随内容伸缩的圆底，不产生按钮命中区或悬停反馈。
-    ui.progress(0, { frame = { h = size.cover } }),
+  return ui.zstack { key = key, frame = { w = "fit", min_h = size.cover }, align = "start", surface = "neutral",
     -- 图标占左内边距，窄 Slot 只截字；增删图标不改变文字相对 Key 的子路径。
     ui.text(text, { style = "caption", transition = "fade", color = tint,
       padding = { x = inset, y = 3, left = spec.icon and (inset + glyph + gap.inline) } }),
@@ -114,7 +108,7 @@ end
 function p.status(spec)
   return ui.hstack { key = required(spec.key, "status key required"), spacing = gap.inline,
     ui.symbol(required(spec.icon, "status icon required"), { size = size.icon, color = spec.color }),
-    ui.text(required(spec.label, "status label required"), { color = color.primary, transition = "fade" }),
+    ui.text(required(spec.label, "status label required"), { transition = "fade" }),
   }
 end
 
@@ -130,7 +124,7 @@ function p.metric(spec)
   return ui.hstack { key = required(spec.key, "metric key required"), spacing = gap.inline, align = "end",
     ui.text(tostring(value), { style = style or "metric", color = spec.color, transition = "numeric" }),
     ui.text(required(spec.unit, "metric unit required"), {
-      style = style == "kpi" and "subtitle" or "caption", color = color.secondary, transition = "fade",
+      style = style == "kpi" and "subtitle" or "caption", color = ui.color.text.secondary, transition = "fade",
     }),
   }
 end
@@ -147,7 +141,7 @@ function p.progress_row(spec)
     ui.progress(value, { color = spec.color }),
     -- 为 100% 预留整列，进位时不能反向挤短轨道。
     ui.zstack { align = "end", frame = { w = 36 },
-      ui.text(percent .. "%", { style = "metric", color = color.primary, transition = "numeric" }),
+      ui.text(percent .. "%", { style = "metric", transition = "numeric" }),
     },
   }
 end
@@ -176,9 +170,9 @@ function p.actions(actions)
       assert(a.on_click == nil, "disabled action cannot have a callback")
     end
     local icon = a.icon ~= nil and ui.symbol(required(a.icon, "action icon required"),
-      { size = a.size or size.icon, color = color.primary })
+      { size = a.size or size.icon })
     local label = a.label ~= nil and ui.text(required(a.label, "action label required"),
-      { color = color.primary, transition = "fade" })
+      { transition = "fade" })
     -- 单图标和单文本保留原子路径，组合时整组居中且只提供一个焦点。
     local child = icon and label and ui.hstack { spacing = gap.inline, icon, label } or icon or label
     row[i] = ui.button(child, a.on_click, {
@@ -208,9 +202,9 @@ function p.timeline(spec)
   return ui.vstack { spacing = gap.controls, align = "start",
     bar,
     ui.hstack { spacing = gap.controls,
-      ui.text(timestamp(position), { key = key .. ":pos", style = "caption", color = color.tertiary, transition = "numeric" }),
+      ui.text(timestamp(position), { key = key .. ":pos", style = "caption", transition = "numeric" }),
       ui.spacer(0),
-      ui.text(timestamp(duration), { key = key .. ":dur", style = "caption", color = color.tertiary, transition = "fade" }),
+      ui.text(timestamp(duration), { key = key .. ":dur", style = "caption", transition = "fade" }),
     },
     spec.controls and ui.spacer(0),
     spec.controls,
@@ -237,7 +231,7 @@ function p.alert(spec)
   local leading = icon
   if spec.compact_title then
     leading = ui.hstack { spacing = gap.inline, icon,
-      ui.text(spec.title, { key = "title", color = color.primary, transition = "fade" }),
+      ui.text(spec.title, { key = "title", transition = "fade" }),
     }
   end
   return {
@@ -262,8 +256,8 @@ end
 
 -- 反馈只决定内容与档位，打扰等级和停留时间仍由 Alert 的 Channel 决定。
 local feedback = {
-  info = { "Info", color.accent }, success = { "Check", color.positive },
-  warning = { "Warning", color.warning }, error = { "Error", color.destructive },
+  info = { "Info", ui.color.accent }, success = { "Check", ui.color.positive },
+  warning = { "Warning", ui.color.warning }, error = { "Error", ui.color.destructive },
 }
 
 local function single_line(text)

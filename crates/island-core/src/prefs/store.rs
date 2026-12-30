@@ -98,6 +98,7 @@ pub struct Item {
     pub selected_url: Option<String>,
     pub status: Status,
     pub error: Option<String>,
+    /// 发现列表只带首张，详情带全部；本地导入不提供外部截图。
     pub screenshots: Vec<Screenshot>,
     pub readme: Option<String>,
     /// 只在详情中传递，关闭后释放已读取的历史。
@@ -109,6 +110,7 @@ pub struct Item {
 }
 
 pub const DEFAULT_AUTO_UPDATE: bool = true;
+pub const DEFAULT_SHOW_SCREENSHOTS: bool = true;
 
 #[derive(Clone)]
 pub struct Catalog {
@@ -127,8 +129,12 @@ pub struct Catalog {
     /// 侧栏按全部启用源计数，列表和批量操作仍遵循当前筛选。
     pub update_count: usize,
     pub auto_update: bool,
+    pub auto_update_excluded: BTreeSet<String>,
+    pub show_screenshots: bool,
     pub managed: BTreeSet<String>,
     pub detail: Option<Item>,
+    /// 多包导入预览，与详情互斥；本地路径只留在宿主。
+    pub imports: Vec<Item>,
     /// 按插件 ID 占用安装位，换筛选、换票据或重新开窗仍能识别同一插件。
     pub installing: BTreeMap<String, String>,
     /// 消息可能合并，按原票据分别确认已离开列表的结果。
@@ -154,8 +160,11 @@ impl Default for Catalog {
             updates: vec![],
             update_count: 0,
             auto_update: DEFAULT_AUTO_UPDATE,
+            auto_update_excluded: BTreeSet::new(),
+            show_screenshots: DEFAULT_SHOW_SCREENSHOTS,
             managed: BTreeSet::new(),
             detail: None,
+            imports: vec![],
             installing: BTreeMap::new(),
             install_results: BTreeMap::new(),
             more: false,
@@ -187,21 +196,32 @@ pub enum Action {
         url: String,
     },
     CloseDetail,
-    Import(PathBuf),
+    Import(Vec<PathBuf>),
     Install(String),
-    Uninstall(String),
+    Uninstall {
+        id: String,
+        clear_storage: bool,
+    },
+    UninstallSelected(BTreeSet<String>, bool),
     /// 只确认本次列表中的更新票据，服务端逐项复核。
     UpdateAll(Vec<String>),
     AutoUpdate(bool),
     /// 仅确认当前发现结果中的新装票据，不能用于更新或选源。
     InstallSelected(Vec<String>),
+    /// 仅确认本次多包导入预览中的本地新装和更新。
+    InstallLocal(Vec<String>),
+    ShowScreenshots(bool),
+    /// 允许自动更新时移除该 ID 的例外，仍遵循总开关。
+    PluginAutoUpdate(String, bool),
 }
 
 impl Action {
     pub fn install_tickets(&self) -> &[String] {
         match self {
             Self::Install(ticket) => std::slice::from_ref(ticket),
-            Self::InstallSelected(tickets) | Self::UpdateAll(tickets) => tickets,
+            Self::InstallSelected(tickets)
+            | Self::InstallLocal(tickets)
+            | Self::UpdateAll(tickets) => tickets,
             _ => &[],
         }
     }

@@ -1,8 +1,11 @@
 use super::*;
 use island_core::{
-    activity::{ChannelId, HOST_ALERT_CHANNEL},
+    activity::{ChannelId, ExpandedSize, HOST_ALERT_CHANNEL},
+    geometry::Polygon,
     prefs::window::Target,
     stage::{MenuAction, NavigationKey as Key},
+    theme::Theme,
+    view::{Button, ButtonHold, ViewKind},
 };
 
 fn open_at(h: &mut Host, p: Point) {
@@ -506,6 +509,369 @@ fn button_rect(h: &Host, key: &str) -> (Rect, f32) {
     r.expect("visible Button")
 }
 
+fn notch(left: f32, right: f32, depth: f32) -> Input {
+    expanded_shape(notch_points(left, right, depth))
+}
+
+fn notch_points(left: f32, right: f32, depth: f32) -> Vec<Point> {
+    let p = Point::new;
+    vec![
+        p(0., 0.),
+        p(left, 0.),
+        p(left, depth),
+        p(right, depth),
+        p(right, 0.),
+        p(1., 0.),
+        p(1., 1.),
+        p(0., 1.),
+    ]
+}
+
+fn expanded_shape(points: Vec<Point>) -> Input {
+    Input::Theme(Some(
+        Theme {
+            expanded_shape: Some(Polygon::new(points).unwrap()),
+            ..Default::default()
+        }
+        .into(),
+    ))
+}
+
+fn notched_actions(reduced: bool, depth: f32, hold: bool) -> (Host, ActivitySnapshot) {
+    let mut h = Host::new(reduced);
+    h.input(notch(0.84, 0.88, depth));
+    let mut a = snapshot("actions", 1);
+    a.views.expanded.size = ExpandedSize::S;
+    a.views.expanded.leading = Some(View::button(View::symbol("Play")).key("first"));
+    a.views.expanded.trailing = Some(
+        View::new(ViewKind::Button {
+            child: Box::new(View::text("action", TextStyle::Label)),
+            options: Button {
+                accessible_name: Some("action".into()),
+                hold: hold.then_some(ButtonHold {
+                    long_press: true,
+                    repeat_ms: None,
+                }),
+                ..Default::default()
+            },
+            generation: 1,
+        })
+        .key("action")
+        .frame(Some(72.), Some(36.)),
+    );
+    h.upsert(a.clone());
+    h.ticks(180);
+    h.click(h.segment_center("actions"));
+    h.ticks(180);
+    h.input(Input::BeginNavigation);
+    assert!(h.stage.focused_button().unwrap().accessible_name.is_none());
+    h.input(Input::Key(Key::Tab));
+    h.ticks(180);
+    (h, a)
+}
+
+#[test]
+fn notched_button_accepts_enter_space_and_pointer_on_the_same_action() {
+    for reduced in [false, true] {
+        for (depth, cut) in [(0.10, false), (0.68, true)] {
+            let (mut h, _) = notched_actions(reduced, depth, false);
+            let (rect, radius) = button_rect(&h, "action");
+            let mid = rect.midpoint();
+            let side = Point::new(mid.x - rect.width * 0.25, mid.y);
+            let action = NodeId::Stable(Identity::Key("action".into()));
+            assert_eq!(h.stage.hit_test(mid).is_none(), cut);
+            assert_eq!(h.stage.hit_test(side).unwrap().button.unwrap().0, action);
+            let click = |h: &mut Host| {
+                let mut events = h.stage.drain_events();
+                assert!(
+                    matches!(events.next(), Some(StageEvent::Click { owner, node, path, .. })
+                    if owner == Owner::Activity(id("actions")) && node == action
+                        && path.slot == Slot::Trailing && path.generation == 1)
+                );
+                assert!(events.next().is_none());
+            };
+            for key in [Key::Enter, Key::Space] {
+                // 补查热区不能把焦点环移到凹口旁的采样点。
+                ring(&h, rect, radius);
+                assert_eq!(
+                    h.stage.focused_button().unwrap().accessible_name.as_deref(),
+                    Some("action")
+                );
+                h.input(Input::Key(key));
+                click(&mut h);
+                h.input(Input::KeyUp(key));
+                h.ticks(180);
+                assert!(h.stage.drain_events().next().is_none());
+            }
+            h.input(Input::Move(side));
+            h.click(side);
+            click(&mut h);
+        }
+    }
+}
+
+#[test]
+fn an_off_center_strip_can_receive_focus_and_activate() {
+    for bounds in [false, true] {
+        let (mut h, mut a) = notched_actions(false, 0.68, false);
+        let ViewKind::Button { options, .. } =
+            &mut a.views.expanded.trailing.as_mut().unwrap().kind
+        else {
+            unreachable!()
+        };
+        options.bounds = bounds;
+        h.upsert(a);
+        h.ticks(180);
+        let (rect, radius) = button_rect(&h, "action");
+        let card = h.blob(&CARD).contour.rect();
+        let strip = |x: f32, width: f32, tip: f32| {
+            let [l, r] = [-0.5, 0.5].map(|k| (x + width * k - card.x) / card.width);
+            let p = Point::new;
+            expanded_shape(vec![
+                p(0., 0.),
+                p(0.74, 0.),
+                p(0.74, 0.85),
+                p(l, 0.85),
+                p(l, tip),
+                p(r, tip),
+                p(r, 0.85),
+                p(0.98, 0.85),
+                p(0.98, 0.),
+                p(1., 0.),
+                p(1., 1.),
+                p(0., 1.),
+            ])
+        };
+        // 竖带穿过像素中心，所有顶点都在控件外，最窄时只有一列能点。
+        let side = Point::new(rect.x + rect.width * 0.25 + 0.5, rect.midpoint().y + 0.5);
+        let action = NodeId::Stable(Identity::Key("action".into()));
+        for width in [0.76, 2., 8., 20.] {
+            h.input(Input::Key(Key::BackTab));
+            h.input(strip(side.x, width, 0.2));
+            assert!(h.stage.hit_test(rect.midpoint()).is_none());
+            assert_eq!(h.stage.hit_test(side).unwrap().button.unwrap().0, action);
+            h.input(Input::Key(Key::Tab));
+            if bounds {
+                let focus = h.stage.focus_ring().unwrap().contour;
+                assert_eq!((focus.rect(), focus.blob.radius), (rect.outset(3.), 0.));
+            } else {
+                ring(&h, rect, radius);
+            }
+            for key in [Key::Enter, Key::Space] {
+                h.input(Input::Key(key));
+                h.input(Input::KeyUp(key));
+                let mut events = h.stage.drain_events();
+                assert!(
+                    matches!(events.next(), Some(StageEvent::Click { node, .. }) if node == action)
+                );
+                assert!(events.next().is_none());
+            }
+        }
+        // 同一小段只伸进左下角 1 DIP，整框能接住，圆角不能借外接矩形获焦。
+        let corner = Point::new(rect.x + 0.5, rect.bottom() - 0.5);
+        h.input(Input::Key(Key::BackTab));
+        let tip = (rect.bottom() - 1. - card.y) / card.height;
+        h.input(strip(corner.x, 0.76, tip));
+        assert_eq!(h.stage.hit_test(corner).unwrap().button.is_some(), bounds);
+        h.input(Input::Key(Key::Tab));
+        assert_eq!(
+            h.stage.focused_button().unwrap().accessible_name.as_deref(),
+            bounds.then_some("action")
+        );
+    }
+}
+
+#[test]
+fn a_notch_covering_the_whole_button_revokes_focus_and_the_pending_press() {
+    for reduced in [false, true] {
+        let (mut h, _) = notched_actions(reduced, 0.68, true);
+        let (rect, _) = button_rect(&h, "action");
+        h.input(Input::Key(Key::Space));
+        assert_eq!(
+            h.stage.next_deadline(),
+            Some(h.now + Duration::from_millis(500))
+        );
+        h.input(notch(0.74, 0.98, 0.85));
+        h.ticks(180);
+        h.input(Input::KeyUp(Key::Space));
+        assert!(h.stage.drain_events().next().is_none());
+        assert_eq!(button_rect(&h, "action").0, rect);
+        let (first, radius) = button_rect(&h, "first");
+        ring(&h, first, radius);
+        for key in [Key::Tab, Key::BackTab] {
+            h.input(Input::Key(key));
+            ring(&h, first, radius);
+        }
+
+        // 着色器回退后按钮重新可达，恢复凹口后松手不能沿用旧焦点放行。
+        h.stage.set_theme_shader_active(false);
+        h.input(Input::Key(Key::Tab));
+        h.input(Input::Key(Key::Enter));
+        assert!(h.stage.next_deadline().is_some());
+        h.stage.set_theme_shader_active(true);
+        assert!(h.stage.hit_test(rect.midpoint()).is_none());
+        h.input(Input::KeyUp(Key::Enter));
+        assert!(h.stage.drain_events().next().is_none());
+    }
+}
+
+#[test]
+fn shader_recovery_cancels_the_press_even_if_the_shader_fails_again() {
+    for reduced in [false, true] {
+        let (mut h, _) = notched_actions(reduced, 0.68, true);
+        // 恢复后仍露出两侧时，保留当前焦点和按压。
+        h.stage.set_theme_shader_active(false);
+        h.input(Input::Key(Key::Space));
+        h.stage.set_theme_shader_active(true);
+        h.input(Input::KeyUp(Key::Space));
+        assert!(matches!(
+            h.stage.drain_events().next(),
+            Some(StageEvent::Click { path, .. }) if path.slot == Slot::Trailing
+        ));
+
+        h.input(notch(0.74, 0.98, 0.85));
+        let (first, radius) = button_rect(&h, "first");
+        // 再次回退后分别立即松手、等过长按期限再松手，均不能复活旧按压。
+        for frames in [0, 90] {
+            h.stage.set_theme_shader_active(false);
+            h.input(Input::Key(Key::Tab));
+            h.input(Input::Key(Key::Space));
+            assert_eq!(
+                h.stage.next_deadline(),
+                Some(h.now + Duration::from_millis(500))
+            );
+            h.stage.set_theme_shader_active(true);
+            ring(&h, first, radius);
+            assert_eq!(h.stage.next_deadline(), None);
+            h.stage.set_theme_shader_active(false);
+            ring(&h, first, radius);
+            h.ticks(frames);
+            h.input(Input::KeyUp(Key::Space));
+            h.ticks(90);
+            assert!(h.stage.drain_events().next().is_none());
+        }
+    }
+}
+
+#[test]
+fn shader_recovery_keeps_a_press_only_if_the_pointer_still_hits_the_button() {
+    for reduced in [false, true] {
+        for (hold, long) in [(false, false), (true, false), (true, true)] {
+            let (mut h, _) = notched_actions(reduced, 0.68, hold);
+            h.input(Input::CancelInteraction);
+            assert!(!h.stage.navigating());
+            let rect = button_rect(&h, "action").0;
+            let card = h.blob(&CARD).contour.rect();
+            let mid = rect.midpoint();
+            let edge = Point::new(rect.x + 0.5, mid.y);
+            // 全裁切，或只留左侧一列：按钮仍可聚焦也不能替落在凹口里的指针续按。
+            let strip = (rect.x + 0.76 - card.x) / card.width;
+            for (left, p, keep) in [(0.74, mid, false), (strip, mid, false), (strip, edge, true)] {
+                h.input(notch(left, 0.98, 0.85));
+                h.stage.set_theme_shader_active(false);
+                h.input(Input::Move(p));
+                h.ticks(180);
+                let target = h.stage.hit_test(p).unwrap().button.unwrap();
+                let deadline = h.now + Duration::from_millis(500);
+                h.input(left_down(p));
+                // 144 Hz 下约 479 ms，按压动效已静止，长按尚未到期。
+                h.ticks(if long { 69 } else { 3 });
+                assert!(!long || h.stage.is_settled());
+                assert!(h.stage.theme_motion(CARD).pressed);
+                assert_eq!(h.stage.next_deadline(), hold.then_some(deadline));
+
+                h.stage.set_theme_shader_active(true);
+                assert!(h.stage.hit_test(mid).is_none());
+                assert_eq!(h.stage.hit_test(edge).is_some(), left == strip);
+                assert_eq!(h.stage.theme_motion(CARD).pressed, keep);
+                assert_eq!(h.stage.next_deadline(), (hold && keep).then_some(deadline));
+                // 普通按压失去点击资格后仍可起拖；长按移出即释放捕获。
+                assert_eq!(h.stage.pointer_captured(), !hold || keep);
+                if long {
+                    h.tick();
+                }
+                h.stage.set_theme_shader_active(false);
+                assert_eq!(h.stage.hit_test(p).unwrap().button.unwrap(), target);
+                assert_eq!(h.stage.theme_motion(CARD).pressed, keep);
+                if long {
+                    h.ticks(20);
+                }
+                h.input(Input::Up(p));
+                assert!(!h.stage.pointer_captured());
+                let mut events = h.stage.drain_events();
+                if keep {
+                    let action = match events.next().unwrap() {
+                        StageEvent::Click { node, path, .. } if !long => (node, path),
+                        StageEvent::ButtonHold { node, path, .. } if long => (node, path),
+                        other => panic!("{other:?}"),
+                    };
+                    assert_eq!(action, target);
+                }
+                assert!(events.next().is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn the_visible_sides_of_a_notched_button_still_respect_a_blocking_overlay() {
+    for loading in [false, true] {
+        let (mut h, mut a) = notched_actions(false, 0.68, true);
+        let (rect, _) = button_rect(&h, "action");
+        let action = a.views.expanded.trailing.take().unwrap();
+        let mut cover = action.clone().key("cover");
+        let ViewKind::Button { options, .. } = &mut cover.kind else {
+            unreachable!()
+        };
+        options.loading = loading;
+        options.disabled = !loading;
+        a.views.expanded.trailing = Some(View::zstack(Align::Center, vec![action, cover]));
+        h.input(Input::Key(Key::Space));
+        h.upsert(a);
+        // 覆盖层淡入首帧就接管两侧热区，中心仍被凹口裁掉。
+        let mid = rect.midpoint();
+        assert!(h.stage.hit_test(mid).is_none());
+        for x in [rect.x + 1., rect.right() - 1.] {
+            assert!(h.stage.hit_test(Point::new(x, mid.y)).unwrap().blocked);
+        }
+        h.input(Input::KeyUp(Key::Space));
+        assert!(h.stage.focused_button().unwrap().accessible_name.is_none());
+        h.input(Input::Key(Key::Tab));
+        assert!(h.stage.focused_button().unwrap().accessible_name.is_none());
+        assert!(h.stage.drain_events().next().is_none());
+    }
+}
+
+#[test]
+fn a_notched_button_cannot_transfer_a_press_to_a_new_generation() {
+    let (mut h, mut a) = notched_actions(false, 0.68, true);
+    h.input(Input::Key(Key::Enter));
+    assert_eq!(
+        h.stage.next_deadline(),
+        Some(h.now + Duration::from_millis(500))
+    );
+    let ViewKind::Button { generation, .. } = &mut a.views.expanded.trailing.as_mut().unwrap().kind
+    else {
+        unreachable!()
+    };
+    *generation += 1;
+    h.upsert(a);
+    h.input(Input::KeyUp(Key::Enter));
+    h.ticks(180);
+    assert!(h.stage.drain_events().next().is_none());
+    h.input(Input::Key(Key::Enter));
+    h.input(Input::KeyUp(Key::Enter));
+    assert!(matches!(
+        h.stage.drain_events().next(),
+        Some(StageEvent::Click { path, .. }) if path.generation == 2
+    ));
+    // 重载宽限期内仍绘制旧快照，不能用新的按键重新发起旧动作。
+    h.input(Input::Reload("test".into()));
+    h.input(Input::Key(Key::Space));
+    h.input(Input::KeyUp(Key::Space));
+    assert!(h.stage.drain_events().next().is_none());
+}
+
 #[test]
 fn expanded_navigation_uses_layout_order_and_latest_button_path_through_updates() {
     let mut h = Host::new(false);
@@ -829,6 +1195,101 @@ fn side_peek_alert_faces_inward_and_dismisses_on_click() {
             .iter()
             .any(|o| matches!(o, Owner::Alert(_)))
     );
+}
+
+fn text_alert(owner: ActivityId, channel: &str) -> Input {
+    let mut a = AlertSnapshot::new(owner, ActivityViews::default());
+    a.channel = channel.into();
+    a.views.compact_leading = Some(View::text("专注　结束", TextStyle::Title));
+    a.views.expanded.size = ExpandedSize::S;
+    a.views.expanded.center = Some(View::text("专注已结束　　请起身活动", TextStyle::Title));
+    Input::Command(HostCommand::Alert(Box::new(a)))
+}
+
+#[test]
+fn alert_receipt_survives_a_notch_on_the_first_ready_frame() {
+    use StageEvent::{AlertEnded, AlertLoopEnded, AlertShown};
+    use island_core::prefs::ChannelMeta;
+
+    for reduced in [false, true] {
+        for side in [false, true] {
+            let mut h = Host::new(reduced);
+            let mut policy = PluginPolicy::default();
+            policy.channel_meta.insert(
+                "alert".into(),
+                ChannelMeta {
+                    loop_sound: true,
+                    ..Default::default()
+                },
+            );
+            h.input(with_peek(policy));
+            let (channel, level) = if side {
+                h.input(Input::DockPosition(island_core::DockPosition::LeftCenter));
+                h.input(Input::Theme(Some(
+                    Theme {
+                        shape: Polygon::new(notch_points(0.275, 0.315, 0.94)),
+                        ..Default::default()
+                    }
+                    .into(),
+                )));
+                ("brief", InterruptionLevel::Peek)
+            } else {
+                h.input(notch(0.42, 0.47, 0.94));
+                ("alert", InterruptionLevel::Banner)
+            };
+            h.ticks(180);
+            h.input(text_alert(id("timer"), channel));
+            let mut ready = false;
+            for _ in 0..120 {
+                if !h.tick() {
+                    continue;
+                }
+                h.stage.draw_commands(|c| {
+                    if matches!(c.owner, Owner::Alert(_)) && (c.interactive || c.blocks_input) {
+                        assert!(h.blob(&CARD).sdf(c.rect.midpoint()) > 0.);
+                        ready = true;
+                    }
+                });
+                assert!(h.stage.drain_events().next().is_none());
+                h.stage.record_presented_alerts();
+                if ready {
+                    break;
+                }
+            }
+            assert!(ready);
+            let owner = (!side).then(|| id("timer"));
+            let shown = AlertShown(ChannelId::new("test", channel), level, owner.clone());
+            assert!(h.stage.drain_events().eq([shown]));
+            h.input(Input::Theme(None));
+            present(&mut h, 450);
+            let mut events = h.stage.drain_events();
+            if let Some(owner) = owner {
+                assert_eq!(events.next(), Some(AlertLoopEnded(owner)));
+            }
+            assert!(events.eq([AlertEnded(id("timer"), 0, AlertEndReason::Timeout)]));
+        }
+    }
+}
+
+#[test]
+fn host_alert_receipt_waits_for_a_strip_crossing_nonblank_text() {
+    let mut h = Host::new(false);
+    let owner = ActivityId::new(HOST_ALERT_CHANNEL, "update");
+    let p = Point::new;
+    let strip = |l, r| expanded_shape(vec![p(l, 0.), p(r, 0.), p(r, 1.), p(l, 1.)]);
+    h.input(notch(0.01, 0.99, 0.94));
+    h.input(text_alert(owner.clone(), HOST_ALERT_CHANNEL));
+    present(&mut h, 120);
+    assert!(h.stage.drain_events().next().is_none());
+    // 中心已露出，但竖带仍完全落在两个全角空格内。
+    h.input(strip(0.445, 0.461));
+    present(&mut h, 60);
+    assert!(h.stage.drain_events().next().is_none());
+    // 窄带从左段文字中间穿过，中心、四角和两端均在带外。
+    h.input(strip(0.35, 0.355));
+    present(&mut h, 60);
+    let shown = StageEvent::HostAlertShown(owner.id);
+    assert!(h.stage.drain_events().eq([shown]));
 }
 
 #[test]

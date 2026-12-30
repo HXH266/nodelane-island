@@ -1,5 +1,11 @@
 use super::*;
-use crate::{geometry::Contour, scene::FocusRing, spring::Spring, view::Button};
+use crate::{
+    geometry::{Contour, Polygon},
+    scene::FocusRing,
+    spring::Spring,
+    theme::palette::{Role, SurfaceId, Usage},
+    view::Button,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavigationKey {
@@ -50,6 +56,110 @@ pub(super) fn cycle(current: Option<usize>, count: usize, reverse: bool) -> usiz
     }
 }
 
+pub(super) fn contour_hit<'a>(
+    contour: Contour,
+    hit: impl Fn(Point) -> Option<bool>,
+    polygon: impl FnOnce() -> Option<(&'a Polygon, Contour)>,
+) -> bool {
+    // 中心被上层拦截时直接拒绝；只有落在轮廓外（None）才补查同一热区。
+    if let Some(reachable) = hit(contour.center) {
+        return reachable;
+    }
+    let visible = |p| hit(p) == Some(true);
+    inset_hit(contour, visible)
+        || polygon().is_some_and(|(shape, card)| polygon_hit(contour, shape, card, visible))
+}
+
+// 四边中点和圆角 45° 处也用于提醒本体的可见性检查。
+fn inset_hit(contour: Contour, visible: impl Fn(Point) -> bool) -> bool {
+    let rect = contour.rect();
+    let inset = rect.capsule_radius().min(1.);
+    let Point { x, y } = contour.center;
+    let inner = rect.outset(-inset);
+    let radius = (contour.blob.radius - inset).max(0.);
+    let corners = inner.outset(-radius * (1. - std::f32::consts::FRAC_1_SQRT_2));
+    visible(Point::new(inner.x, y))
+        || visible(Point::new(inner.right(), y))
+        || visible(Point::new(x, inner.y))
+        || visible(Point::new(x, inner.bottom()))
+        || [corners.x, corners.right()]
+            .into_iter()
+            .any(|x| visible(Point::new(x, corners.y)) || visible(Point::new(x, corners.bottom())))
+}
+
+// 中心在多边形外时，只要有面积相交，就有一条边穿过热区内部，两个端点都可能在外面。
+fn polygon_hit(
+    control: Contour,
+    shape: &Polygon,
+    card: Contour,
+    visible: impl Fn(Point) -> bool,
+) -> bool {
+    let vertex = |v: Point| {
+        Point::new(
+            card.center.x + (v.x - 0.5) * card.blob.width,
+            card.center.y + (v.y - 0.5) * card.blob.height,
+        )
+    };
+    let rect = control.rect();
+    let radius = control.blob.radius;
+    let bounds = card.rect();
+    let step = 2.
+        * rounding_error(bounds.x, bounds.right()).max(rounding_error(bounds.y, bounds.bottom()));
+    // 每次真实命中都要重算整个多边形，限制复核次数，避免密集边界被遮挡时出现平方开销。
+    // shortcut: 只复核前八条穿入热区的边，若需识别多层遮挡间的任意细缝，再细分可见线段。
+    let mut remaining = 8;
+    let points = shape.points();
+    let mut prev = vertex(points[points.len() - 1]);
+    for &v in points {
+        let a = prev;
+        let b = vertex(v);
+        prev = b;
+        if a.x.max(b.x) <= rect.x
+            || a.x.min(b.x) >= rect.right()
+            || a.y.max(b.y) <= rect.y
+            || a.y.min(b.y) >= rect.bottom()
+        {
+            continue;
+        }
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let len = dx.hypot(dy);
+        if len == 0. {
+            continue;
+        }
+        // 沿边法线取圆角矩形的支撑点（内框角点加半径，整框半径为零）。
+        // 两侧支撑点的连线穿过每条相交的平行线。交点超出线段时，取较近端点即可。
+        let (nx, ny) = (-dy / len, dx / len);
+        let sx = nx.signum() * (rect.width * 0.5 - radius) + nx * radius;
+        let sy = ny.signum() * (rect.height * 0.5 - radius) + ny * radius;
+        let t = (((control.center.x - a.x) * sy - (control.center.y - a.y) * sx)
+            / (dx * sy - dy * sx))
+            .clamp(0., 1.);
+        let p = Point::new(a.x + t * dx, a.y + t * dy);
+        let depth = -control.sdf(p);
+        if depth <= 0. {
+            continue;
+        }
+        if visible(p) {
+            return true;
+        }
+        // 边界换算可能向外舍入。避开端点后沿法线试两侧，步长受热区内余量限制。
+        let d = step.min(depth * 0.25);
+        let along = ((0.5 - t) * len).clamp(-d, d);
+        let x = p.x + ny * along;
+        let y = p.y - nx * along;
+        if visible(Point::new(x + nx * d, y + ny * d))
+            || visible(Point::new(x - nx * d, y - ny * d))
+        {
+            return true;
+        }
+        remaining -= 1;
+        if remaining == 0 {
+            break;
+        }
+    }
+    false
+}
+
 impl<M: TextMeasurer> Stage<M> {
     pub fn navigating(&self) -> bool {
         self.navigation.is_some() || self.editor.is_some()
@@ -75,7 +185,7 @@ impl<M: TextMeasurer> Stage<M> {
         if self.page_drag_blob() == Some(nav.focus.blob) {
             return None;
         }
-        let (target, outline_of) = self.focus_contour(&nav.focus, true)?;
+        let (target, outline_of, surface, bounds) = self.focus_contour(&nav.focus, true)?;
         let theme = self.theme.as_deref();
         let style = crate::theme::controls::Controls::get(theme).focus;
         let monitor = self.monitor_at(target.center).1.monitor;
@@ -87,6 +197,12 @@ impl<M: TextMeasurer> Stage<M> {
             return None;
         }
         let centerline = offset + width * 0.5;
+        // 只有显式整框按钮外扩后仍为方角，普通主题的零半径和岛外框沿用原偏移。
+        let radius = if bounds {
+            0.
+        } else {
+            target.blob.radius + centerline
+        };
         Some(FocusRing {
             monitor,
             taskbar_slot: self
@@ -94,14 +210,18 @@ impl<M: TextMeasurer> Stage<M> {
                 .taskbar_slot,
             contour: Contour::new(
                 target.rect().outset(centerline),
-                target.blob.radius + centerline,
+                radius,
                 target.blob.exponent,
             ),
             outline_of,
-            color: style
-                .color
-                .unwrap_or(crate::view::Color::TEXT_PRIMARY)
-                .themed(theme),
+            color: match style.color {
+                Some(color) => color.themed(theme.filter(|t| t.palette.is_none())),
+                None => Color {
+                    surface,
+                    ..Color::semantic(Role::Focus)
+                }
+                .resolve(theme, Usage::Stroke),
+            },
             width,
             opacity: nav.opacity.value.clamp(0., 1.),
         })
@@ -111,11 +231,25 @@ impl<M: TextMeasurer> Stage<M> {
         &self,
         hit: &Hit,
         allow_pending: bool,
-    ) -> Option<(Contour, Option<BlobId>)> {
+    ) -> Option<(Contour, Option<BlobId>, SurfaceId, bool)> {
         let body = self.body(&hit.blob)?;
         if let Some((node, path)) = hit.control() {
+            // 重载宽限期可继续显示焦点，旧快照不能接收新动作。
+            if !allow_pending
+                && let Some(Owner::Activity(id)) = &hit.owner
+                && !self.arbiter.activity_live(id)
+            {
+                return None;
+            }
+            // 从同一图元取得整框声明和底面，焦点环逐帧采样无需再查布局。
+            let control = |paint: &Paint, rect, radius, surface| {
+                let (rect, radius) = paint.control_bounds(rect, radius);
+                let bounds = matches!(paint, Paint::Button(b) if b.bounds);
+                (Contour::new(rect, radius, 2.), None, surface, bounds)
+            };
             let mut visible = None;
-            self.content.draw(body, self.reduced, |cmd| {
+            // 焦点环随外观缩放；激活和长按复核使用与指针一致的按压前热区。
+            self.content.visit(body, self.reduced, !allow_pending, |cmd| {
                 if cmd.node == node
                     && cmd.path == path
                     && Some(cmd.owner) == hit.owner.as_ref()
@@ -129,16 +263,24 @@ impl<M: TextMeasurer> Stage<M> {
                     if !cmd.interactive && !fading {
                         return;
                     }
-                    let (rect, radius) = cmd.paint.control_bounds(cmd.rect, cmd.radius);
-                    visible = Some(Contour::new(rect, radius, 2.));
+                    visible = Some(control(cmd.paint, cmd.rect, cmd.radius, cmd.accent.surface));
                 }
             });
-            if let Some(contour) = visible {
+            if let Some((contour, ..)) = visible {
                 // 激活、调值和长按到期均复核本帧的最上层命中，不能穿过刚换入的遮挡。
-                if !allow_pending && self.hit_test(contour.center).as_ref() != Some(hit) {
+                if !allow_pending
+                    && !contour_hit(
+                        contour,
+                        |p| self.hit_test(p).map(|front| front == *hit),
+                        || {
+                            let b = self.frame.blobs.iter().find(|b| b.id == hit.blob)?;
+                            Some((b.shape.as_ref()?, b.contour))
+                        },
+                    )
+                {
                     return None;
                 }
-                return Some((contour, None));
+                return visible;
             }
             // 目标布局只能预定位焦点环；开关可能正在换 Key，须等待当前墨迹可交互。
             if !allow_pending || hit.toggle.is_some() {
@@ -164,8 +306,12 @@ impl<M: TextMeasurer> Stage<M> {
                 button.rect.width * sx,
                 button.rect.height * sy,
             );
-            let (rect, radius) = button.paint.control_bounds(rect, button.radius * sy);
-            return Some((Contour::new(rect, radius, 2.), None));
+            return Some(control(
+                &button.paint,
+                rect,
+                button.radius * sy,
+                button.accent.surface,
+            ));
         }
         if let BlobId::Anchor(anchor) = hit.blob {
             let segment = self
@@ -176,55 +322,55 @@ impl<M: TextMeasurer> Stage<M> {
                 && let Some(expanded) = self.body(&BlobId::Expanded(anchor))
                 && expanded.owner == hit.owner
             {
-                return Some((expanded.contour(self.reduced), Some(expanded.id)));
+                return Some((
+                    expanded.contour(self.reduced),
+                    Some(expanded.id),
+                    SurfaceId::Root,
+                    false,
+                ));
             }
             if body.segments.len() > 1
                 && let Some(segment) = segment
             {
                 let rect =
                     crate::motion::scaled(segment.rect, segment.rect.midpoint(), segment.scale);
-                return Some((Contour::new(rect, rect.capsule_radius(), 2.), None));
+                return Some((
+                    Contour::new(rect, rect.capsule_radius(), 2.),
+                    None,
+                    SurfaceId::Root,
+                    false,
+                ));
             }
         }
-        Some((body.contour(self.reduced), Some(body.id)))
+        Some((
+            body.contour(self.reduced),
+            Some(body.id),
+            SurfaceId::Root,
+            false,
+        ))
     }
 
     fn keyboard_ready(&self, hit: &Hit) -> bool {
         if hit.control().is_some() {
-            // 控件和长按共用中心命中复核，不能激活尚未到位的翻页内容。
+            // 翻页内容还没到位时，只有目标布局，没有可交互的墨迹。
             return self.focus_contour(hit, false).is_some();
         }
         if !matches!(hit.owner, Some(Owner::Alert(_))) {
             return true;
         }
-        let Some((contour, _)) = self.focus_contour(hit, false) else {
+        let Some((contour, ..)) = self.focus_contour(hit, false) else {
             return false;
         };
-        let rect = contour.rect();
-        let inset = rect.capsule_radius().min(1.);
-        if inset <= 0. || !self.alert_ready(hit) {
+        if contour.rect().capsule_radius() <= 0. || !self.alert_ready(hit) {
             return false;
         }
-        // peek 只取自身单元。竖排锚点可能挡住边中点，沿内缩后圆角的 45° 方向补查四角。
-        let Point { x, y } = contour.center;
-        let inner = rect.outset(-inset);
-        let radius = (contour.blob.radius - inset).max(0.);
-        let corners = inner.outset(-radius * (1. - std::f32::consts::FRAC_1_SQRT_2));
         let visible = |p| {
             // 本条的可用子控件也能证明提醒可见，实际激活仍交给原本体焦点。
             self.hit_test(p).is_some_and(|front| {
                 !front.blocked && front.blob == hit.blob && front.owner == hit.owner
             })
         };
-        // shortcut: 每次激活最多检查九点，若需识别任意窄缝再按遮挡轮廓求交。
-        visible(contour.center)
-            || visible(Point::new(inner.x, y))
-            || visible(Point::new(inner.right(), y))
-            || visible(Point::new(x, inner.y))
-            || visible(Point::new(x, inner.bottom()))
-            || [corners.x, corners.right()].into_iter().any(|x| {
-                visible(Point::new(x, corners.y)) || visible(Point::new(x, corners.bottom()))
-            })
+        visible(contour.center) || inset_hit(contour, visible)
     }
 
     /// 只在输入或重排时按布局顺序生成。展开体和更多只接管各自锚点的导航。
@@ -250,23 +396,59 @@ impl<M: TextMeasurer> Stage<M> {
                 blocked: false,
             };
             let items = &slot.layout.primitives;
+            let blob = self.frame.blobs.iter().find(|b| b.id == t.id);
+            let placed = self
+                .body(&t.id)
+                .filter(|b| b.geom.settled() && blob.is_some())
+                .map(|b| b.transform(self.reduced));
+            // 布局坐标以展开体左上角为原点，预定位和求交都按目标尺寸还原多边形。
+            let polygon = || {
+                let card = Rect::new(0., 0., t.rect.width, t.rect.height);
+                Some((blob?.shape.as_ref()?, Contour::new(card, t.radius, 2.)))
+            };
+            let layout_hit = |index: usize, point: Point| {
+                if let Some((center, sx, sy)) = placed {
+                    let at = Point::new(
+                        center.x + (slot.rect.x + point.x) * sx,
+                        center.y + (slot.rect.y + point.y) * sy,
+                    );
+                    if self.frame.hit(at)?.id != t.id {
+                        return Some(false);
+                    }
+                } else if let Some((shape, card)) = polygon()
+                    && shape.sdf(card, point) > 0.
+                {
+                    return None;
+                }
+                // 后绘制的禁用和加载按钮也拦截输入，每个候选点都要复核。
+                let blocked = items[index + 1..].iter().any(|front| {
+                    (front.paint.interactive() || front.paint.blocks_input())
+                        && front.opacity > 0.
+                        && self.content.current_page(&slot.owner, front)
+                        && front
+                            .paint
+                            .control_contains(front.rect, front.radius, point)
+                });
+                Some(!blocked)
+            };
             targets.extend(
                 items
                     .iter()
                     .enumerate()
-                    .filter(|(i, p)| {
+                    .filter(|(_, p)| {
                         p.paint.interactive()
                             && self.content.current_page(&slot.owner, p)
                             && p.opacity > 0.
                             && p.rect.width > 0.
                             && p.rect.height > 0.
-                            // 移焦和激活都取中心处最上层的控件，加载结束后焦点应落在恢复的按钮上。
-                            && !items[i + 1..].iter().any(|front| {
-                                (front.paint.interactive() || front.paint.blocks_input())
-                                    && front.opacity > 0.
-                                    && self.content.current_page(&slot.owner, front)
-                                    && front.paint.control_contains(front.rect, front.radius, p.rect.midpoint())
-                            })
+                    })
+                    .filter(|(i, p)| {
+                        let (rect, radius) = p.paint.control_bounds(p.rect, p.radius);
+                        contour_hit(
+                            Contour::new(rect, radius, 2.),
+                            |at| layout_hit(*i, at),
+                            polygon,
+                        )
                     })
                     .map(|(_, p)| Hit {
                         button: (!matches!(p.paint, Paint::Slider(_)))
@@ -640,7 +822,7 @@ impl<M: TextMeasurer> Stage<M> {
                 self.host_action(MenuAction::Preferences(target), anchor);
             }
             NavigationKey::ContextMenu => {
-                if let Some((contour, _)) = self.focus_contour(&nav.focus, false) {
+                if let Some((contour, ..)) = self.focus_contour(&nav.focus, false) {
                     self.open_menu(
                         nav.focus.clone(),
                         Point::new(contour.center.x, contour.rect().bottom()),

@@ -189,19 +189,21 @@ fn dock_drag_does_not_stream_pointer_coordinates_to_the_provider() {
     h.input(Input::PositionProvider(Some(("test".into(), 1))));
     let (_, original) = context(&mut h);
     h.input(Input::Down(h.center(Anchor::Dock), Gesture::Right));
-    h.input(Input::Move(Point::new(700., 40.)));
+    h.input(Input::Move(Point::new(700., 400.)));
     let (_, held) = context(&mut h);
     assert!(held.dragging && !held.movable);
     assert_eq!(held.home, original.home);
-    h.input(Input::Move(Point::new(810., 40.)));
+    h.input(Input::Move(Point::new(810., 400.)));
     for event in h.stage.drain_events() {
         assert!(
             !matches!(event, StageEvent::PositionContext { .. }),
             "{held:?} -> {event:?}"
         );
     }
-    h.input(Input::Up(Point::new(810., 40.)));
-    assert_ne!(context(&mut h).1.home, original.home);
+    h.input(Input::Up(Point::new(810., 400.)));
+    let (_, dropped) = context(&mut h);
+    assert_eq!(dropped.edge, None);
+    near(dropped.home.midpoint().y, 400.);
 }
 
 #[test]

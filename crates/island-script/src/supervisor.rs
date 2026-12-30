@@ -253,10 +253,27 @@ impl Supervisor {
         self.notifications.refresh_preferences();
     }
 
-    /// 后台安装任务只持有唤醒通道，不延长 Supervisor 生命周期。
-    pub fn refresher(&self) -> impl Fn() + Send + Sync + 'static + use<> {
+    /// 商店线程只在用户选择删除数据时等待退役结果，普通安装与卸载仍异步刷新。
+    pub fn refresher(
+        &self,
+    ) -> impl Fn(Option<managed::Release>) -> io::Result<()> + Send + Sync + use<> {
         let notifications = self.notifications.clone();
-        move || notifications.refresh_preferences()
+        move |clear| {
+            let Some(release) = clear else {
+                notifications.refresh_preferences();
+                return Ok(());
+            };
+            crate::package::validate_id(&release.id).map_err(io::Error::other)?;
+            let (done, result) = mpsc::sync_channel(1);
+            notifications.cleanup(crate::watch::StorageCleanup {
+                id: release.id,
+                origin: crate::Credentials::managed_origin(&release.key)?,
+                done,
+            });
+            result
+                .recv()
+                .map_err(|_| io::Error::other("插件运行时已停止"))?
+        }
     }
 
     pub fn diagnostics(&self) -> crate::DiagnosticsSnapshot {
@@ -465,6 +482,7 @@ impl Coordinator {
                 Wake::Rescan {
                     changes,
                     preferences,
+                    cleanup,
                     reload_all,
                     mut reload_plugins,
                 } => {
@@ -472,8 +490,32 @@ impl Coordinator {
                     self.reload_all |= reload_all;
                     self.reload_plugins.append(&mut reload_plugins);
                     self.rescan(Scan::Changes { preferences });
+                    if let Some(request) = cleanup {
+                        let _ = request.done.send(self.clear_storage(&request));
+                    }
                 }
             }
+        }
+    }
+
+    fn clear_storage(&self, request: &crate::watch::StorageCleanup) -> io::Result<()> {
+        // 扫描失败时旧代可能仍在运行。只清理本次卸载的签名身份，文件占用时直接返回错误。
+        if self
+            .host
+            .plugins()
+            .iter()
+            .any(|spec| spec.id == request.id && spec.origin == request.origin)
+        {
+            return Err(io::Error::other("插件尚未退役"));
+        }
+        let dir = self
+            .paths
+            .state_dir
+            .with_file_name("storage")
+            .join(format!("{}@{}", request.id, request.origin));
+        match fs::remove_dir_all(dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
         }
     }
 

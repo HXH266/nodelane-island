@@ -8,7 +8,7 @@ use std::{
         ffi::OsStringExt,
         io::{AsRawHandle, BorrowedHandle},
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Stdio},
     sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
@@ -364,7 +364,19 @@ fn serve(
     result
 }
 
-/// 命令行与托盘消息共用入口校验；这里只检查路径，验签由本地导入流程完成。
+/// 按拖放顺序保留本地插件包。岛直接移交路径，偏好窗口只复制通过校验的路径。
+pub fn dropped_packages(
+    paths: impl IntoIterator<Item: AsRef<Path> + Into<PathBuf>>,
+) -> Option<Target> {
+    let packages: Vec<_> = paths
+        .into_iter()
+        .filter(|p| is_package_path(p.as_ref()))
+        .map(Into::into)
+        .collect();
+    (!packages.is_empty()).then_some(Target::Import(packages))
+}
+
+/// 命令行、托盘消息与拖放共用入口校验；这里只检查路径，验签由本地导入流程完成。
 pub fn is_package_path(path: &Path) -> bool {
     let text = path.to_string_lossy();
     let [letter, b':', b'\\' | b'/', ..] = text.as_bytes() else {
@@ -446,7 +458,7 @@ fn pending_welcome_keeps_its_serial_on_home_but_yields_to_import() {
     state.activate(Target::Home);
     assert!(state.request == Some(Target::Welcome));
     assert_eq!(state.serial, sent);
-    state.activate(Target::Import("example.island".into()));
+    state.activate(Target::Import(vec!["example.island".into()]));
     assert!(matches!(state.request, Some(Target::Import(_))));
     assert_ne!(state.serial, sent);
 }

@@ -1,7 +1,11 @@
-use super::{Painter, color, rect, rounded};
+use super::{Painter, blend, color, rect, rounded};
 use island_core::{
-    DrawCommand,
+    DrawCommand, TextMeasurer,
     layout::{Paint, Slot},
+    theme::{
+        Theme,
+        palette::{Role, Usage},
+    },
     view::{CanvasBrush, CanvasGradient, CanvasOp, Color, GradientKind, Rect},
 };
 use std::{
@@ -20,7 +24,8 @@ use windows_numerics::Vector2;
 #[derive(Default)]
 pub(super) struct Cache {
     paths: HashMap<usize, (Weak<[CanvasOp]>, ID2D1PathGeometry)>,
-    gradients: HashMap<usize, (Weak<CanvasGradient>, ID2D1Brush)>,
+    theme: Option<Weak<Theme>>,
+    gradients: HashMap<(usize, Usage), (Weak<CanvasGradient>, ID2D1Brush)>,
     stops: Vec<D2D1_GRADIENT_STOP>,
 }
 
@@ -40,11 +45,13 @@ fn point((x, y): (f32, f32)) -> Vector2 {
     Vector2::new(x, y)
 }
 
-type LastStops<'a> = Option<(&'a CanvasGradient, ID2D1GradientStopCollection1)>;
+type LastStops<'a> = Option<(&'a CanvasGradient, Usage, ID2D1GradientStopCollection1)>;
 
 fn gradient_stops(
     dc: &ID2D1DeviceContext,
     g: &CanvasGradient,
+    theme: Option<&Theme>,
+    usage: Usage,
     stops: &mut Vec<D2D1_GRADIENT_STOP>,
 ) -> Result<ID2D1GradientStopCollection1> {
     if g.stops.len() < 2 || u32::try_from(g.stops.len()).is_err() {
@@ -54,7 +61,15 @@ fn gradient_stops(
     stops.clear();
     stops.extend(g.stops.iter().map(|&(position, tint)| D2D1_GRADIENT_STOP {
         position,
-        color: color(tint, 1.),
+        // 原色渐变从不查旧主题的 colors；只有显式引用才参与解析。
+        color: color(
+            if tint.role == Role::Raw {
+                tint
+            } else {
+                tint.resolve(theme, usage)
+            },
+            1.,
+        ),
     }));
     // SAFETY: 色标在创建时复制。输入为直通颜色，D2D 在 sRGB 中按预乘透明度插值。
     unsafe {
@@ -72,13 +87,19 @@ fn gradient_stops(
 fn gradient<'a>(
     dc: &ID2D1DeviceContext,
     g: &'a CanvasGradient,
+    theme: Option<&Theme>,
+    usage: Usage,
     last: &mut LastStops<'a>,
     scratch: &mut Vec<D2D1_GRADIENT_STOP>,
 ) -> Result<ID2D1Brush> {
     // 一次画布回放只借用上次新建的色标；中心、半径和方向仍由各自的画刷决定。
     let stops = match last {
-        Some((prev, stops)) if prev.stops == g.stops => &*stops,
-        _ => &last.insert((g, gradient_stops(dc, g, scratch)?)).1,
+        Some((prev, u, stops)) if *u == usage && prev.stops == g.stops => &*stops,
+        _ => {
+            &last
+                .insert((g, usage, gradient_stops(dc, g, theme, usage, scratch)?))
+                .2
+        }
     };
     // SAFETY: 色标集合与画刷在同一设备上创建，画刷持有集合引用。
     unsafe {
@@ -269,33 +290,44 @@ impl Painter {
             | CanvasOp::Bezier { color, .. }
             | CanvasOp::Path { color, .. } => color,
         };
+        let usage = match op {
+            CanvasOp::Rect { .. } | CanvasOp::Path { fill: true, .. } => Usage::Fill,
+            _ => Usage::Stroke,
+        };
         let dc = &self.dc;
+        let cache = &mut self.canvas_cache;
         // SAFETY: 所有画刷和几何资源都由当前设备创建；每次绘制重新指定 View 透明度。
         unsafe {
             let brush: &ID2D1Brush = match paint {
                 CanvasBrush::Solid(tint) => {
-                    let mut tint = *tint;
-                    if c.path.slot == Slot::Overflow {
-                        // 更多入口只让三点随交互反馈变亮，不画按钮底。
-                        let t = c.button_feedback.min(1.);
-                        let mix = |v: u8| (f32::from(v) + f32::from(255 - v) * t).round() as u8;
-                        tint = Color {
-                            r: mix(tint.r),
-                            g: mix(tint.g),
-                            b: mix(tint.b),
-                            a: mix(tint.a),
-                        };
-                    }
-                    self.solid
-                        .SetColor(&color(self.layouts.tint(tint), c.opacity));
+                    let ink = if c.path.slot == Slot::Overflow {
+                        // 更多入口只让三点随交互反馈过渡到主前景色，不画按钮底。
+                        blend(
+                            self.layouts.tint(*tint, Usage::Icon),
+                            self.layouts.tint(Color::TEXT_PRIMARY, Usage::Text),
+                            c.button_feedback.min(1.),
+                            c.opacity,
+                        )
+                    } else {
+                        color(self.layouts.tint(*tint, usage), c.opacity)
+                    };
+                    self.solid.SetColor(&ink);
                     &self.solid
                 }
                 CanvasBrush::Gradient(g) => {
-                    let entry = self.canvas_cache.gradients.entry(Arc::as_ptr(g) as usize);
+                    // 换主题或切换系统明暗时，同一画布也须重新解析色标。
+                    let theme = self.layouts.theme();
+                    if cache.theme.as_ref().map(Weak::as_ptr) != theme.as_ref().map(Arc::as_ptr) {
+                        cache.gradients.clear();
+                        cache.theme = theme.as_ref().map(Arc::downgrade);
+                    }
+                    let key = (Arc::as_ptr(g) as usize, usage);
+                    let entry = cache.gradients.entry(key);
                     let (_, brush) = match entry {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => {
-                            let brush = gradient(dc, g, last, &mut self.canvas_cache.stops)?;
+                            let brush =
+                                gradient(dc, g, theme.as_deref(), usage, last, &mut cache.stops)?;
                             entry.insert((Arc::downgrade(g), brush))
                         }
                     };
@@ -348,10 +380,7 @@ impl Painter {
                 | CanvasOp::Arc { width, .. }
                 | CanvasOp::Bezier { width, .. } => {
                     // 指令在不可变切片内地址稳定，Weak 防止缓存清理前地址被复用。
-                    let entry = self
-                        .canvas_cache
-                        .paths
-                        .entry(std::ptr::from_ref(op) as usize);
+                    let entry = cache.paths.entry(std::ptr::from_ref(op) as usize);
                     let (_, path) = match entry {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => {

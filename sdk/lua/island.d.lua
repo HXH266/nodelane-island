@@ -1,7 +1,24 @@
 ---@meta _
 ---@version JIT
 
----@alias IslandColor string # #RRGGBB or #RRGGBBAA
+---@alias IslandRawColor string # #RRGGBB 或 #RRGGBBAA。
+---@class IslandColorRef # 0.4.15 起。仅用于绘制，勿拼接、持久化或传给取色接口。
+---@alias IslandColor IslandRawColor|IslandColorRef
+---@alias IslandColorUsage "text"|"icon"|"series"|"fill"|"stroke"|"decoration"
+---@alias IslandLocalSurface "neutral"|"accent"|"positive"|"warning"|"destructive"
+
+---@class IslandColors
+---@field text {primary: IslandColorRef, secondary: IslandColorRef, tertiary: IslandColorRef, disabled: IslandColorRef}
+---@field icon IslandColorRef
+---@field divider IslandColorRef
+---@field focus IslandColorRef
+---@field accent IslandColorRef
+---@field positive IslandColorRef
+---@field warning IslandColorRef
+---@field destructive IslandColorRef
+---@field adaptive fun(seed: IslandRawColor, opts?: {usage?: IslandColorUsage}): IslandColorRef # 文字和符号自动推断用途；画布按实际用途指定，如 series。
+---@field fixed fun(color: IslandRawColor): IslandColorRef # 保留原色和 alpha，适合品牌图形和色样。
+
 ---@alias IslandPresentation "compact"|"minimal"|"expanded"
 ---@alias AlertEndReason "timeout"|"user"|"preempted"|"suppressed"|"expired"
 ---@alias IslandHandle lightuserdata|ffi.cdata*|integer
@@ -118,9 +135,11 @@
 ---@field min_h? number # 含 padding 的外框下限，非负 DIP。
 ---@field max_h? number # 非负 DIP，不得小于 min_h。
 
+---@alias IslandPadding number|{ x?: number, y?: number, [1]?: number, [2]?: number, left?: number, top?: number, right?: number, bottom?: number }
+
 ---@class IslandViewOptions
 ---@field key? string # Explicit migration identity. Use distinct keys for different targets or actions. The prefix \0list\0 is reserved.
----@field padding? number|{ x?: number, y?: number, [1]?: number, [2]?: number, left?: number, top?: number, right?: number, bottom?: number }
+---@field padding? IslandPadding
 ---@field frame? IslandFrame
 ---@field layout_priority? number # 直接父栈主轴空间不足时，值小的先压缩；默认 0。
 ---@field shrink? boolean # 默认 true；false 将理想尺寸作为主轴下限。
@@ -129,13 +148,27 @@
 ---@class IslandStack: IslandViewOptions
 ---@field spacing? number
 ---@field align? "start"|"center"|"end"
+---@field surface? IslandLocalSurface # 0.4.15 起。绘制局部圆底，子树继承配套前景。
+---@field tint? IslandColor # 0.4.15 起。仅改变子树的默认强调色。
 ---@field [integer] IslandView
 
 ---@class IslandPager: IslandViewOptions
 ---@field initial_page? integer # 0.4.7 起，首显页码，1 到实际页数，默认 1。展开期间更新只影响下次展开。
 ---@field open_from? table<string,string> # Compact 图元的显式 Key 到页根 Key。展开时命中有效映射优先于 initial_page。
 ---@field on_change? fun(page: integer, key: string|nil) # 0.4.4 起，用户翻页时异步通知目标页码（从 1 开始）和页根 Key。首显、刷新和回弹不触发。
----@field [integer] IslandView # 1–8 pages. Give each page a stable key when reordering.
+---@field [integer] IslandView # 手排 1–8 页，建议为各页设置稳定 Key。
+
+---@class IslandGridOptions # 宿主按净空间逐行排布、自动分页，空间不足时至少排一格。
+---@field min_w number # 每格最小宽度，有限正数 DIP。
+---@field min_h number # 每格最小高度，有限正数 DIP。
+---@field spacing? number # 行列间距，非负有限数 DIP，默认 0。
+
+---@class IslandGridPager # 0.4.16 起。仅限 M/L/XL 分栏 expanded.bottom 根节点，铺满正文。
+---@field grid IslandGridOptions # 与 initial_page、open_from、on_change 互斥。
+---@field key? string # 建议设置稳定 Key，非空白且不含 NUL。
+---@field padding? IslandPadding
+---@field opacity? number
+---@field [integer] IslandView # 从 1 起连续 1–32 项。建议给各项设置稳定 Key，重排时焦点跟随项目。
 
 ---@class IslandProgressBinding # 时钟快照的一段归一化进度，由宿主在绘制时采样。
 
@@ -169,16 +202,18 @@
 ---@field reveal? "sweep"|"step" # 默认 sweep 连续填色，step 在进度大于零时整段填色。
 
 ---@class IslandAccentOptions
----@field background? IslandColor # 对比度参考色，默认黑色。
+---@field background? IslandRawColor # 对比度参考色，默认黑色。
 ---@field contrast? number # 1–21，默认 4.5。
----@field fallback? IslandColor # 没有可用色相或无法达到对比度时原样返回，默认 #0A84FF。
+---@field fallback? IslandRawColor # 没有可用色相或无法达到对比度时原样返回，默认 #0A84FF。
 
 ---@class IslandImageResource # 已在插件线程解码的不可变图像资源。
----@field accent fun(self: IslandImageResource, opts?: IslandAccentOptions): IslandColor # 从原图取色，不改动 Activity。
+---@field accent fun(self: IslandImageResource, opts?: IslandAccentOptions): IslandRawColor # 从原图取色；可将结果传给 ui.color.adaptive。
 
 ---@alias IslandImageSource string|{ bytes: string }|{ hicon: IslandHandle }|IslandImageResource
 
 ---@class IslandImageOptions: IslandViewOptions
+---@field rendering? "original"|"template" # 0.4.15 起。默认 original；template 以图像 alpha 为蒙版。
+---@field color? IslandColor # 仅用于 template，默认取当前强调色。
 ---@field size? number|{ w: number, h: number }
 ---@field corner? number
 ---@field fit? "stretch"|"cover"|"contain" # Default stretch. Cover crops centrally; contain centers the full image.
@@ -229,7 +264,7 @@
 ---@field on_previous? IslandEditorCallback # 试验：单行编辑时按 ↑，组词和组合键除外。
 ---@field on_next? IslandEditorCallback # 试验：单行编辑时按 ↓，组词和组合键除外。
 ---@field on_commit? IslandEditorCallback # 仅 Activity。退出编辑且正文有变化时回传全文。用新快照确认。
----@field on_submit? IslandEditorCallback # 显式确认，正文未变也通知。临时岛订阅后由插件决定是否关闭。
+---@field on_submit? IslandEditorCallback # 显式确认（Ctrl+Enter 或设为确认的 Enter），正文未变也通知。Activity 确认后结束编辑、提交改动并归还焦点。0.4.16 起，订阅时保留本组的用户展开，未订阅时仍结束导航并收起。临时岛订阅后由插件决定是否关闭。
 ---@field on_cancel? IslandEditorCallback # 仅 Activity。声明后 Esc 放弃草稿，回传入场正文和选区；否则 Esc 提交改动。
 ---@field on_blur? IslandEditorCallback # 仅 Activity。编辑结束时最后通知。可编辑时至少提供 on_change、on_commit、on_submit、on_blur 之一。
 
@@ -266,11 +301,11 @@
 ---@field buffer? number # Buffered endpoint, clamped to [v, 1].
 ---@field segments? integer # 1–64 equal sections. Defaults to 1.
 ---@field indeterminate? boolean # Ignore v and buffer. The host moves a short band, centered for reduced motion and previews.
----@field track? IslandColor # Unfilled track, defaults to #FFFFFF1A.
+---@field track? IslandColor # 未完成轨道，内置主题默认 #FFFFFF1A。
 
 ---@class IslandSymbolOptions: IslandColorOptions
 ---@field size? number # Positive glyph size in DIP.
----@field badge? IslandColor # Cover-sized background; glyph size follows the presentation unless supplied.
+---@field badge? IslandColor|true # 封面尺寸的底色。0.4.15 起可传 true，须同时指定 color，按其 alpha 的 20% 派生底色。
 
 ---@class IslandRingOptions: IslandColorOptions
 ---@field width? number # Positive stroke width in DIP. Defaults to diameter / 11, limited to 2–4 DIP.
@@ -281,6 +316,8 @@
 ---@field center? IslandView # Overlaid at the center without changing the diameter.
 
 ---@class IslandButtonOptions: IslandViewOptions
+---@field style? "plain" # 0.4.15 起。跳过常态底色与按钮默认前景，不改变覆盖范围。
+---@field coverage? "bounds" # 0.4.16 起。整个最终矩形共用一个动作，命中、状态反馈与外偏焦点以零圆角为准。仍受裁剪和遮挡限制；省略时沿用普通按钮轮廓。
 ---@field accent? IslandColor
 ---@field disabled? boolean # 禁用整棵子树，保留占位。
 ---@field loading? boolean # 显示加载标记并暂停交互。
@@ -320,12 +357,13 @@
 ---@field clip fun(self: IslandGraphics, x: number, y: number, w: number, h: number, draw: fun(g: IslandGraphics)) # 原点不变，嵌套取交集。回调期间仅当前协程可用此画笔绘制；失败时丢弃本层指令。
 
 ---@class IslandUI
+---@field color IslandColors # 0.4.15 起。语义色、自适应色和保真色引用。
 ---@field hstack fun(children: IslandStack): IslandView
 ---@field vstack fun(children: IslandStack): IslandView
 ---@field zstack fun(children: IslandStack): IslandView
----@field pager fun(pages: IslandPager): IslandView # Expanded Slot 的根节点或 Transient 的 expanded.root，含右侧页码。
+---@field pager fun(pages: IslandPager|IslandGridPager): IslandView # 每个 Activity 或 Transient 最多一个，不可嵌套，Alert 不支持。手排可用 Expanded Slot 根节点或 Transient 的 expanded.root；网格仅限分栏 bottom。
 ---@field page_indicator fun(page: integer, count: integer, opts?: IslandViewOptions): IslandView # Read-only, 1 <= page <= count <= 8. Hidden for one page.
----@field list fun(spec: IslandList): IslandView # 直接放在 expanded.bottom、临时岛的 expanded.root 或其中的分页器整页。
+---@field list fun(spec: IslandList): IslandView # 直接放在 expanded.bottom、临时岛的 expanded.root 或其中手排分页器的一整页。
 ---@field spacer fun(min?: number, opts?: IslandViewOptions): IslandView
 ---@field text fun(content: string|(string|IslandTextSpan)[], opts?: IslandTextOptions): IslandView # 1–64 个连续片段，按原样拼接为一个 View。
 ---@field scroll_text fun(text: string, opts: IslandScrollTextOptions): IslandView # M/L/XL 的 expanded.bottom 根节点或临时岛的 expanded.root，与 pager 互斥。
@@ -335,7 +373,7 @@
 ---@field avatar_group fun(items: IslandAvatar[], opts?: IslandAvatarGroupOptions): IslandView
 ---@field symbol fun(name: IslandSymbolName, opts?: IslandSymbolOptions): IslandView
 ---@field progress fun(v: number|IslandProgressBinding, opts?: IslandProgressOptions): IslandView # 只读进度，限制在 0..1。绑定与 indeterminate=true 互斥。
----@field slider fun(v: number, on_commit: fun(value: number), opts?: IslandColorOptions): IslandView # Expanded: 0..1. Commit on release or arrow key; publish the accepted value.
+---@field slider fun(v: number, on_commit: fun(value: number), opts?: IslandColorOptions): IslandView # Expanded：0..1。松手或用方向键调值时提交，用快照确认。所在网格的列数或每页容量改变时取消拖动，恢复快照值，不提交，需重新按下。
 ---@field toggle fun(value: boolean, on_change: fun(enabled: boolean), opts?: IslandColorOptions): IslandView # Expanded: request the opposite state on click, Enter or Space. Publish the accepted value.
 ---@field stepper fun(value: number, on_change: fun(value: number), opts: IslandStepperOptions): IslandView # Expanded: short press steps once; hold for 500 ms to repeat every 100 ms until the limit.
 ---@field segmented fun(value: string, on_change: fun(key: string), opts: IslandSegmentedOptions): IslandView # Expanded: publish the accepted option key to move the shared highlight.
@@ -366,7 +404,7 @@
 ---@field key string # 标签的稳定 Key，不随文案或图标变化。
 ---@field text string # 单行状态文案，不能只有空白或包含 ASCII 控制字符。
 ---@field icon? IslandSymbolName
----@field color? IslandColor # 图文颜色，默认 p.color.secondary。
+---@field color? IslandColor # 图文颜色，默认 ui.color.text.secondary。
 
 ---@class IslandActivityViews: IslandViews
 ---@field prevent_auto_hide? boolean # 0.4.14 起，请求暂停所在胶囊的自动隐藏，仅对可见单元生效。每次求值默认 false，受用户策略限制。
@@ -502,6 +540,18 @@
 ---在 ==Channels== 的 Alert 渠道加 loop = true 可循环响铃，提醒结束或被抢占时停止。省略时只响一次。
 ---目录插件可在 ==Sounds== 中声明 chime = { label = "风铃", file = "sounds/chime.wav" }，由宿主统一播放。
 ---@alias IslandSettingType "toggle"|"number"|"slider"|"select"|"color"|"text"|"tags"|"secret_ref"|"custom"
+
+---@alias IslandStorageValue boolean|number|string|IslandStorageValue[]|table<string,IslandStorageValue>
+
+---按插件 ID 与来源隔离的本机存储。值须可无损表示为 JSON；不存凭据。失败抛出 Lua 错误。
+---@class IslandStorage
+---@field get fun(key: string, default?: any): any # 键不存在时原样返回 default，省略为 nil。
+---@field has fun(key: string): boolean
+---@field set fun(key: string, value: IslandStorageValue)
+---@field set_many fun(values: table<string,IslandStorageValue>) # 整批写入同一事务，任一项失败则回滚。
+---@field delete fun(key: string): boolean # 删除已有键时返回 true。
+---@field keys fun(prefix?: string): string[] # 按 UTF-8 字节升序，区分大小写，前缀按字面匹配。
+---@field clear fun() # 清空本插件当前身份的全部键。
 
 ---凭据按插件 ID 与来源隔离；受管包用签名公钥指纹，开发源码用入口文件绝对路径。
 ---Access ends when this generation is retired, before unload callbacks run.
@@ -819,7 +869,7 @@
 ---@field height? number
 ---@field padding_x? number
 ---@field padding_y? number
----@field header_height? number
+---@field header_height? number # 非负 DIP。0.4.16 起 S 的 0 按缺省处理；M/L/XL 设 0 仍省去顶行与行距。
 ---@field column_gap? number
 ---@field row_gap? number
 ---@field leading_width? number
@@ -869,7 +919,7 @@
 ---@field line_height? number # 正数，DIP；省略时按原行高与字号之比计算。
 ---@field tracking? number # 字距，em，可为负数；原生编辑时由系统排版。
 
----@alias IslandThemeSurface IslandColor|IslandView # 仅接受纯色或无滚动、无悬停回调的 ui.canvas。
+---@alias IslandThemeSurface IslandRawColor|IslandView # 仅接受纯色或无滚动、无悬停回调的 ui.canvas。
 
 ---@class IslandThemeStates
 ---@field height? number
@@ -878,20 +928,33 @@
 ---@field hover? IslandThemeSurface
 ---@field pressed? IslandThemeSurface
 
----@class IslandThemeButton: IslandThemeStates
+---@class IslandThemeButtonAppearance
+---@field background? IslandThemeSurface
+---@field hover? IslandThemeSurface
+---@field pressed? IslandThemeSurface
 ---@field selected? IslandThemeSurface
 ---@field disabled? IslandThemeSurface
 ---@field loading? IslandThemeSurface
----@field foreground? IslandColor
----@field disabled_foreground? IslandColor
----@field border? IslandColor # 选中描边
+---@field foreground? IslandRawColor
+---@field selected_foreground? IslandRawColor # 0.4.15 起。选中态默认前景。
+---@field disabled_foreground? IslandRawColor
+---@field border? IslandRawColor # 选中描边
 ---@field border_width? number
+
+---@class IslandThemeButtonBounds: IslandThemeButtonAppearance
+---@field edge? IslandRawColor # 悬停、按压和选中时的内边线。省略用明暗双线，指定纯色用单线，完全透明时关闭；不影响选中描边。
+
+---@class IslandThemeButton: IslandThemeButtonAppearance
+---@field height? number
+---@field radius? number
+---@field bounds? IslandThemeButtonBounds # 0.4.16 起。仅用于 coverage = "bounds"，缺项逐字段继承按钮外观；不支持 height、radius。
 
 ---@class IslandThemeSegmented: IslandThemeStates
 ---@field fill? IslandThemeSurface # 跟随选中项移动
 ---@field disabled? IslandThemeSurface
----@field foreground? IslandColor
----@field disabled_foreground? IslandColor
+---@field foreground? IslandRawColor
+---@field selected_foreground? IslandRawColor # 0.4.15 起。选中项标签色。
+---@field disabled_foreground? IslandRawColor
 ---@field label_padding? number
 
 ---@class IslandThemeTrack: IslandThemeStates
@@ -921,11 +984,11 @@
 ---@field row_height? number
 ---@field radius? number
 ---@field padding? number
----@field background? IslandColor
----@field foreground? IslandColor
----@field hover? IslandColor
----@field pressed? IslandColor
----@field border? IslandColor
+---@field background? IslandRawColor
+---@field foreground? IslandRawColor
+---@field hover? IslandRawColor
+---@field pressed? IslandRawColor
+---@field border? IslandRawColor
 ---@field border_width? number
 
 ---@class IslandThemeControls
@@ -938,12 +1001,40 @@
 ---@field gauge? IslandThemeRing
 ---@field spinner? IslandThemeRing
 ---@field menu? IslandThemeMenu
----@field focus? {color?:IslandColor,width?:number,offset?:number}
----@field editor? {background?:IslandColor,foreground?:IslandColor,placeholder?:IslandColor} # 阅读态和 editor_composite 合成时保留背景 alpha；独立显示或回退时 Win32 EDIT 使用不透明 RGB 底色。
+---@field focus? {color?:IslandRawColor,width?:number,offset?:number}
+---@field editor? {background?:IslandRawColor,foreground?:IslandRawColor,placeholder?:IslandRawColor} # 阅读态和 editor_composite 合成时保留背景 alpha；独立显示或回退时 Win32 EDIT 使用不透明 RGB 底色。
 
 ---@alias IslandThemeTexture string|{ bytes: string }|IslandImageResource # 文件路径、编码图片字节或 ui.image_source 资源。前两种独立于 View 图片预算。
 
+---@alias IslandThemeColorPair {fill: IslandRawColor, on_fill: IslandRawColor} # 底色与配套前景。
+
+---@class IslandThemePalette
+---@field surface IslandThemeColorPair # 根底面的 fill 必须不透明，对应 HLSL 的 theme_base。
+---@field neutral? IslandThemeColorPair
+---@field accent? IslandThemeColorPair
+---@field positive? IslandThemeColorPair
+---@field warning? IslandThemeColorPair
+---@field destructive? IslandThemeColorPair
+---@field text? {secondary?: IslandRawColor, tertiary?: IslandRawColor, disabled?: IslandRawColor}
+---@field icon? IslandRawColor
+---@field divider? IslandRawColor
+---@field focus? IslandRawColor
+
+---@class IslandThemeAdaptContext
+---@field mode "light"|"dark"
+---@field usage IslandColorUsage
+---@field surface "surface"|IslandLocalSurface # surface 指根底面。
+
+---@class IslandThemeAdaptRule
+---@field opaque? boolean # 默认 false；true 使非全透明画刷不透明。
+---@field min_contrast? number # 1–21。默认 text 为 4.5，icon、series、stroke 为 3，其余为 1。
+---@field saturation? number # 非负饱和度倍率，默认 1。
+---@field brightness? number # 非负亮度倍率，默认 1。
+
 ---@class IslandThemeSpec
+---@field appearance? "system"|"light"|"dark" # 0.4.15 起。默认 system。
+---@field palette? {light?: IslandThemePalette, dark?: IslandThemePalette} # 0.4.15 起。system 需两套，固定外观只需对应一套。可与 material、composite、passes 同用。
+---@field adapt? fun(ctx: IslandThemeAdaptContext): IslandThemeAdaptRule? # 0.4.15 起。需 palette；仅 apply 时按外观、用途和底面枚举，nil 沿用默认规则。
 ---@field uniforms? number[][] # float4 rows, read as theme_uniforms[0..n-1] at b1.
 ---@field textures? IslandThemeTexture[] # 最多 124 项，依次绑定到 theme_texture0、theme_texture1 等（t4 起）。
 ---@field passes? string[] # Post-processing HLSL, each defines float4 post(float4 pos : SV_Position) : SV_Target.
@@ -951,28 +1042,28 @@
 ---@field backdrop? boolean # Request desktop pixels at t3.
 ---@field overlays? boolean # Also run the shader on the focus ring and menu.
 ---@field editor_composite? boolean # 将激活中的原生正文编辑框（含选区和光标）合入 content 正文切片。默认关闭。
----@field material? string # HLSL: float4 material(IslandSurface s). Premultiplied RGBA.
+---@field material? string # HLSL: float4 material(IslandSurface s)，返回预乘 RGBA。有 palette 时材质自行合成 s.background。
 ---@field composite? string # HLSL: float4 composite(float4 pos : SV_Position) : SV_Target.
 ---@field animated? boolean # Advance theme_time while visible.
 ---@field pointer? boolean # Supply theme_pointer in cluster-local DIP.
 ---@field ignore_reduced_motion? boolean
----@field colors? table<string, string> # Exact #RRGGBB or #RRGGBBAA replacements.
+---@field colors? table<IslandRawColor, IslandRawColor> # 无 palette 时按完整 RGBA 精确替换普通纯色。
 ---@field font? string # DirectWrite 使用完整字族名；超过 31 个 UTF-16 单元时仅原生 EDIT 回退至 Segoe UI。
----@field font_scale? number # 字号与行高的全局正倍率。
+---@field font_scale? number # 字号与行高的全局正倍率；有 palette 时叠乘 Windows 文字缩放。
 ---@field font_weight? integer # 1..1000
 ---@field typography? table<IslandTextStyle, IslandThemeTypography> # 按字号角色覆盖排版。
 ---@field control_scale? number
 ---@field button_height? number # DIP
 ---@field button_radius? number # DIP
 ---@field controls? IslandThemeControls # 分别设置各类控件的度量、颜色和画布表面。尺寸使用 DIP。
----@field divider? string # Segment separator color.
+---@field divider? IslandRawColor # Segment separator color.
 ---@field divider_width? number # DIP
 ---@field layout? IslandThemeLayout # Layout dimensions and spacing in DIP.
 ---@field radius? number # Capsule corner radius, DIP.
 ---@field expanded_radius? number # DIP
 ---@field exponent? number # Capsule L-n exponent, n >= 1.
 ---@field expanded_exponent? number
----@field shape? IslandPoint[] # 胶囊 Blob 的闭合多边形，顶点坐标在 0..1 内，支持凹多边形。
+---@field shape? IslandPoint[] # 胶囊 Blob 的闭合多边形，顶点坐标在 0..1 内，支持凹多边形。0.4.16 起也用于侧边 Compact 读数。
 ---@field expanded_shape? IslandPoint[] # 展开体独立的归一化多边形；省略时保留圆角轮廓。
 ---@field hover_scale? number # 任务栏默认不放大；显式设置后，Idle 和单单元胶囊在实测可点击空隙内缩放。
 ---@field press_scale? number
@@ -993,6 +1084,7 @@
 ---@class Island
 ---@field ui IslandUI
 ---@field prefs IslandPrefs
+---@field storage IslandStorage
 ---@field secrets IslandSecrets
 ---@field notifications IslandNotifications
 ---@field positioning IslandPositioning # Host 0.4.13+.
@@ -1057,8 +1149,7 @@ function island.after(ms, fn) end
 ---@return IslandSubscription
 function island.every(ms, fn) end
 
----Persistent until canceled. A handle that stays signaled causes a busy loop.
----Use wait_once for process or thread exit.
+---确认是进程句柄时，退出只回调一次。事件等其他句柄在有信号时可重复回调，直到取消。
 ---@param handle IslandHandle # Waitable Win32 handle.
 ---@param fn fun()
 ---@return IslandSubscription

@@ -40,7 +40,7 @@ island.preferences {
                 p.island_preview { view = {
                   compact = { leading = ui.symbol("Clock"), trailing = ui.text("70%") },
                   minimal = ui.ring(0.7), expanded = { size = "l", center = ui.text("monthly"), bottom = ui.progress(0.7) },
-                }, accent = "#FF8800" },
+                }, accent = ui.color.fixed("#FF8800") },
               } },
               p.setting { key = "low" }, p.settings_section { title = "阈值", keys = { "low", "high" } }, p.settings_section {},
             } },

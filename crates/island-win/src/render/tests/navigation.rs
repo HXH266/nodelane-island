@@ -317,6 +317,71 @@ fn pager_readback_preserves_the_header_and_moves_only_the_active_mark() -> TestR
 }
 
 #[test]
+fn dense_grid_pager_readback_keeps_the_mark_visible_during_a_turn() -> TestResult {
+    use island_core::view::{Grid, ViewKind};
+    // 默认 M 档正文宽 340、高 40；两个方向都只能放一格。
+    let mut pager = View::pager(vec![View::text("任务", TextStyle::Caption); 32]);
+    let ViewKind::Pager { grid, .. } = &mut pager.kind else {
+        unreachable!()
+    };
+    *grid = Some(Grid {
+        min_w: 200.,
+        min_h: 56.,
+        spacing: 8.,
+    });
+    for scale in [1., 1.5] {
+        for height in [144., 90.] {
+            let mut d = Desktop::new(scale, false)?;
+            if height != 144. {
+                let mut theme = island_core::theme::Theme::default();
+                theme.layout.m.height = Some(height);
+                d.input(Input::Theme(Some(theme.into())));
+            }
+            let mut views = ActivityViews::default();
+            views.expanded.bottom = Some(pager.clone());
+            let id = d.activity("grid", 1, views);
+            d.input(Input::OpenActivity(id, false));
+            d.settle();
+            let card = d.blob(BlobId::Expanded(Anchor::Dock)).contour.rect();
+            assert_eq!(card.height, height);
+            let x = ((card.right() - 9.) * scale) as i32;
+            let top = ((card.y + 16.) * scale) as i32;
+            let rows = ((height - 32.) * scale) as i32;
+            // 沿中心线扣除 25% 底轨，以亮度重心测量不足一像素的移动。圆头以外至少亮 6 DIP。
+            let center = |frame: &Pixels| {
+                let mut sum = 0.;
+                let mut moment = 0.;
+                for y in 0..rows {
+                    let b = pixel(frame, x, top + y)[0];
+                    if (2..rows - 2).contains(&y) {
+                        assert!(b >= 63, "底轨在第 {y} 行中断");
+                    }
+                    let weight = f32::from(b.saturating_sub(64)) / 191.;
+                    sum += weight;
+                    moment += (y as f32 + 0.5) * weight;
+                }
+                assert!(sum >= 6. * scale, "{height} DIP × {scale}: {sum}");
+                moment / sum
+            };
+            let first = center(&d.capture(None)?);
+            d.input(Input::Wheel {
+                point: card.midpoint(),
+                delta: -120,
+            });
+            d.advance(Duration::from_millis(66));
+            let moving = center(&d.capture(None)?);
+            d.settle();
+            let second = center(&d.capture(None)?);
+            assert!((first - 4. * scale).abs() < 0.5);
+            assert!(first < moving && moving < second);
+            assert!((second - first - (rows as f32 - 8. * scale) / 31.).abs() < 0.5);
+            assert_idle(&mut d)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn segmented_preview_moves_one_tint_and_keeps_the_disabled_label_dim() -> TestResult {
     use island_core::{
         activity::Presentation,
@@ -776,6 +841,14 @@ fn side_dock_readback_keeps_upright_content() -> TestResult {
         );
         d.settle();
         let mut frames = vec![("horizontal", d.capture(None)?)];
+        let drop = Point::new(595., 320.);
+        d.input(Input::Down(d.blob(dock).contour.center, Gesture::Right));
+        d.input(Input::Up(drop));
+        d.input(Input::Leave);
+        d.settle();
+        assert_eq!(d.blob(dock).contour.center, drop);
+        frames.push(("free", d.capture(None)?));
+        assert_idle(&mut d)?;
         d.input(Input::DockPosition(DockPosition::RightCenter));
         d.settle();
         let side = d.capture(None)?;
@@ -833,7 +906,7 @@ fn auto_hide_draws_only_a_black_bar_until_hover() -> TestResult {
             d.settle();
             let bar = d.capture(None)?;
             let center = d.blob(dock).contour.center;
-            let side = position.edge().vertical();
+            let side = d.stage.vertical(Anchor::Dock);
             for delta in [-27., 0., 27.] {
                 let p = if side {
                     Point::new(center.x, center.y + delta)

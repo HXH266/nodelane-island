@@ -573,7 +573,13 @@ fn editor_repairs_pasted_text_with_consistent_caret_and_native_undo() -> Result<
 #[test]
 fn editor_owns_child_focus_and_commits_once_on_blur() -> Result<(), Error> {
     fixture(|app, rx, previous| {
-        let original = note(&"第一行\n第二行\n".repeat(10), EditorOptions::default());
+        let original = note(
+            &"第一行\n第二行\n".repeat(10),
+            EditorOptions {
+                events: EditorEvent::Commit.bit() | EditorEvent::Submit.bit(),
+                ..Default::default()
+            },
+        );
         let mut now = Duration::ZERO;
         app.stage.handle(original.clone(), now);
         let click = |app: &mut App, p: Point, now| -> Result<(), Error> {
@@ -671,6 +677,7 @@ fn editor_owns_child_focus_and_commits_once_on_blur() -> Result<(), Error> {
         }
         app.messages(rx, Instant::now() - now, &mut |_| {})?;
         assert!(app.editor.is_none() && app.keyboard_focus.is_none());
+        assert!(!app.user_expanded());
         assert_eq!(keyboard::foreground_window(), previous);
         let events = app.stage.drain_events().collect::<Vec<_>>();
         assert!(
@@ -706,6 +713,7 @@ fn editor_owns_child_focus_and_commits_once_on_blur() -> Result<(), Error> {
         assert!(app.editor.is_some());
         press(app, VK_TAB, now)?;
         assert!(app.editor.is_none() && app.stage.drain_events().next().is_none());
+        assert!(!app.user_expanded() && app.keyboard_focus.is_none());
         assert_eq!(keyboard::foreground_window(), previous);
         Ok(())
     })
@@ -866,7 +874,10 @@ fn editor_autofocus_selection_limits_readonly_and_exit_events() -> Result<(), Er
                         (Blur, text.to_string(), selected)
                     ]
                 );
-                assert!(app.editor.is_none());
+                assert!(app.user_expanded());
+                assert!(app.editor.is_none() && app.keyboard_focus.is_none());
+                assert_nonactivating(app.input_window.0);
+                assert_eq!(keyboard::foreground_window(), previous);
                 continue;
             }
             send(app, WM_CHAR, '只' as usize)?;
@@ -927,9 +938,111 @@ fn editor_autofocus_selection_limits_readonly_and_exit_events() -> Result<(), Er
                     "{events:?}"
                 );
             }
+            assert_eq!(app.user_expanded(), !cancel);
             assert!(app.editor.is_none() && app.keyboard_focus.is_none());
+            assert_nonactivating(app.input_window.0);
             assert_eq!(keyboard::foreground_window(), previous);
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn ctrl_enter_keeps_the_activity_expanded_only_with_on_submit() -> Result<(), Error> {
+    use EditorEvent::*;
+    use island_core::activity::Presentation::{Compact, Expanded};
+
+    fixture(|app, rx, previous| {
+        let mut now = Duration::ZERO;
+        let id = ActivityId::new("region", "editor");
+        let other = ActivityId::new("region", "other");
+        app.stage.handle(
+            Input::Restore(DetachedGroup {
+                members: vec![other.clone()],
+                placement: Placement::clamped(0.25, 0.7),
+            }),
+            now,
+        );
+        app.stage.handle(activity("other", 1), now);
+        app.stage
+            .handle(Input::OpenActivity(other.clone(), false), now);
+        for (events, expected, presentation) in [
+            (Commit.bit(), &[Commit][..], Compact),
+            (Commit.bit() | Blur.bit(), &[Commit, Blur], Compact),
+            (
+                Commit.bit() | Submit.bit() | Blur.bit(),
+                &[Commit, Submit, Blur],
+                Expanded,
+            ),
+        ] {
+            let options = EditorOptions {
+                autofocus: true,
+                events,
+                ..Default::default()
+            };
+            app.stage.handle(note("甲\n", options), now);
+            app.stage
+                .handle(Input::OpenActivity(id.clone(), false), now);
+            settle(&mut app.stage, &mut now);
+            app.draw(false, now)?;
+            app.sync_hook(now)?;
+            let h = app.editor.as_ref().unwrap().hwnd();
+            let point = app.stage.editor_view().unwrap().0.rect.midpoint();
+            // 快捷键展开后须实际移入；停在上一轮相同坐标不会启动移出计时。
+            CURSOR.set(Some(None));
+            app.sync_cursor(now)?;
+            CURSOR.set(Some(Some(app.display.screen(point))));
+            app.sync_cursor(now)?;
+            let mut original = [0; 256];
+            // SAFETY: 只向私有桌面获焦的 EDIT 投递消息，Ctrl 只在本线程消息队列置位。
+            unsafe {
+                assert_eq!(GetFocus(), h);
+                PostMessageW(Some(h), WM_CHAR, WPARAM('乙' as usize), LPARAM(1))?;
+                PostMessageW(Some(h), WM_KEYDOWN, WPARAM(VK_RETURN.0.into()), LPARAM(1))?;
+                GetKeyboardState(&mut original)?;
+                let mut keys = [0; 256];
+                keys[VK_CONTROL.0 as usize] = 0x80;
+                SetKeyboardState(&keys)?;
+            }
+            let result = app.messages(rx, Instant::now() - now, &mut |_| {});
+            // SAFETY: 先还原本线程键盘状态，再传播消息泵的错误。
+            unsafe { SetKeyboardState(&original)? };
+            assert!(result?);
+            let edits = app.stage.drain_events().filter_map(|event| match event {
+                StageEvent::TextEditor(e) => {
+                    assert_eq!(e.id, id);
+                    assert_eq!(&*e.text, "甲\n乙");
+                    Some(e.kind)
+                }
+                _ => None,
+            });
+            assert!(edits.eq(expected.iter().copied()));
+            assert_eq!(app.stage.presentation(&id), Some(presentation));
+            assert_eq!(app.stage.presentation(&other), Some(Expanded));
+            assert!(app.editor.is_none() && app.keyboard_focus.is_none());
+            // SAFETY: 仅查询刚才获得焦点的私有桌面子窗口是否仍存活。
+            assert!(!unsafe { IsWindow(Some(h)) }.as_bool());
+            assert_nonactivating(app.input_window.0);
+            assert_eq!(keyboard::foreground_window(), previous);
+        }
+        // 确认回调只发布下一字段；刷新不能重新借焦点或延长移出保护。
+        app.stage.handle(note("下一项", single_line()), now);
+        settle(&mut app.stage, &mut now);
+        app.sync_hook(now)?;
+        app.draw(false, now)?;
+        let mut visible = false;
+        app.stage.draw_commands(|c| {
+            visible |= c.interactive
+                && matches!(c.paint, Paint::ScrollText(run) if &*run.content == "下一项");
+        });
+        assert!(visible && app.editor.is_none() && app.keyboard_focus.is_none());
+        assert_eq!(keyboard::foreground_window(), previous);
+        CURSOR.set(Some(None));
+        app.sync_cursor(now)?;
+        assert_eq!(app.stage.collapse_deadline(), Some(now + COLLAPSE_DELAY));
+        app.advance(0., now + COLLAPSE_DELAY)?;
+        assert_eq!(app.stage.presentation(&id), Some(Compact));
+        assert_eq!(app.stage.presentation(&other), Some(Expanded));
         Ok(())
     })
 }

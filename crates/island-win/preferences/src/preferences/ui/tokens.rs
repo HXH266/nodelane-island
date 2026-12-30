@@ -11,6 +11,7 @@ pub mod typography {
     pub const CODE: Pixels = px(13.);
     pub const BODY: Pixels = px(14.);
     pub const BODY_LINE: Pixels = px(20.);
+    pub const CAPTION_LINE: Pixels = px(18.);
     pub const DRAWER_TITLE: Pixels = px(19.);
     pub const ICON_SMALL: Pixels = px(13.);
     pub const NAV_ICON: Pixels = px(17.);
@@ -19,7 +20,7 @@ pub mod typography {
 
     // 只设置当前层负责的属性，保留父级的语义颜色和字重。
     pub fn caption<T: Styled>(el: T) -> T {
-        el.text_size(px(12.)).line_height(px(18.))
+        el.text_size(px(12.)).line_height(CAPTION_LINE)
     }
 
     pub fn body<T: Styled>(el: T) -> T {
@@ -194,6 +195,8 @@ pub mod tile {
     pub const CHANNEL_MIN: Pixels = px(390.);
     pub const INSTALLED_HEIGHT: Pixels = px(190.);
     pub const STORE_HEIGHT: Pixels = px(192.);
+    pub const STORE_SCREENSHOT: Pixels = px(116.);
+    pub const STORE_IDENTITY: Pixels = px(60.);
     pub const ICON_COMPACT: Pixels = px(36.);
     pub const ICON: Pixels = px(48.);
     pub const ICON_DETAIL: Pixels = px(56.);
@@ -208,6 +211,15 @@ pub mod tile {
     // 可点击区预留焦点描边，正文与底栏仍对齐到卡片内边距。
     pub fn link_inset() -> Pixels {
         space::CARD_X - stroke::STRONG
+    }
+
+    // 卡片和「距末尾一行」的翻页判断必须使用同一高度。
+    pub fn store_height(show_screenshots: bool) -> Pixels {
+        if show_screenshots {
+            STORE_HEIGHT + STORE_SCREENSHOT + space::MD
+        } else {
+            STORE_HEIGHT
+        }
     }
 }
 

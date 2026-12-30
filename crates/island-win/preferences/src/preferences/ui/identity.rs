@@ -65,14 +65,30 @@ fn updated_at(timestamp: jiff::Timestamp, now: &jiff::Zoned) -> Option<String> {
     })
 }
 
+pub fn author(c: Colors, name: &str) -> Div {
+    row()
+        .gap(space::XS)
+        .font_weight(typography::EMPHASIS)
+        .child(
+            icon("\u{e77b}")
+                .text_size(typography::ICON_SMALL)
+                .text_color(c.accent),
+        )
+        .child(div().min_w_0().child(name.to_owned()))
+}
+
 pub fn version(c: Colors, installed: Option<&str>, target: &str) -> Div {
     let from = installed.filter(|v| !v.is_empty() && *v != target);
     row()
         .gap(tile::VERSION_GAP)
         .text_color(c.secondary)
-        .when_some(from, |r, v| r.child(v.to_owned()).child("→"))
+        // 长版本号可收缩，卡片末尾的插件大小和单位始终一起显示。
+        .when_some(from, |r, v| {
+            r.child(div().min_w_0().child(v.to_owned())).child("→")
+        })
         .child(
             div()
+                .min_w_0()
                 .when(from.is_some(), |d| {
                     d.text_color(c.accent).font_weight(typography::EMPHASIS)
                 })

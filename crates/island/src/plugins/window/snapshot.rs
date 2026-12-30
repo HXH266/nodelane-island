@@ -40,6 +40,19 @@ fn plugin(
     let spec = &diagnostic.spec;
     let mut log = String::new();
     if detail {
+        if let (Some(generation), Some(p)) = (diagnostic.generation, diagnostic.pump) {
+            let _ = writeln!(
+                log,
+                "消息泵 #{generation} · 线程 {} · 进程退出 {} · 其他句柄 {}\r\n收件箱 {} · Windows 消息 {} · 超时 {} · 定时器回调 {}\r",
+                p.thread_id,
+                p.process_exits,
+                p.other_handles,
+                p.inbox_wakes,
+                p.message_wakes,
+                p.timeouts,
+                p.timer_callbacks,
+            );
+        }
         for issue in &spec.settings_diagnostics {
             let _ = writeln!(log, "Settings {}：{}\r", issue.key, issue.reason);
         }
@@ -286,6 +299,7 @@ impl Window {
         environment.reduced_motion = globals.reduced_motion;
         environment.hide_policy = globals.hide_policy;
         environment.log_failed = crate::logging::Log::failed();
+        environment.pump_stats = snapshot.pump_stats;
         environment.notification_error = globals.notification_error_line.map(|line| {
             format!("config.toml 第 {line} 行的系统通知来源无效。notification_sources 应按插件列出应用 ID 数组，\"*\" 表示全应用订阅。已忽略无效项。")
         });

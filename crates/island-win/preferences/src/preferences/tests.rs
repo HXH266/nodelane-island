@@ -3,7 +3,7 @@ mod data;
 #[path = "../../../../island-http/test_source.rs"]
 mod test_source;
 
-use super::{Backend, Error, Panel, Preferences, Target, ui::*};
+use super::{Backend, Error, Panel, Preferences, Target, navigation::PluginTab, ui::*};
 use gpui::{
     Context, Div, Entity, EntityInputHandler, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent,
     MouseUpEvent, PlatformInput, Window, div, point, prelude::*, px,
@@ -194,6 +194,21 @@ fn mouse<const N: usize>(prefs: &Preferences, events: [PlatformInput; N]) {
     settle(prefs);
 }
 
+fn drag(prefs: &Preferences, x: f32, y: f32, end_x: f32, end_y: f32) {
+    mouse(
+        prefs,
+        [
+            down(x, y),
+            PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                position: point(px(end_x), px(end_y)),
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            }),
+            up(end_x, end_y),
+        ],
+    );
+}
+
 pub(super) fn click(prefs: &Preferences, x: f32, y: f32) {
     mouse(prefs, [down(x, y), up(x, y)]);
 }
@@ -214,6 +229,15 @@ fn shot(prefs: &Preferences, name: &str) {
         std::fs::create_dir_all(&dir).unwrap();
         image.save(dir.join(format!("{name}.png"))).unwrap();
     }
+}
+
+fn compact_dark(prefs: &Preferences) {
+    drive(prefs, |p, w, cx| {
+        w.resize(layout::MIN);
+        p.colors = Colors::new(true, None);
+        p.colors.apply(cx);
+        cx.notify();
+    });
 }
 
 fn idle(prefs: &Preferences) {
@@ -434,18 +458,7 @@ fn pages() {
 fn markdown() {
     let (prefs, _rx) = window(Target::Settings("clock".into()));
     let select = |x, y, end_x, end_y| {
-        mouse(
-            &prefs,
-            [
-                down(x, y),
-                PlatformInput::MouseMove(gpui::MouseMoveEvent {
-                    position: point(px(end_x), px(end_y)),
-                    pressed_button: Some(MouseButton::Left),
-                    ..Default::default()
-                }),
-                up(end_x, end_y),
-            ],
-        );
+        drag(&prefs, x, y, end_x, end_y);
         drive(&prefs, |_, w, cx| {
             gpui_base::TextSelection::selected_text(w, cx)
         })
@@ -463,12 +476,7 @@ fn markdown() {
         r"C:\Users\Island\Music\Focus\Sounds\专注计划\轻柔钢琴\结束提示音.wav"
     );
     click(&prefs, 600., 500.);
-    drive(&prefs, |p, w, cx| {
-        w.resize(layout::MIN);
-        p.colors = Colors::new(true, None);
-        p.colors.apply(cx);
-        cx.notify();
-    });
+    compact_dark(&prefs);
     shot(&prefs, "markdown-compact");
     action(&prefs, "code");
     shot(&prefs, "monospace");
@@ -514,6 +522,54 @@ fn filter_bar_text() {
 }
 
 #[test]
+#[ignore = "私有桌面检查卸载时的插件数据选项"]
+fn uninstall_storage() {
+    for clear in [false, true] {
+        let (prefs, rx) = window(Target::Home);
+        click(&prefs, 80., 136.);
+        click(&prefs, 425., 182.);
+        assert!(drive(&prefs, |p, _, _| p
+            .detail
+            .as_ref()
+            .is_some_and(|d| &*d.id == "timer")));
+        let open = || {
+            click(&prefs, 1040., 55.);
+            assert!(drive(&prefs, |_, w, cx| w.has_active_dialog(cx)));
+        };
+        open();
+        shot(&prefs, "uninstall");
+        click(&prefs, 358., 368.);
+        if clear {
+            shot(&prefs, "uninstall-clear");
+        } else {
+            // 取消后再打开，清除选项必须恢复为未勾选。
+            keypress(&prefs, "escape");
+            assert!(
+                !rx.try_iter()
+                    .any(|c| matches!(c, Command::Store(Action::Uninstall { .. })))
+            );
+            open();
+        }
+        click(&prefs, 448., 436.);
+        store_receipt(&prefs);
+        assert!(rx.try_iter().any(|c| matches!(c,
+            Command::Store(Action::Uninstall { id, clear_storage }) if id == "timer" && clear_storage == clear
+        )));
+        assert!(drive(&prefs, move |p, _, _| p.page
+            == super::panel::Page::Overview
+            && p.detail.is_none()
+            && p.error
+                .as_deref()
+                .is_some_and(|e| e.contains("未能清除插件数据"))
+                == clear));
+        if clear {
+            shot(&prefs, "uninstall-error");
+        }
+        prefs.shutdown().unwrap();
+    }
+}
+
+#[test]
 #[ignore = "私有桌面检查系统通知接收范围"]
 fn notification_settings() {
     let (prefs, rx) = window(Target::Settings("timer".into()));
@@ -547,12 +603,23 @@ fn store_images() -> anyhow::Result<()> {
     };
     drive(&prefs, move |p, _, cx| {
         let items = &mut Arc::make_mut(&mut Arc::make_mut(&mut p.snapshot).store).items;
-        for (item, path) in items.iter_mut().zip(["slow", "fast", "fast"]) {
-            item.image = Some(Arc::new(StoreImage {
+        let remote = |path| {
+            Arc::new(StoreImage {
                 url: Some(format!("{base}/{path}")),
                 ..image.clone()
-            }));
-        }
+            })
+        };
+        items[0].screenshots[0].image = remote("slow");
+        items[0].author = None;
+        items[0].version = "2026.12.1049-beta.1".into();
+        items[1].image = Some(remote("fast"));
+        items[2].image = items[1].image.clone();
+        items[2].screenshots.push(Default::default());
+        items[2].author = Some("NodeLane 与社区音乐播放器插件开发组".into());
+        items[2].description = Some(
+            "查看曲目信息，暂停或切换歌曲。展开后可以查看完整歌词、专辑封面和正在播放的队列。"
+                .into(),
+        );
         cx.notify();
     });
     let mut requests = [next()?, next()?];
@@ -573,8 +640,8 @@ fn store_images() -> anyhow::Result<()> {
         })
     }));
     shot(&prefs, "store-fast-icon");
-    // 慢图仍未回包。详情快照已换掉旧图，随后进入的搜索也应正常提交。
-    click(&prefs, 320., 232.);
+    // 首图仍未回包时，点击占位即可打开详情。详情快照换掉旧图，随后也能搜索。
+    click(&prefs, 320., 320.);
     store_receipt(&prefs);
     assert!(drive(&prefs, |p, _, _| p.snapshot.store.detail.is_some()));
     // 无需等到网络超时或窗口退出，离屏时必须断开未回包的请求。
@@ -649,7 +716,7 @@ fn plugins() {
     assert!(drive(&prefs, |p, _, _| p
         .detail
         .as_ref()
-        .is_some_and(|d| d.diagnostics)));
+        .is_some_and(|d| d.tab == PluginTab::Diagnostics)));
     rx.try_iter().for_each(drop);
     for _ in 0..2 {
         prefs.open(Target::Settings("timer".into())).unwrap();
@@ -657,7 +724,7 @@ fn plugins() {
         assert!(drive(&prefs, |p, _, _| p
             .detail
             .as_ref()
-            .is_some_and(|d| !d.diagnostics && &*d.id == "timer")));
+            .is_some_and(|d| d.tab.is_settings() && &*d.id == "timer")));
     }
     prefs.open(Target::Diagnostic("timer".into())).unwrap();
     settle(&prefs);
@@ -670,24 +737,26 @@ fn plugins() {
     );
     keypress(&prefs, "escape");
     click(&prefs, 85., 290.);
-    shot(&prefs, "discover");
-    assert!(searches(&rx).is_empty());
-    // 只有计时器声明了「效率」，不从「今日待办」的名称推断分类。
-    click(&prefs, 362., 147.);
-    shot(&prefs, "discover-efficiency");
-    assert!(searches(&rx).is_empty());
-    click(&prefs, 250., 147.);
-    click(&prefs, 320., 232.);
-    // 详情回执只含资源描述，等 GPUI 提交截图帧后再留存宽窄窗对照。
-    let gallery = |name| {
+    // 快照只含资源描述，等 GPUI 提交截图帧后再留存宽窄窗对照。
+    let gallery = |name, count| {
         let start = std::time::Instant::now();
-        while !drive(&prefs, |p, _, _| p.store_images.screenshot_loaded()) {
+        while !drive(&prefs, move |p, _, _| {
+            p.store_images.screenshots_loaded(count)
+        }) {
             assert!(start.elapsed() < Duration::from_secs(5), "截图未显示");
             settle(&prefs);
         }
         shot(&prefs, name);
     };
-    gallery("store-detail");
+    gallery("discover", 2);
+    click(&prefs, 904., 47.);
+    store_receipt(&prefs);
+    assert!(!drive(&prefs, |p, _, _| p.snapshot.store.show_screenshots));
+    gallery("discover-no-screenshots", 0);
+    assert!(searches(&rx).is_empty());
+    // 关闭卡片首图仍可在详情中查看和翻页。
+    click(&prefs, 320., 232.);
+    gallery("store-detail", 1);
     click(&prefs, 1062., 537.);
     assert_eq!(drive(&prefs, |p, _, _| p.market.shot), 1);
     keypress(&prefs, "left");
@@ -707,13 +776,15 @@ fn plugins() {
         p.colors.apply(cx);
         cx.notify();
     });
-    gallery("store-compact");
+    gallery("store-compact", 1);
     keypress(&prefs, "escape");
     assert!(!drive(&prefs, |p, _, _| p.market.open()));
     assert!(drive(&prefs, |p, w, cx| w
         .focused(cx)
         .is_some_and(|f| f.is_rendered(w) && f != p.focus)));
-    shot(&prefs, "discover-compact");
+    click(&prefs, 494., 37.);
+    store_receipt(&prefs);
+    gallery("discover-compact", 2);
     drive(&prefs, |p, w, cx| {
         w.resize(gpui::size(px(1100.), px(740.)));
         p.colors = Colors::new(false, None);
@@ -803,7 +874,7 @@ fn plugins() {
     assert!(drive(&prefs, |p, _, _| p
         .install_errors
         .front()
-        .is_some_and(|t| t == "clock:1.2.0")
+        .is_some_and(|(t, _)| t == "clock:1.2.0")
         && p.snapshot.store.updates[1].installed.as_deref()
             == Some("0.1.0")));
     // 另一票据成功后再重试原票据，不能遗漏原错误或误删其他服务的错误。
@@ -828,11 +899,13 @@ fn plugins() {
 }
 
 #[test]
-#[ignore = "私有桌面检查插件二级菜单、在途编辑与窄窗滚动"]
+#[ignore = "私有桌面检查插件二级菜单、在途编辑与单个插件的自动更新"]
 fn plugin_submenu() {
     let (tx, rx) = mpsc::channel();
     let prefs = Preferences::new(move || {
         let mut snapshot = data::catalog();
+        // 确认后立即返回，跳过对话框退场动画。
+        snapshot.environment.reduced_motion = island_core::ReducedMotionPolicy::Reduced;
         let mut plugins = snapshot.plugins.to_vec();
         for i in 0..10 {
             let mut plugin = plugins[0].clone();
@@ -843,72 +916,141 @@ fn plugin_submenu() {
             plugins.push(plugin);
         }
         snapshot.plugins = plugins.into();
+        Arc::make_mut(&mut snapshot.store)
+            .managed
+            .insert("extra-9".into());
         Box::new(Fixture(snapshot, tx.clone(), Arc::default()))
     });
-    prefs.open(Target::About).unwrap();
+    prefs.open(Target::Diagnostic("clock".into())).unwrap();
+    drive(&prefs, |_, w, _| {
+        w.resize(gpui::size(layout::COMPACT_AT, layout::MIN.height))
+    });
+    shot(&prefs, "navigation-short");
+    assert!(drive(&prefs, |p, _, _| p.plugin_scroll.bounds().size.height) >= control::HEIGHT);
     drive(&prefs, |_, w, _| w.resize(layout::DEFAULT));
     settle(&prefs);
-    click(&prefs, 100., 412.);
-    assert!(drive(&prefs, |p, _, _| p
-        .detail
-        .as_ref()
-        .is_some_and(|d| !d.diagnostics && &*d.id == "clock")));
+    // 直达诊断后打开快捷键，两个分段都只需宿主快照。
+    click(&prefs, 405., 110.);
+    let tab = || drive(&prefs, |p, _, _| p.detail.as_ref().unwrap().tab.clone());
+    assert_eq!(tab(), PluginTab::Shortcuts);
+    assert!(drive(&prefs, |p, _, _| p.snapshot.session.is_none()));
+    assert!(!rx.try_iter().any(|cmd| matches!(cmd, Command::Select(_))));
+    click(&prefs, 285., 110.);
+    let settings = |id: &'static str| {
+        drive(&prefs, move |p, _, _| {
+            p.detail
+                .as_ref()
+                .is_some_and(|d| d.tab.is_settings() && &*d.id == id)
+        })
+    };
+    assert!(settings("clock"));
+    // 启动检查和本插件的后台下载均不锁定自动更新偏好。
+    drive(&prefs, |p, _, cx| {
+        let store = Arc::make_mut(&mut Arc::make_mut(&mut p.snapshot).store);
+        store.checking = true;
+        store
+            .installing
+            .insert("clock".into(), "clock:1.2.0".into());
+        cx.notify();
+    });
+    settle(&prefs);
+    click(&prefs, 892., 55.);
+    store_receipt(&prefs);
+    assert!(drive(&prefs, |p, _, _| p.snapshot.store.auto_update
+        && p.snapshot.store.auto_update_excluded.contains("clock")));
     // 重复点击侧栏留在当前分段，从岛上直达则回到首段，两者都不重新挂载。
     action(&prefs, "choices");
     click(&prefs, 405., 110.);
-    let tab = || drive(&prefs, |p, _, _| p.detail.as_ref().unwrap().tab.clone());
-    assert_eq!(tab().as_deref(), Some("休息"));
     click(&prefs, 100., 412.);
-    assert_eq!(tab().as_deref(), Some("休息"));
+    assert_eq!(tab(), PluginTab::Settings(Some("休息".into())));
     prefs.open(Target::Settings("clock".into())).unwrap();
     settle(&prefs);
-    assert_eq!(tab().as_deref(), Some("工作"));
+    assert_eq!(tab(), PluginTab::Settings(Some("工作".into())));
     assert_eq!(
         rx.try_iter()
             .filter(|c| matches!(c, Command::Select(_)))
             .count(),
         1
     );
+    // 快捷键获得焦点后，插件在它前面增添业务页。方向键应从快捷键继续移动。
+    drive(&prefs, |_, w, _| w.resize(layout::MIN));
+    settle(&prefs);
+    click(&prefs, 255., 106.);
+    keypress(&prefs, "right");
+    assert_eq!(tab(), PluginTab::Shortcuts);
+    action(&prefs, "stats");
+    shot(&prefs, "plugin-tabs-compact");
+    keypress(&prefs, "right");
+    assert_eq!(tab(), PluginTab::Diagnostics);
+    drive(&prefs, |_, w, _| w.resize(layout::DEFAULT));
+    prefs.open(Target::Settings("clock".into())).unwrap();
+    settle(&prefs);
+    receipt(&prefs, |p, cx| {
+        p.post(Command::Store(Action::AutoUpdate(false)), cx)
+    });
+    click(&prefs, 892., 55.);
+    store_receipt(&prefs);
+    assert!(drive(&prefs, |p, _, _| !p.snapshot.store.auto_update
+        && p.snapshot.store.auto_update_excluded.is_empty()));
     // 等回执时菜单暂时禁用，返回后焦点仍应恢复。
     action(&prefs, "pending");
     keypress(&prefs, "escape");
     action(&prefs, "done");
     assert!(drive(&prefs, |p, _, _| p.detail.is_none()));
     keypress(&prefs, "enter");
-    assert!(drive(&prefs, |p, _, _| p.snapshot.detail.as_deref()
-        == Some("clock")));
-    action(&prefs, "pending");
-    click(&prefs, 100., 376.);
-    assert!(drive(&prefs, |p, _, _| p.leaving.is_some()
-        && p.snapshot.detail.as_deref() == Some("clock")));
+    assert!(settings("clock"));
+    let switch = || {
+        action(&prefs, "pending");
+        click(&prefs, 100., 376.);
+        assert!(drive(&prefs, |p, _, _| p.leaving.is_some()
+            && p.snapshot.detail.as_deref() == Some("clock")));
+    };
+    switch();
+    click(&prefs, 896., 55.);
     action(&prefs, "done");
-    assert!(drive(&prefs, |p, _, _| p
-        .detail
-        .as_ref()
-        .is_some_and(|d| !d.diagnostics && &*d.id == "calendar")));
+    assert!(settings("clock"));
+    switch();
+    click(&prefs, 1004., 55.);
+    // 取消后立即改选，回执只应打开最后一项。
+    drive(&prefs, |p, w, cx| {
+        assert!(w.has_active_dialog(cx));
+        w.close_dialog(cx);
+        p.go_settings("timer".into(), None, w, cx);
+    });
+    action(&prefs, "done");
+    assert!(settings("timer"));
+    click(&prefs, 100., 412.);
+    switch();
+    click(&prefs, 1004., 55.);
+    assert!(drive(&prefs, |_, w, cx| w.has_active_dialog(cx)));
+    // 确认期间的外部直达不能替换用户选择的「日程」和它的菜单焦点。
+    prefs.open(Target::Settings("timer".into())).unwrap();
+    settle(&prefs);
+    keypress(&prefs, "tab");
+    keypress(&prefs, "enter");
+    assert!(settings("calendar"));
+    keypress(&prefs, "escape");
+    keypress(&prefs, "enter");
+    assert!(settings("calendar"));
+    // 最小窗口下，停用插件的诊断直达和长列表末尾的键盘切换仍可用。
     drive(&prefs, |_, w, _| w.resize(layout::MIN));
     prefs.open(Target::Diagnostic("extra-9".into())).unwrap();
     shot(&prefs, "plugin-submenu-scrolled");
+    assert_eq!(tab(), PluginTab::Diagnostics);
     assert!(drive(&prefs, |p, _, _| p.plugin_scroll.offset().y < px(0.)));
-    click(&prefs, 28., 397.);
-    assert!(drive(&prefs, |p, _, _| p
-        .detail
-        .as_ref()
-        .is_some_and(|d| !d.diagnostics && &*d.id == "extra-9")));
-    click(&prefs, 28., 222.);
-    assert!(drive(&prefs, |p, _, _| p.detail.is_none()
-        && p.page == super::panel::Page::Store));
-    // 同名卡片在右侧屏外，返回后应能从原菜单项继续用键盘切换。
-    click(&prefs, 28., 397.);
+    click(&prefs, 28., 368.);
+    assert!(settings("extra-9"));
     keypress(&prefs, "escape");
     keypress(&prefs, "shift-tab");
     keypress(&prefs, "enter");
-    assert!(drive(&prefs, |p, _, _| p
-        .detail
-        .as_ref()
-        .is_some_and(|d| !d.diagnostics && &*d.id == "extra-8")));
+    assert!(settings("extra-8"));
+    click(&prefs, 28., 456.);
+    assert!(drive(&prefs, |p, _, _| p.page == super::panel::Page::About));
     prefs.shutdown().unwrap();
 }
+
+// 默认窗宽、显示首图时，首行卡片的「打开」和首装复选框共用同一底栏。
+const STORE_ACTION_Y: f32 = 467.;
 
 #[test]
 #[ignore = "私有桌面检查发现卡片与商店详情直达插件设置"]
@@ -973,12 +1115,12 @@ fn discover_open() {
         if drawer {
             click(&prefs, 1045., 704.);
         } else {
-            click(&prefs, 1025., 345.);
+            click(&prefs, 1025., STORE_ACTION_Y);
         }
         assert!(drive(&prefs, |p, _, _| !p.market.open()
             && p.detail
                 .as_ref()
-                .is_some_and(|d| !d.diagnostics && &*d.id == "music")));
+                .is_some_and(|d| d.tab.is_settings() && &*d.id == "music")));
         let commands: Vec<_> = rx.try_iter().collect();
         assert!(
             matches!(commands.as_slice(), [Command::Select(Some(id))] if !drawer && &**id == "music")
@@ -1041,7 +1183,7 @@ fn discover_open() {
     assert!(rx.try_iter().any(|c| matches!(c,
         Command::Store(Action::Discover(q, Some(_), Sort::Relevance)) if q == "正在播放"
     )));
-    click(&prefs, 450., 344.);
+    click(&prefs, 450., STORE_ACTION_Y);
     assert!(drive(&prefs, |p, _, _| p
         .detail
         .as_ref()
@@ -1066,7 +1208,7 @@ fn discover_open() {
         type_input(&prefs, "music");
         let hold = gate.lock().unwrap();
         keypress(&prefs, "enter");
-        click(&prefs, 450., 344.);
+        click(&prefs, 450., STORE_ACTION_Y);
         let opened = drive(&prefs, |p, _, _| {
             p.store_busy() && p.detail.as_ref().is_some_and(|d| &*d.id == "music")
         });
@@ -1107,8 +1249,8 @@ fn welcome_skip() {
     prefs.open(Target::Welcome).unwrap();
     settle(&prefs);
     store_receipt(&prefs);
-    click(&prefs, 450., 344.);
-    click(&prefs, 740., 344.);
+    click(&prefs, 450., STORE_ACTION_Y);
+    click(&prefs, 740., STORE_ACTION_Y);
     click(&prefs, 946., 99.);
     drive(&prefs, |_, w, cx| {
         let input = w.focused_input(cx).unwrap().as_input().unwrap().clone();
@@ -1157,23 +1299,34 @@ fn welcome_install() {
     assert_eq!(searches(&rx), [(String::new(), None)]);
     click(&prefs, 1040., 47.);
     store_receipt(&prefs);
+    assert_eq!(searches(&rx), [(String::new(), None)]);
     shot(&prefs, "welcome-unselected");
     click(&prefs, 1010., 708.);
     assert!(checked_tickets(&prefs).is_empty());
-    click(&prefs, 450., 344.);
-    click(&prefs, 640., 232.);
+    click(&prefs, 450., STORE_ACTION_Y);
+    // 「主题色」不能命中「主题」，切换分类也不能丢掉已勾选的计时器。
+    click(&prefs, 302., 147.);
+    shot(&prefs, "discover-theme");
+    click(&prefs, 320., 320.);
+    store_receipt(&prefs);
     shot(&prefs, "welcome-detail");
-    assert!(drive(&prefs, |p, _, _| p.market.open()));
+    assert!(drive(&prefs, |p, _, _| p
+        .snapshot
+        .store
+        .detail
+        .as_ref()
+        .is_some_and(|i| i.id == "clock")));
     keypress(&prefs, "tab");
     keypress(&prefs, "tab");
     keypress(&prefs, "space");
     keypress(&prefs, "escape");
+    click(&prefs, 242., 147.);
     shot(&prefs, "welcome-selected");
     assert!(!drive(&prefs, |p, _, _| p.market.open()));
     assert_eq!(checked_tickets(&prefs), ["timer:1.2.0", "clock:1.2.0"]);
     assert!(!rx.try_iter().any(|c| matches!(
         c,
-        Command::Store(Action::Install(_) | Action::InstallSelected(_))
+        Command::Store(Action::Discover(..) | Action::Install(_) | Action::InstallSelected(_))
             | Command::Inspect(_)
             | Command::Select(_)
     )));
@@ -1187,7 +1340,7 @@ fn welcome_install() {
     drive(&prefs, |_, w, _| w.resize(layout::DEFAULT));
     settle(&prefs);
     // 前两项还在下载时可继续选择并提交第三项。
-    click(&prefs, 1015., 344.);
+    click(&prefs, 1015., STORE_ACTION_Y);
     click(&prefs, 1010., 708.);
     store_receipt(&prefs);
     shot(&prefs, "welcome-partial");
@@ -1199,7 +1352,7 @@ fn welcome_install() {
         cx.notify();
     });
     settle(&prefs);
-    click(&prefs, 450., 344.);
+    click(&prefs, 450., STORE_ACTION_Y);
     assert!(drive(&prefs, |p, _, _| p.error.is_none() && p.detail.is_none()));
     assert_eq!(checked_tickets(&prefs), ["clock:1.2.0"]);
     click(&prefs, 1010., 708.);
@@ -1216,7 +1369,7 @@ fn welcome_install() {
     assert_eq!(batches.next().unwrap(), ["clock:1.2.0"]);
     assert!(batches.next().is_none());
     click(&prefs, 717., 700.);
-    click(&prefs, 740., 344.);
+    click(&prefs, 740., STORE_ACTION_Y);
     idle(&prefs);
     shot(&prefs, "welcome-settings");
     assert!(drive(&prefs, |p, _, _| p
@@ -1248,27 +1401,196 @@ fn welcome_download_errors() {
     keypress(&prefs, "enter");
     store_receipt(&prefs);
     assert!(drive(&prefs, |p, _, cx| p.snapshot.store.items.is_empty()
-        && p.install_errors == ["timer:1.2.0", "clock:1.2.0"]
+        && p.install_errors
+            .iter()
+            .map(|(t, _)| t)
+            .eq(["timer:1.2.0", "clock:1.2.0"])
         && p.install_error_bar(cx).is_some()));
     prefs.shutdown().unwrap();
+}
+
+const NOTE_PACKAGE: &str = r"C:\测试 目录\随手记.island";
+const PACKAGES: [&str; 4] = [
+    NOTE_PACKAGE,
+    r"C:\计时器.ISLAND",
+    r"C:\损坏.island",
+    r"C:\日程.island",
+];
+
+fn drop_files(prefs: &Preferences, paths: &[&str], cancel: bool) {
+    use gpui::{ExternalPaths, FileDropEvent::*, PlatformInput::FileDrop};
+    // Windows 仅在进入时提供路径。在详情的安装按钮上跨帧拖放，检查松手是否误触。
+    let position = point(px(1050.), px(704.));
+    let paths = ExternalPaths(paths.iter().map(PathBuf::from).collect());
+    mouse(prefs, [FileDrop(Entered { position, paths })]);
+    let end = if cancel { Exited } else { Submit { position } };
+    mouse(prefs, [FileDrop(Pending { position }), FileDrop(end)]);
+}
+
+fn check_note_preview(prefs: &Preferences, rx: &mpsc::Receiver<Command>) {
+    store_receipt(prefs);
+    assert!(
+        matches!(rx.try_recv(), Ok(Command::Store(Action::Import(p))) if p == [PathBuf::from(NOTE_PACKAGE)])
+    );
+    assert!(drive(prefs, |p, _, _| p.market.open()
+        && p.snapshot.store.detail.is_some()));
+}
+
+#[test]
+#[ignore = "私有桌面检查外部文件拖放、批量确认和部分失败重试"]
+fn package_drop() {
+    let gate = Arc::<Mutex<()>>::default();
+    let (prefs, rx) = gated_window(Target::Home, gate.clone());
+    let next = || rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let other = r"C:\测试 目录\说明.txt";
+    // 外部拖动已取消，接下来的窗口内拖动只能调整顺位。
+    click(&prefs, 80., 136.);
+    drop_files(&prefs, &[NOTE_PACKAGE], true);
+    drag(&prefs, 242., 182., 242., 244.);
+    assert!(matches!(next(), Command::Priorities(_)));
+    drop_files(&prefs, &[other], false);
+    assert!(rx.try_recv().is_err());
+    keypress(&prefs, "tab");
+    drop_files(&prefs, &[other, NOTE_PACKAGE], false);
+    check_note_preview(&prefs, &rx);
+    // 在键盘操作后的抽屉上再拖入一批，不应误触原详情的安装。
+    keypress(&prefs, "tab");
+    drop_files(&prefs, &PACKAGES, false);
+    store_receipt(&prefs);
+    assert!(matches!(next(), Command::Store(Action::CloseDetail)));
+    assert!(
+        matches!(next(), Command::Store(Action::Import(p)) if p == PACKAGES.map(PathBuf::from))
+    );
+    assert!(drive(&prefs, |p, _, _| p.snapshot.store.detail.is_none()
+        && p.snapshot.store.imports.len() == PACKAGES.len()));
+    shot(&prefs, "import-batch");
+    compact_dark(&prefs);
+    keypress(&prefs, "enter");
+    assert!(rx.try_recv().is_err());
+    keypress(&prefs, "end");
+    shot(&prefs, "import-batch-compact");
+    keypress(&prefs, "home");
+    let install = || click(&prefs, 600., 447.);
+    let hold = gate.lock().unwrap();
+    for key in ["tab", "tab", "tab", "enter"] {
+        keypress(&prefs, key);
+    }
+    // 先确认键盘已提交，避免后一次点击掩盖键盘失效。
+    assert!(matches!(next(), Command::Store(Action::InstallLocal(t))
+        if t == ["local:notes:1.2.0", "local:timer:1.2.0"]));
+    shot(&prefs, "import-installing");
+    install();
+    drop(hold);
+    store_receipt(&prefs);
+    assert!(rx.try_recv().is_err());
+    assert!(drive(&prefs, |p, _, _| {
+        let store = &p.snapshot.store;
+        store.imports[1].error.is_some()
+            && store.managed.contains("notes")
+            && p.install_errors.is_empty()
+    }));
+    shot(&prefs, "import-partial");
+    install();
+    store_receipt(&prefs);
+    assert!(
+        matches!(next(), Command::Store(Action::InstallLocal(t)) if t == ["local:timer:1.2.0"])
+    );
+    shot(&prefs, "import-complete");
+    install();
+    keypress(&prefs, "escape");
+    assert!(matches!(next(), Command::Store(Action::CloseDetail)));
+    assert!(!drive(&prefs, |p, _, _| p.market.open()));
+}
+
+#[test]
+#[ignore = "私有桌面检查关闭预览取消待导入批次，已提交的安装失败仍逐条提示"]
+fn package_drop_late_error() {
+    let gate = Arc::<Mutex<()>>::default();
+    let (prefs, _rx) = gated_window(Target::Home, gate.clone());
+    let hold = gate.lock().unwrap();
+    drop_files(&prefs, &[NOTE_PACKAGE], false);
+    drop_files(&prefs, &PACKAGES, false);
+    let queued = drive(&prefs, |p, _, _| p.target.is_some());
+    keypress(&prefs, "escape");
+    drop(hold);
+    store_receipt(&prefs);
+    assert!(queued && drive(&prefs, |p, _, _| p.target.is_none() && !p.market.open()));
+
+    drop_files(&prefs, &[PACKAGES[1], r"C:\专注时钟.island"], false);
+    store_receipt(&prefs);
+    let hold = gate.lock().unwrap();
+    click(&prefs, 1000., 708.);
+    keypress(&prefs, "escape");
+    drop(hold);
+    store_receipt(&prefs);
+    assert!(drive(&prefs, |p, _, cx| !p.market.open()
+        && p.install_errors.len() == 2
+        && p.install_error_bar(cx).is_some()));
+    drop_files(&prefs, &[NOTE_PACKAGE, PACKAGES[2]], false);
+    store_receipt(&prefs);
+    assert!(drive(&prefs, |p, _, _| p.snapshot.store.imports.len() == 2
+        && p.snapshot.store.install_results.is_empty()));
+    click(&prefs, 1000., 708.);
+    store_receipt(&prefs);
+    keypress(&prefs, "tab");
+    keypress(&prefs, "tab");
+    for (ticket, reason) in [
+        ("local:timer:1.2.0", "写入安装记录失败，请重试"),
+        ("local:clock:1.2.0", "无法读取插件包"),
+    ] {
+        assert!(drive(&prefs, move |p, _, cx| p
+            .install_errors
+            .front()
+            .is_some_and(|(t, r)| t == ticket && r == reason)
+            && p.install_error_bar(cx).is_some()));
+        keypress(&prefs, "enter");
+    }
+    assert!(drive(&prefs, |p, _, _| p.market.open()
+        && p.snapshot.store.managed.contains("notes")
+        && p.install_errors.is_empty()));
+}
+
+#[test]
+#[ignore = "私有桌面检查拖入插件包时保留草稿，插件拒绝离开时取消导入"]
+fn package_drop_while_editing() {
+    let (prefs, rx) = window(Target::Settings("clock".into()));
+    action(&prefs, "new");
+    drop_files(&prefs, &PACKAGES, false);
+    assert!(drive(&prefs, |p, _, _| p.draft().is_some() && p.target.is_none()));
+    action(&prefs, "cancel");
+    action(&prefs, "pending");
+    drop_files(&prefs, &PACKAGES, false);
+    reject_leave(&prefs);
+    assert!(!rx.try_iter().any(|cmd| matches!(cmd, Command::Store(_))));
 }
 
 #[test]
 #[ignore = "私有桌面检查双击插件包、筛选后更新与自动更新设置"]
 fn package_updates() {
-    let path = PathBuf::from(r"C:\测试 目录\随手记.island");
-    let (prefs, rx) = window(Target::Import(path.clone()));
+    let (prefs, rx) = window(Target::Import(vec![NOTE_PACKAGE.into()]));
+    check_note_preview(&prefs, &rx);
     shot(&prefs, "import");
-    assert!(drive(&prefs, |p, _, _| p.market.open()
-        && p.snapshot.store.detail.is_some()));
-    assert!(matches!(rx.try_recv(), Ok(Command::Store(Action::Import(p))) if p == path));
+    click(&prefs, 1050., 704.);
+    store_receipt(&prefs);
+    assert!(
+        matches!(rx.try_recv(), Ok(Command::Store(Action::Install(t))) if t == "local:notes:1.2.0")
+    );
     keypress(&prefs, "escape");
     prefs.open(Target::PluginUpdates).unwrap();
     settle(&prefs);
     assert!(searches(&rx).is_empty());
     assert!(drive(&prefs, |p, _, _| p.snapshot.store.auto_update));
-    click(&prefs, 781., 47.);
-    store_receipt(&prefs);
+    // 每次回执都会替换快照，点击两个顶栏开关前分别模拟仍在检查更新。
+    let toggle_during_check = |x, y| {
+        drive(&prefs, |p, _, cx| {
+            Arc::make_mut(&mut Arc::make_mut(&mut p.snapshot).store).checking = true;
+            cx.notify();
+        });
+        settle(&prefs);
+        click(&prefs, x, y);
+        store_receipt(&prefs);
+    };
+    toggle_during_check(781., 47.);
     assert!(!drive(&prefs, |p, _, _| p.snapshot.store.auto_update));
     click(&prefs, 781., 47.);
     store_receipt(&prefs);
@@ -1303,6 +1625,8 @@ fn package_updates() {
     click(&prefs, 28., 222.);
     store_receipt(&prefs);
     assert_eq!(searches(&rx), [(String::new(), None)]);
+    toggle_during_check(494., 36.);
+    assert!(!drive(&prefs, |p, _, _| p.snapshot.store.show_screenshots));
     prefs.shutdown().unwrap();
 }
 
@@ -1409,7 +1733,18 @@ fn discard_uses_the_current_close_action_only_for_the_confirmed_draft() {
 fn activation_during_close_waits_for_the_edit_and_opens_the_target() {
     let (prefs, rx) = window(Target::Settings("clock".into()));
     action(&prefs, "pending");
-    assert!(!drive(&prefs, |p, w, cx| p.should_close(w, cx)));
+    let close = || assert!(!drive(&prefs, |p, w, cx| p.should_close(w, cx)));
+    // 再次关窗打开「放弃等待」，旧确认不能关闭已经更换的会话。
+    close();
+    close();
+    action(&prefs, "replace-session");
+    action(&prefs, "done");
+    assert!(drive(&prefs, |p, w, cx| w.has_active_dialog(cx)
+        && p.error.is_some()));
+    keypress(&prefs, "tab");
+    keypress(&prefs, "enter");
+    action(&prefs, "pending");
+    close();
     prefs.open(Target::Settings("timer".into())).unwrap();
     settle(&prefs);
     assert!(drive(&prefs, |p, _, _| p.pending_actions()
@@ -1423,23 +1758,46 @@ fn activation_during_close_waits_for_the_edit_and_opens_the_target() {
     assert!(drive(&prefs, |p, _, _| p
         .detail
         .as_ref()
-        .is_some_and(|d| !d.diagnostics && &*d.id == "timer")));
+        .is_some_and(|d| d.tab.is_settings() && &*d.id == "timer")));
 }
 
 #[test]
-#[ignore = "私有桌面检查直达等待期间生成的草稿"]
+#[ignore = "私有桌面检查直达和切页等待期间生成的草稿"]
 fn settings_request_preserves_a_draft_created_by_the_pending_action() {
     let (prefs, rx) = window(Target::Settings("clock".into()));
-    action(&prefs, "pending");
-    prefs.open(Target::Settings("timer".into())).unwrap();
-    settle(&prefs);
-    rx.try_iter().for_each(drop);
-    action(&prefs, "notes");
-    action(&prefs, "done");
-    assert!(drive(&prefs, |p, _, _| p.draft().is_some()
-        && p.target.is_none()
-        && p.leaving.is_none()));
-    assert!(!rx.try_iter().any(|c| matches!(c, Command::Select(_))));
+    for (direct, abandon) in [(true, false), (true, true), (false, true)] {
+        action(&prefs, "pending");
+        if direct {
+            prefs.open(Target::Settings("timer".into())).unwrap();
+            settle(&prefs);
+        } else {
+            click(&prefs, 70., 92.);
+        }
+        if abandon {
+            click(&prefs, 1004., 55.);
+            assert!(drive(&prefs, |_, w, cx| w.has_active_dialog(cx)));
+        }
+        rx.try_iter().for_each(drop);
+        action(&prefs, "notes");
+        action(&prefs, "done");
+        if abandon {
+            keypress(&prefs, "tab");
+            keypress(&prefs, "enter");
+        }
+        assert!(drive(&prefs, |p, _, _| p.draft().is_some()
+            && p.target.is_none()
+            && p.leaving.is_none()));
+        assert!(!rx.try_iter().any(|c| matches!(c, Command::Select(_))));
+        action(&prefs, "cancel");
+    }
+}
+
+fn reject_leave(prefs: &Preferences) {
+    assert!(drive(prefs, |p, _, _| p.leaving.is_some() && p.target.is_some()));
+    action(prefs, "reject");
+    assert!(drive(prefs, |p, _, _| p.detail.is_some()
+        && p.leaving.is_none()
+        && p.target.is_none()));
 }
 
 #[test]
@@ -1462,17 +1820,42 @@ fn slow_plugin() {
         .unwrap();
     settle(&prefs);
     shot(&prefs, "waiting");
-    assert!(drive(&prefs, |p, _, _| p.leaving.is_some() && p.target.is_some()));
-    action(&prefs, "reject");
-    assert!(drive(&prefs, |p, _, _| p.detail.is_some()
-        && p.leaving.is_none()
-        && p.target.is_none()));
+    reject_leave(&prefs);
     thread::sleep(Duration::from_millis(350));
     shot(&prefs, "action-rejected");
+    // 即使重绘已撤下拒绝提示，也不能再执行旧的直达或普通返回。
+    for direct in [true, false] {
+        action(&prefs, "pending");
+        if direct {
+            prefs.open(Target::Settings("timer".into())).unwrap();
+            settle(&prefs);
+        } else {
+            keypress(&prefs, "escape");
+        }
+        click(&prefs, 1004., 55.);
+        assert!(drive(&prefs, |_, w, cx| w.has_active_dialog(cx)));
+        action(&prefs, "reject");
+        action(&prefs, "redraw");
+        keypress(&prefs, "tab");
+        keypress(&prefs, "enter");
+        assert!(drive(&prefs, |p, w, cx| !w.has_active_dialog(cx)
+            && p.detail.as_ref().is_some_and(|d| &*d.id == "clock")));
+    }
     action(&prefs, "delete");
     shot(&prefs, "undo");
-    click(&prefs, 717., 697.);
+    // 只模拟复制完成，不触碰系统剪贴板。合并提示中的撤销可用，撤销后仍可关闭复制提示。
+    drive(&prefs, |p, w, cx| {
+        w.resize(layout::MIN);
+        p.completed("已复制 QQ 群号".into(), cx);
+    });
+    shot(&prefs, "undo-copy-compact");
+    click(&prefs, 498., 439.);
     assert!(rx.try_iter().any(|c| matches!(c, Command::Undo(7))));
+    let height = || drive(&prefs, |p, _, _| p.scroll.bounds().size.height);
+    let with_notice = height();
+    click(&prefs, 432., 439.);
+    assert!(height() > with_notice);
+    drive(&prefs, |_, w, _| w.resize(layout::DEFAULT));
     action(&prefs, "pending");
     assert!(!drive(&prefs, |p, w, cx| p.should_close(w, cx)));
     settle(&prefs);
@@ -1699,6 +2082,20 @@ fn shortcut_external_change_invalidates_menu_and_recording() {
     retry();
     assert!(drive(&prefs, |p, _, _| p.error.is_none()
         && p.snapshot.environment.shortcuts[0].binding.is_none()));
+
+    // 活动撤下后，插件最后一条快捷命令和录制控件一同消失。
+    prefs.open(Target::Settings("clock".into())).unwrap();
+    drive(&prefs, |_, w, _| w.resize(layout::MIN));
+    settle(&prefs);
+    click(&prefs, 255., 106.);
+    click(&prefs, 566., 210.);
+    assert!(drive(&prefs, |p, _, _| p.shortcuts.capture.is_some()));
+    action(&prefs, "unpublish");
+    assert!(drive(&prefs, |p, w, cx| p.shortcuts.capture.is_none()
+        && p.detail.as_ref().unwrap().tab == PluginTab::Diagnostics
+        && w.focused(cx).is_some_and(|f| f.is_rendered(w))));
+    keypress(&prefs, "escape");
+    assert!(drive(&prefs, |p, _, _| p.detail.is_none()));
     prefs.shutdown().unwrap();
 }
 
@@ -1763,12 +2160,32 @@ fn shortcut_commands() {
     }
     prefs.open(Target::Settings("music".into())).unwrap();
     settle(&prefs);
-    drive(&prefs, |p, _, cx| {
-        p.scroll.set_offset(point(px(0.), px(-10000.)));
-        cx.notify();
-    });
+    click(&prefs, 255., 106.);
     shot(&prefs, "shortcut-detail");
-    click(&prefs, 594., 261.);
+    let record = || {
+        click(&prefs, 566., 210.);
+        assert!(drive(&prefs, |p, _, _| p.shortcuts.capture.is_some()));
+    };
+    // 外部切换分段不会先点击其他控件，也要立即退出录制。
+    record();
+    prefs.open(Target::Diagnostic("music".into())).unwrap();
+    settle(&prefs);
+    assert!(drive(&prefs, |p, w, cx| p.shortcuts.capture.is_none()
+        && p.detail.as_ref().unwrap().tab == PluginTab::Diagnostics
+        && w.focused(cx).is_some_and(|f| f.is_rendered(w))));
+    keypress(&prefs, "tab");
+    assert!(drive(&prefs, |p, w, cx| w
+        .focused(cx)
+        .is_some_and(|f| f != p.focus && f.is_rendered(w))));
+    // 手动切换分段时保留点击得到的焦点，方向键和 Tab 可继续操作。
+    click(&prefs, 255., 106.);
+    record();
+    click(&prefs, 375., 106.);
+    keypress(&prefs, "left");
+    assert!(drive(&prefs, |p, _, _| p.detail.as_ref().unwrap().tab
+        == PluginTab::Shortcuts));
+    keypress(&prefs, "tab");
+    keypress(&prefs, "enter");
     assert_eq!(
         drive(&prefs, |p, _, _| p.page),
         super::panel::Page::Shortcuts
@@ -1834,14 +2251,18 @@ fn environment() {
         next(),
         Ok(Command::Monitor(island_core::MonitorPolicy::Cursor))
     ));
-    drive(&prefs, |p, _, cx| {
-        Arc::make_mut(&mut p.snapshot).environment.dock_position = Custom {
-            edge: island_core::DockEdge::Right,
-            offset: 3500,
-        };
-        cx.notify();
-    });
-    shot(&prefs, "environment-custom");
+    let edge = island_core::DockEdge::Right;
+    for (pos, name) in [
+        (Custom { edge, offset: 3500 }, "environment-custom"),
+        (TaskbarRight, "environment-taskbar"),
+        (Free { x: 3500, y: 6200 }, "environment-free"),
+    ] {
+        drive(&prefs, move |p, _, cx| {
+            Arc::make_mut(&mut p.snapshot).environment.dock_position = pos;
+            cx.notify();
+        });
+        shot(&prefs, name);
+    }
     click(&prefs, 388., 391.);
     let position = || match next() {
         Ok(Command::DockPosition(pos)) => pos,
@@ -2028,15 +2449,15 @@ fn environment() {
     assert!(drive(&prefs, |p, _, _| p.installing()
         && p.page == Page::About
         && p.detail.is_none()));
-    let path = PathBuf::from(r"C:\测试 目录\升级期间.island");
-    prefs.open(Target::Import(path.clone())).unwrap();
+    let paths = vec![PathBuf::from(r"C:\测试 目录\升级期间.island")];
+    prefs.open(Target::Import(paths.clone())).unwrap();
     settle(&prefs);
     assert!(rx.try_recv().is_err());
     drive(&prefs, |p, w, cx| {
         Arc::make_mut(&mut p.snapshot).environment.update = AppUpdate::Failed("已取消".into());
         p.refresh(None, w, cx);
     });
-    assert!(matches!(next(), Ok(Command::Store(Action::Import(p))) if p == path));
+    assert!(matches!(next(), Ok(Command::Store(Action::Import(p))) if p == paths));
     prefs.shutdown().unwrap();
 }
 

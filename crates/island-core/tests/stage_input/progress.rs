@@ -50,6 +50,87 @@ pub(super) fn scrolling(vertical: bool, ms: u16) -> View {
 }
 
 #[test]
+fn inherited_accent_controls_gradient_and_spinner_visibility_without_stale_wakeups() {
+    use island_core::{
+        theme::{
+            Theme,
+            palette::{Pair, Palette, Role, Scheme},
+        },
+        view::{CanvasBrush, CanvasGradient, GradientKind},
+    };
+    let mut chart = scrolling(false, 1000);
+    let ViewKind::Canvas(c) = &mut chart.kind else {
+        unreachable!()
+    };
+    c.ops = [CanvasOp::Rect {
+        rect: Rect::new(0., 0., 16., 16.),
+        corner: 0.,
+        color: CanvasBrush::Gradient(
+            CanvasGradient {
+                kind: GradientKind::Linear {
+                    from: (0., 0.),
+                    to: (16., 16.),
+                },
+                stops: Box::new([(0., Color::rgba(0)), (1., Color::semantic(Role::Accent))]),
+            }
+            .into(),
+        ),
+    }]
+    .into();
+    let mut h = Host::new(false);
+    let mut a = snapshot("tint", 1);
+    let visible = Color::rgb(0x3399ff);
+    let clear = Color::rgba(0);
+    for (accent, tint, foreground) in [
+        (visible, Some(clear), clear),
+        (visible, None, visible),
+        (clear, None, clear),
+        (clear, Some(visible), visible),
+    ] {
+        let mut row = View::hstack(2., vec![chart.clone(), View::spinner(Some(16.), None)]);
+        row.common.tint = tint;
+        a.accent = Some(accent);
+        a.views.compact_leading = Some(row);
+        h.upsert(a.clone());
+        h.ticks(180);
+        let mut layers = 0;
+        h.stage.draw_commands(|cmd| {
+            layers += 1;
+            assert_eq!(cmd.accent, foreground);
+            if matches!(cmd.paint, Paint::Canvas(_)) {
+                assert_eq!(cmd.phase > 0., foreground == visible);
+            }
+        });
+        assert_eq!(layers, 2);
+        assert_eq!(h.ticks(30), if foreground == visible { 30 } else { 0 });
+        assert_eq!(h.stage.next_deadline(), None);
+    }
+    // 与绘制端一样，按 series 识别旧版内置色；只换色板也要让可见性缓存失效。
+    a.views.compact_leading = Some(View::spinner(None, Some(Color::ACCENT_DEFAULT)));
+    h.upsert(a);
+    for (fill, frames) in [(clear, 0), (visible, 30)] {
+        let scheme = Scheme {
+            accent: Some(Pair {
+                fill,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let palette = Palette {
+            dark: Some(scheme),
+            ..Default::default()
+        };
+        let theme = Theme {
+            palette: Some(palette.into()),
+            ..Default::default()
+        };
+        h.input(Input::Theme(Some(theme.into())));
+        h.ticks(180);
+        assert_eq!(h.ticks(30), frames);
+    }
+}
+
+#[test]
 fn clipped_canvas_ink_only_drives_frames_inside_the_tile_and_clip() {
     let mut h = Host::new(false);
     let mut a = snapshot("chart", 1);
@@ -231,6 +312,21 @@ fn a_covered_canvas_pauses_even_with_another_cycle_in_the_same_blob() {
     h.ticks(180);
     assert_eq!(h.ticks(144), 0);
 
+    // 局部圆底足以盖住中间的画布；图层半透明或画布延伸到圆角外时仍要滚动。
+    for (side, opacity, frames) in [(8., 1., 0), (8., 0.8, 144), (16., 1., 144)] {
+        let mut badge = View::hstack(0., vec![View::symbol("Clock")])
+            .frame(Some(22.), Some(22.))
+            .opacity(opacity);
+        badge.common.surface = island_core::theme::palette::SurfaceId::Neutral;
+        let tile = scrolling(false, 1200).frame(Some(side), Some(side));
+        a.views.compact_leading = Some(View::zstack(Align::Center, vec![tile, badge]));
+        h.upsert(a.clone());
+        h.ticks(180);
+        assert_eq!(h.ticks(144), frames);
+    }
+    a.views.compact_leading = Some(View::symbol("Clock"));
+    h.upsert(a.clone());
+    h.ticks(180);
     h.click(h.center(Anchor::Dock));
     let mut ink = scrolling(true, 800);
     for (width, frames) in [(22., 0), (f32::MIN_POSITIVE, 144)] {
@@ -246,7 +342,14 @@ fn a_covered_canvas_pauses_even_with_another_cycle_in_the_same_blob() {
         assert_eq!(h.ticks(144), frames);
     }
     // 同一轮廓上只有纹理与图层都完全不透明时，下一层才不会透出。
-    for (alpha, opacity, frames) in [(255u8, 1., 0), (255, 0.9, 144), (240, 1., 144)] {
+    for (alpha, opacity, template, frames) in [
+        (255u8, 1., None, 0),
+        (255, 0.9, None, 144),
+        (240, 1., None, 144),
+        (255, 1., Some(Color::TEXT_PRIMARY), 0),
+        (255, 1., Some(Color::rgba(0)), 144),
+        (240, 1., Some(Color::TEXT_PRIMARY), 144),
+    ] {
         let pixels = island_core::view::DecodedImage {
             natural: (1, 1),
             width: 1,
@@ -255,7 +358,8 @@ fn a_covered_canvas_pauses_even_with_another_cycle_in_the_same_blob() {
             opaque: alpha == 255,
             bgra: Box::new([0, 0, 0, alpha]),
         };
-        let image = View::image(pixels.into(), None, None).opacity(opacity);
+        let mut image = View::image(pixels.into(), None, None).opacity(opacity);
+        image.common.template = template;
         a.views.expanded.background = Some(View::zstack(Align::Center, vec![ink.clone(), image]));
         h.upsert(a.clone());
         h.ticks(180);

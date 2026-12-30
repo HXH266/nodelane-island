@@ -100,7 +100,7 @@ impl Backend for Unavailable {
     }
 }
 
-fn open_location(open: Open, dev_root: Option<&std::path::Path>) -> Result<()> {
+fn open_location(open: Open, runtime: Option<&Runtime>) -> Result<()> {
     match open {
         Open::Config => tray::edit_config()?,
         Open::Logs | Open::State => {
@@ -114,7 +114,14 @@ fn open_location(open: Open, dev_root: Option<&std::path::Path>) -> Result<()> {
             std::fs::create_dir_all(&path)?;
             open_path(&path)?;
         }
+        Open::PluginDirectory(id) => {
+            let spec = runtime
+                .and_then(|r| r.routes.plugin_spec(&id))
+                .context("找不到插件")?;
+            open_path(spec.source.parent().context("找不到插件目录")?)?;
+        }
         Open::Source(path) => {
+            let dev_root = runtime.and_then(|r| r.dev_root.as_deref());
             ensure!(
                 dev_root.is_some_and(|root| path.starts_with(root))
                     && path
@@ -202,7 +209,9 @@ impl Window {
                 runtime.store.drained()?,
             )?,
             Command::Resume => self.controls.set_paused(false)?,
+            Command::PumpStats(enabled) => runtime.routes.set_pump_stats(enabled),
             Command::Reload(id) => runtime.supervisor.reload_plugin(id),
+            Command::OpenActivity(id) => self.controls.ui.send(Input::OpenActivity(id, false))?,
             Command::Retry(id) => ensure!(
                 runtime.supervisor.clear_safe_mode_and_reload(&id),
                 "插件已不在 Safe Mode 隔离中"
@@ -320,7 +329,7 @@ impl Window {
                 next,
                 replace,
             } => runtime.hotkey(&self.controls.ui, target, next, replace)?,
-            Command::Open(open) => open_location(open, runtime.dev_root.as_deref())?,
+            Command::Open(open) => open_location(open, Some(runtime))?,
             Command::Accessibility => bail!("此操作需要偏好窗口"),
         }
         Ok(())

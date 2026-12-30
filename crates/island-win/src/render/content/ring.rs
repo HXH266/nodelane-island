@@ -109,8 +109,8 @@ impl Painter {
                 }
             };
             for (t, tint, surface) in [
-                (1., Color::SURFACE_SUBTLE, &style.background),
-                (value, p.color.unwrap_or(c.accent), &style.fill),
+                (1., None, &style.background),
+                (value, Some(p.color.unwrap_or(c.accent)), &style.fill),
             ] {
                 // 零值不留圆点，满环走无接缝的整圆。
                 if t <= 0. || (radius <= 0. && t < 1.) {
@@ -144,10 +144,18 @@ impl Painter {
                     (&pattern, if layer { c.opacity } else { 1. })
                 } else {
                     let tint = match surface {
-                        Some(Surface::Color(color)) => *color,
-                        _ => tint,
+                        Some(Surface::Color(color)) => self.layouts.control(*color),
+                        _ => match tint {
+                            // 弧线与直条共用数据配色，显式指定的用途由 resolve 优先采用。
+                            Some(fill) => self.layouts.tint(fill, Usage::Series),
+                            None => wash(
+                                self.layouts.theme().as_deref(),
+                                c.accent.surface,
+                                Color::SURFACE_SUBTLE,
+                            ),
+                        },
                     };
-                    let mut ink = color(self.layouts.tint(tint), c.opacity);
+                    let mut ink = color(tint, c.opacity);
                     let opacity = if round && !full {
                         std::mem::replace(&mut ink.a, 1.)
                     } else {
@@ -251,10 +259,10 @@ impl Painter {
                     dc.PushAxisAlignedClip(&bounds, D2D1_ANTIALIAS_MODE_ALIASED);
                 }
                 if head {
-                    mask(start + 90., &self.ring_layers[0]);
+                    mask(start + 90., &self.mask_layers[0]);
                 }
                 if tail {
-                    mask(end - 90., &self.ring_layers[1]);
+                    mask(end - 90., &self.mask_layers[1]);
                 }
                 draw();
                 if tail {

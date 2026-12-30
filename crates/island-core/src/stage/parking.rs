@@ -110,8 +110,12 @@ impl<M: TextMeasurer> Stage<M> {
         })
     }
 
+    fn on_top_bar(&self, position: DockPosition, v: Viewport) -> bool {
+        position.placement().edge == Some(DockEdge::Top) && self.has_top_bar(v)
+    }
+
     pub(super) fn dock_top(&self, v: Viewport) -> f32 {
-        if self.dock_position.edge() == DockEdge::Top && self.has_top_bar(v) {
+        if self.on_top_bar(self.dock_position, v) {
             v.monitor.y
         } else {
             v.work.y
@@ -119,26 +123,17 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub fn top_bar_slot(&self) -> Option<Rect> {
-        if self.dock_position.edge() != DockEdge::Top {
-            return None;
-        }
         let v = self.anchor_viewport(Anchor::Dock);
-        (self.has_top_bar(v) && v.work.y > v.monitor.y).then(|| {
-            Rect::new(
-                v.monitor.x,
-                v.monitor.y,
-                v.monitor.width,
-                v.work.y - v.monitor.y,
-            )
-        })
+        let height = v.work.y - self.dock_top(v);
+        (height > 0.).then(|| Rect::new(v.monitor.x, v.monitor.y, v.monitor.width, height))
     }
 
     pub fn set_top_bars(&mut self, bars: Vec<Rect>) {
         if self.top_bars == bars {
             return;
         }
-        let was_active = self.dock_position.edge() == DockEdge::Top
-            && self.has_top_bar(self.anchor_viewport(Anchor::Dock));
+        let v = self.anchor_viewport(Anchor::Dock);
+        let pinned = self.on_top_bar(self.dock_position, v);
         self.top_bars = bars;
         let reset = self.reset_positions();
         if self.dock_drag.is_some()
@@ -146,9 +141,7 @@ impl<M: TextMeasurer> Stage<M> {
         {
             self.move_dock(p);
         }
-        let active = self.dock_position.edge() == DockEdge::Top
-            && self.has_top_bar(self.anchor_viewport(Anchor::Dock));
-        if active != was_active || reset {
+        if self.on_top_bar(self.dock_position, v) != pinned || reset {
             self.sync_parking();
             self.snap_to_viewport(Some(Anchor::Dock));
         }
@@ -161,18 +154,31 @@ impl<M: TextMeasurer> Stage<M> {
         size: Size,
     ) -> Rect {
         let mut rect = position.rect(viewport, size);
-        if position.edge() == DockEdge::Top && self.has_top_bar(viewport) {
+        if self.on_top_bar(position, viewport) {
             rect.y = viewport.monitor.y;
         }
         rect
     }
 
     pub(super) fn dock_rect(&self, size: Size) -> Rect {
-        let viewport = self.anchor_viewport(Anchor::Dock);
-        let Some(slot) = self.taskbar_slot().filter(|r| size.width <= r.width) else {
-            return self.dock_position_rect(self.dock_position, viewport, size);
-        };
-        self.dock_position.in_slot(slot, size)
+        let v = self.anchor_viewport(Anchor::Dock);
+        let mut position = self.dock_position;
+        if let Some(slot) = self.taskbar_slot().filter(|r| size.width <= r.width) {
+            return position.in_slot(slot, size);
+        }
+        if let Some(d) = &self.dock_drag
+            && !position.taskbar()
+        {
+            let p = self.cursor.unwrap_or(v.work.midpoint());
+            let edge = position.placement().edge;
+            let center = p.dragged_center(d.grab, size);
+            // 偏心抓取时允许预览中心暂时越界，松手后再按工作区停放。
+            if edge.is_none() {
+                return Rect::around(center, size);
+            }
+            position = v.dock_position(center, edge);
+        }
+        self.dock_position_rect(position, v, size)
     }
 
     // Idle 和隐藏时仍按同一侧对齐保底吸附区。放大的 Idle 也要避让邻组。
@@ -181,7 +187,7 @@ impl<M: TextMeasurer> Stage<M> {
         let size = c.minimum();
         let width = size.width.max(c.idle_width);
         let height = size.height.max(c.idle_height);
-        let size = if self.dock_position.edge().vertical() {
+        let size = if self.vertical(Anchor::Dock) {
             Size::new(height, width)
         } else {
             Size::new(width, height)
@@ -204,7 +210,7 @@ impl<M: TextMeasurer> Stage<M> {
     // 方向属于每条胶囊；同一屏可以同时存在横排 Dock 和竖排脱离 Blob。
     pub(super) fn edge(&self, anchor: Anchor) -> Option<DockEdge> {
         match anchor {
-            Anchor::Dock => Some(self.dock_position.edge()),
+            Anchor::Dock => self.dock_position.placement().edge,
             Anchor::More(..) => None,
             Anchor::Detached(id) => match &self.drag {
                 Some(d) if d.id == id => d.edge,

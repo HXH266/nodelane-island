@@ -11,6 +11,7 @@ use std::{
         Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    time::Instant,
 };
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
@@ -120,20 +121,21 @@ pub fn install(
         save(root, &index)
     })()
     .inspect_err(|_| {
-        discard(&destination);
+        discard(&destination, None);
     })?;
     Ok(true)
 }
 
-pub fn uninstall(root: &Path, id: &str) -> io::Result<bool> {
+/// 返回本次实际退役的发行包，卸载清理使用同一把写锁下读到的签名身份。
+pub fn uninstall(root: &Path, id: &str) -> io::Result<Option<Release>> {
     check_id(id)?;
     let _writer = WRITER.lock().expect("managed package writer");
     let mut index = read(root)?;
-    if !index.records.get_mut(id).is_some_and(Record::retire) {
-        return Ok(false);
-    }
+    let Some(release) = index.records.get_mut(id).and_then(Record::retire) else {
+        return Ok(None);
+    };
     save(root, &index)?;
-    Ok(true)
+    Ok(Some(release))
 }
 
 fn invalid() -> io::Error {
@@ -243,12 +245,10 @@ fn save(root: &Path, index: &Index) -> io::Result<()> {
 }
 
 impl Record {
-    fn retire(&mut self) -> bool {
-        let Some(old) = self.current.take() else {
-            return false;
-        };
-        self.retired.push((self.revision, old.version));
-        true
+    fn retire(&mut self) -> Option<Release> {
+        let old = self.current.take()?;
+        self.retired.push((self.revision, old.version.clone()));
+        Some(old)
     }
 
     pub(crate) fn current_entry(&self, root: &Path) -> Option<(&Release, PathBuf)> {
@@ -268,8 +268,17 @@ pub(crate) fn is_current(root: &Path, spec: &crate::PluginSpec) -> io::Result<bo
         .is_some_and(|(_, path)| path == spec.source))
 }
 
-fn discard(path: &Path) -> bool {
-    if let Err(error) = plain(path).and_then(|()| fs::remove_dir_all(path))
+fn discard(path: &Path, retirement: Option<(&Path, Instant)>) -> bool {
+    let remove = || plain(path).and_then(|()| fs::remove_dir_all(path));
+    let result = match retirement {
+        // 重试前重新检查父目录，不能沿已改指的链接删除旧版本。
+        Some((dir, deadline)) => crate::fs_retry::until(deadline, || {
+            plain(dir)?;
+            remove()
+        }),
+        None => remove(),
+    };
+    if let Err(error) = result
         && error.kind() != io::ErrorKind::NotFound
     {
         tracing::warn!(path = %path.display(), %error, "清理受管插件版本失败");
@@ -283,6 +292,8 @@ pub(crate) fn cleanup(root: &Path, live: &[crate::PluginSpec]) -> io::Result<()>
     let _writer = WRITER.lock().expect("managed package writer");
     let mut index = read(root)?;
     let mut changed = false;
+    // 扫描器可能短暂占用已卸载的文件。整轮共用一次重试预算，超时保留记录供下次清理。
+    let deadline = Instant::now() + crate::fs_retry::WINDOW;
     for record in index.records.values_mut() {
         let dir = folder(root, &record.id);
         let count = record.retired.len();
@@ -292,7 +303,8 @@ pub(crate) fn cleanup(root: &Path, live: &[crate::PluginSpec]) -> io::Result<()>
         }
         record.retired.retain(|(revision, version)| {
             let path = dir.join(format!("v{version}-{revision}"));
-            live.iter().any(|p| p.source.starts_with(&path)) || !discard(&path)
+            live.iter().any(|p| p.source.starts_with(&path))
+                || !discard(&path, Some((&dir, deadline)))
         });
         changed |= count != record.retired.len();
     }

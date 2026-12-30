@@ -40,6 +40,56 @@ fn body(h: &Host) -> (Rect, f32, Arc<[usize]>) {
 }
 
 #[test]
+fn editor_uses_the_same_accent_and_theme_foreground_before_and_during_editing() {
+    use island_core::{
+        theme::{
+            Theme,
+            palette::{Palette, Role, Scheme, Usage},
+        },
+        view::{Color, EditorOptions},
+    };
+    let mut h = Host::new(true);
+    let mut a = article("title", "标题");
+    let accent = Color::rgb(0xd05030);
+    a.accent = Some(accent);
+    a.views.expanded.bottom.as_mut().unwrap().kind = ViewKind::TextEditor {
+        content: "标题".into(),
+        placeholder: "".into(),
+        options: Arc::new(EditorOptions {
+            color: Color::semantic(Role::Accent),
+            ..Default::default()
+        }),
+        generation: 1,
+    };
+    h.upsert(a);
+    h.input(Input::OpenActivity(id("reader"), false));
+    h.ticks(180);
+    h.click(body(&h).0.midpoint());
+    let check = |h: &Host, expected| {
+        let Paint::ScrollText(run) = h.stage.editor_view().unwrap().0.paint else {
+            unreachable!()
+        };
+        let theme = h.stage.theme().map(Arc::as_ref);
+        assert_eq!(run.color.unwrap().resolve(theme, Usage::Text), expected);
+        assert_eq!(run.editor.as_ref().unwrap().1.color, expected);
+    };
+    check(&h, accent);
+    let mut theme = Theme {
+        palette: Some(Arc::new(Palette {
+            dark: Some(Scheme::default()),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    // 主题控件自带的深色不能被当作业务文字再次校正。
+    let exact = Color::rgb(0x121212);
+    Arc::make_mut(&mut theme.controls).editor.foreground = Some(exact);
+    h.input(Input::Theme(Some(Arc::new(theme))));
+    h.ticks(180);
+    check(&h, exact);
+}
+
+#[test]
 fn editor_requires_activation_and_only_holds_its_own_document() {
     let note = |key: &str, text: &str| {
         let mut a = article(key, text);

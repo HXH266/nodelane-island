@@ -1,7 +1,7 @@
 use super::{NotificationMenuItem, Requests, shell};
 use crate::{
     Error,
-    native::{Display, Window},
+    native::{Display, Window, appearance},
 };
 use std::{cell::Cell, num::NonZeroU16};
 use windows::{
@@ -14,9 +14,7 @@ use windows::{
             },
             Gdi::*,
         },
-        System::Registry::*,
         UI::{
-            Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
             Input::KeyboardAndMouse::*,
             Shell::{DefSubclassProc, SetWindowSubclass},
             WindowsAndMessaging::*,
@@ -39,40 +37,12 @@ const MARGIN: i32 = 8;
 const ANCHOR_GAP: i32 = 4;
 
 pub(super) fn high_contrast() -> bool {
-    let mut hc = HIGHCONTRASTW {
-        cbSize: size_of::<HIGHCONTRASTW>() as _,
-        ..Default::default()
-    };
-    // SAFETY: 结构大小与输出缓冲区一致，查询失败则沿用系统菜单。
-    unsafe {
-        SystemParametersInfoW(
-            SPI_GETHIGHCONTRAST,
-            hc.cbSize,
-            Some((&raw mut hc).cast()),
-            Default::default(),
-        )
-        .is_err()
-            || hc.dwFlags.contains(HCF_HIGHCONTRASTON)
-    }
+    // 查询失败则沿用系统菜单。
+    appearance::high_contrast().unwrap_or(true)
 }
 
 fn dark() -> bool {
-    let mut light = 1u32;
-    let mut size = 4;
-    // SAFETY: 只读取当前用户的 DWORD，长度与目标变量一致。
-    unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
-            w!("AppsUseLightTheme"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some((&raw mut light).cast()),
-            Some(&mut size),
-        )
-        .is_ok()
-            && light == 0
-    }
+    appearance::personalize(w!("AppsUseLightTheme")) == Some(0)
 }
 
 struct State {

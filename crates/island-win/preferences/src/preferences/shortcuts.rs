@@ -41,7 +41,7 @@ fn binding(
 pub(super) struct Shortcuts {
     search: Entity<InputState>,
     filter: usize,
-    focus: FocusHandle,
+    pub(super) focus: FocusHandle,
     // 录制结束后同一行按钮接回焦点，None 对应按键反查按钮。
     target: Option<ShortcutSelection>,
     pub(super) capture: Option<Recording>,
@@ -304,11 +304,15 @@ impl Panel {
         )
     }
 
-    fn shortcut_rows(&self, items: &[&Shortcut], cx: &Context<Self>) -> Div {
+    fn shortcut_rows<'a>(
+        &self,
+        items: impl Iterator<Item = &'a Shortcut>,
+        cx: &Context<Self>,
+    ) -> Div {
         let locked = self.shortcuts_locked();
         let c = self.colors;
         let mut list = group(c);
-        for (index, &s) in items.iter().enumerate() {
+        for (index, s) in items.enumerate() {
             let mut actions = Vec::new();
             if !s.removed {
                 actions.push(("更改快捷键", Edit::Record));
@@ -376,17 +380,11 @@ impl Panel {
         list
     }
 
-    pub fn plugin_shortcuts(&self, plugin: &Plugin, cx: &Context<Self>) -> Option<Div> {
-        let items: Vec<_> = self
-            .snapshot
-            .environment
-            .shortcuts
-            .iter()
-            .filter(|s| s.plugin.as_ref() == Some(&plugin.id))
-            .collect();
-        if items.is_empty() {
-            return None;
-        }
+    pub fn plugin_shortcuts<'a>(
+        &self,
+        items: impl Iterator<Item = &'a Shortcut>,
+        cx: &Context<Self>,
+    ) -> Div {
         let manage = button("all-shortcuts", "管理所有快捷键")
             .ghost()
             .on_click(cx.listener(|p, _, w, cx| {
@@ -396,20 +394,18 @@ impl Panel {
                     .update(cx, |s, cx| s.set_value("", w, cx));
                 p.navigate(Page::Shortcuts, w, cx);
             }));
-        Some(
-            column()
-                .child(
-                    row()
-                        .justify_between()
-                        .child(heading("快捷键"))
-                        .child(manage),
-                )
-                .when_some(
-                    self.snapshot.environment.hotkey_error.as_ref(),
-                    |d, error| d.child(info_bar(self.colors, Severity::Warning, error.clone())),
-                )
-                .child(self.shortcut_rows(&items, cx)),
-        )
+        column()
+            .child(
+                row()
+                    .justify_between()
+                    .child(heading("快捷键"))
+                    .child(manage),
+            )
+            .when_some(
+                self.snapshot.environment.hotkey_error.as_ref(),
+                |d, error| d.child(info_bar(self.colors, Severity::Warning, error.clone())),
+            )
+            .child(self.shortcut_rows(items, cx))
     }
 
     pub fn shortcuts_page(&self, cx: &Context<Self>) -> Div {
@@ -474,7 +470,11 @@ impl Panel {
                 })
                 .child(heading(name.to_owned()))
                 .child(caption(c, format!("{assigned} / {}", items.len())));
-            groups = groups.child(column().child(header).child(self.shortcut_rows(&rows, cx)));
+            groups = groups.child(
+                column()
+                    .child(header)
+                    .child(self.shortcut_rows(rows.into_iter(), cx)),
+            );
         }
         let filter = selector(
             key("shortcut-filter"),

@@ -1,16 +1,143 @@
 use super::{
     Command, Panel,
+    market::{THEME, theme_tag},
+    store_image::StoreImages,
     ui::{self, *},
 };
-use gpui::{Div, ObjectFit, Role, SharedString, div, img, prelude::*};
-use gpui_component::{Disableable, live_region::LiveRegion};
+use gpui::{Div, Role, SharedString, Stateful, Window, div, prelude::*};
+use gpui_component::{Disableable, button::ButtonVariants, live_region::LiveRegion};
 use island_core::prefs::store::{Action, Item, Status};
 
 fn present(value: &str) -> Option<&str> {
     (!value.trim().is_empty()).then_some(value)
 }
 
+fn import_list(
+    c: Colors,
+    images: &StoreImages,
+    items: &[Item],
+    installing: bool,
+    w: &Window,
+) -> (Stateful<Div>, Vec<String>, String) {
+    let mut files = group(c)
+        .id("imports")
+        .role(Role::List)
+        .aria_label("本地插件包");
+    let mut tickets = Vec::new();
+    let mut errors = 0;
+    for (index, item) in items.iter().enumerate() {
+        // 失败后仍有票据的可用项允许重试；不能按 ID 从在线列表补票。
+        let ready =
+            matches!(item.status, Status::Install | Status::Update) && !item.ticket.is_empty();
+        if ready {
+            tickets.push(item.ticket.clone());
+        }
+        let pending = ready && installing;
+        let error = item.error.as_deref().filter(|_| !pending);
+        errors += usize::from(error.is_some());
+        let (status, ink) = match item.status {
+            _ if pending || item.status == Status::Busy => ("正在安装…", c.secondary),
+            _ if ready && error.is_some() => ("安装失败", c.danger),
+            Status::Install if ready => ("待安装", c.accent),
+            Status::Update if ready => ("待更新", c.accent),
+            Status::Installed => ("已安装", c.positive),
+            Status::Conflict => ("有冲突", c.danger),
+            _ => ("无法安装", c.danger),
+        };
+        let id = present(&item.id);
+        let source = (item.name != item.source).then_some(item.source.as_str());
+        let author_name = item.author.as_deref().and_then(present);
+        let old = item
+            .installed
+            .as_deref()
+            .filter(|_| item.status == Status::Update);
+        let title = row()
+            .items_start()
+            .child(heading(item.name.clone()).flex_1())
+            .child(div().flex_shrink_0().text_color(ink).child(status));
+        let metadata = id.map(|id| {
+            row()
+                .flex_wrap()
+                .children(author_name.map(|name| author(c, name)))
+                .child(caption(c, id.to_owned()))
+                .child(version(c, old, &item.version).map(typography::caption))
+        });
+        let info = column()
+            .flex_1()
+            .gap(space::XXS)
+            .child(title)
+            .children(metadata)
+            .children(source.map(|name| caption(c, name.to_owned())))
+            .children(error.map(|reason| div().text_color(c.danger).child(reason.to_owned())));
+        let file = row()
+            .items_start()
+            .px(space::CARD_X)
+            .py(space::CARD_Y)
+            .gap(space::MD)
+            .child(images.icon(c, item, tile::ICON_COMPACT))
+            .child(info)
+            .id(("import", index))
+            .role(Role::ListItem)
+            .when(w.is_a11y_active(), |r| {
+                let mut label = item.name.clone();
+                let new = present(&item.version);
+                let fields = [id, old, new, author_name, source, Some(status), error];
+                for text in fields.into_iter().flatten() {
+                    label.push('，');
+                    label.push_str(text);
+                }
+                r.aria_label(label)
+            });
+        files = files
+            .when(index > 0, |d| d.child(setting_divider(c)))
+            .child(file);
+    }
+    let total = items.len();
+    let summary = if installing {
+        format!("正在安装 {} 个插件…", tickets.len())
+    } else if errors != 0 {
+        format!("共 {total} 个插件包，{errors} 个出错")
+    } else {
+        format!("共 {total} 个插件包")
+    };
+    (files, tickets, summary)
+}
+
 impl Panel {
+    pub(super) fn import_drawer(&self, w: &Window, cx: &Context<Self>) -> ui::Drawer {
+        let c = self.colors;
+        let catalog = &self.snapshot.store;
+        let installing = matches!(self.store_request, Some((_, Action::InstallLocal(_))));
+        let (files, tickets, summary) =
+            import_list(c, &self.store_images, &catalog.imports, installing, w);
+        let summary = LiveRegion::new("import-summary", summary)
+            .min_w_0()
+            .flex_1();
+        let count = tickets.len();
+        let close = if installing || count == 0 {
+            "关闭"
+        } else {
+            "取消"
+        };
+        let close = button("cancel-import", close)
+            .on_click(cx.listener(|p, _, w, cx| p.close_drawer(w, cx)));
+        let config_error = self.snapshot.config_error.as_ref();
+        let label = format!("安装全部可用项（{count}）");
+        let command = Command::Store(Action::InstallLocal(tickets));
+        let install = self
+            .action("install-local", label, command, cx)
+            .primary()
+            .disabled(count == 0 || self.store_busy() || config_error.is_some());
+        let error = config_error.or(catalog.error.as_ref());
+        ui::Drawer {
+            title: "导入插件包",
+            body: column()
+                .children(error.map(|reason| info_bar(c, Severity::Error, reason.clone())))
+                .child(files),
+            footer: Some(row().child(summary).child(close).child(install)),
+        }
+    }
+
     pub(super) fn store_drawer(&self, item: &Item, cx: &Context<Self>) -> ui::Drawer {
         let c = self.colors;
         let mut body = column()
@@ -178,8 +305,8 @@ impl Panel {
             .flex_1()
             .gap(space::XXS)
             .child(title)
-            .when_some(item.author.as_deref().and_then(present), |el, author| {
-                el.child(caption(c, author.to_owned()))
+            .when_some(item.author.as_deref().and_then(present), |el, name| {
+                el.child(author(c, name))
             });
         let identity = row()
             .gap(drawer::IDENTITY_GAP)
@@ -216,6 +343,9 @@ impl Panel {
                         .flex_wrap()
                         .gap(space::COMPACT)
                         .children(tags.map(|tag| {
+                            if tag == THEME {
+                                return theme_tag(c);
+                            }
                             caption(c, tag.to_owned())
                                 .max_w_full()
                                 .px(drawer::TAG_X)
@@ -264,24 +394,10 @@ impl Panel {
         let index = self.market.shot.min(count.checked_sub(1)?);
         let shot = &item.screenshots[index];
         let c = self.colors;
-        let stage = row()
-            .w_full()
-            .aspect_ratio(drawer::SCREENSHOT_RATIO)
-            .justify_center()
-            .rounded(radius::CARD)
-            .overflow_hidden()
-            .border(stroke::LINE)
-            .border_color(c.line)
-            .bg(c.stage);
         let stage = self
             .store_images
-            .display(&shot.image, None, |result| match result {
-                Some(Ok(im)) => {
-                    stage.child(img(im.clone()).size_full().object_fit(ObjectFit::Contain))
-                }
-                Some(Err(())) => stage.child(caption(c, "截图暂不可用")),
-                None => stage.child(caption(c, "正在加载截图…")),
-            })
+            .screenshot(c, Some(shot))
+            .aspect_ratio(drawer::SCREENSHOT_RATIO)
             .id("detail-shot")
             .role(Role::Image)
             .aria_label(present(&shot.alt).unwrap_or("插件截图").to_owned());
@@ -372,4 +488,40 @@ fn static_blocks_preserve_indentation_and_list_text() {
         assert_eq!(parts.next(), Some((mark, text.to_owned())));
     }
     assert!(parts.next().is_none());
+}
+
+#[gpui::test]
+fn import_preview_announces_status_and_errors(cx: &mut gpui::TestAppContext) {
+    struct Preview;
+    impl Render for Preview {
+        fn render(&mut self, w: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let files = [
+                (Status::Update, "update"),
+                (Status::Install, ""),
+                (Status::Busy, "busy"),
+                (Status::Conflict, "conflict"),
+            ]
+            .map(|(status, ticket)| Item {
+                name: "时钟".into(),
+                source: format!("{ticket}.island"),
+                error: (status == Status::Conflict).then(|| "同版本的包有差异".into()),
+                ticket: ticket.into(),
+                status,
+                ..Default::default()
+            });
+            let c = Colors::new(false, None);
+            let (list, tickets, _) = import_list(c, &StoreImages::default(), &files, false, w);
+            assert_eq!(tickets, ["update"]);
+            list
+        }
+    }
+    let (_, cx) = cx.add_window_view(|_, _| Preview);
+    cx.simulate_accessibility_activation();
+    cx.update(|w, cx| {
+        w.draw(cx).clear(cx);
+        let tree = w.debug_a11y_tree_json().unwrap();
+        assert!(tree.contains("本地插件包"));
+        assert!(tree.contains("时钟，update.island，待更新"));
+        assert!(tree.contains("时钟，conflict.island，有冲突，同版本的包有差异"));
+    });
 }

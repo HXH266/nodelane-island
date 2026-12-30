@@ -15,8 +15,34 @@ use windows::Win32::{
     System::{
         SystemServices::MAXIMUM_WAIT_OBJECTS,
         Threading::{GetCurrentProcess, INFINITE, SYNCHRONIZATION_SYNCHRONIZE},
+        WindowsProgramming::PUBLIC_OBJECT_TYPE_INFORMATION,
     },
 };
+use windows::{
+    Wdk::Foundation::{NtQueryObject, ObjectTypeInformation},
+    core::w,
+};
+
+fn is_process(handle: &OwnedHandle) -> bool {
+    // 副本仅有 SYNCHRONIZE 权限，不能用 GetProcessId。第二段空间容纳随结构返回的类型名。
+    let mut info = [PUBLIC_OBJECT_TYPE_INFORMATION::default(); 2];
+    // SAFETY: 订阅持有副本。查询成功后 TypeName 指向本地对齐缓冲区，Length 按字节计。
+    unsafe {
+        let status = NtQueryObject(
+            Some(HANDLE(handle.as_raw_handle())),
+            ObjectTypeInformation,
+            Some(info.as_mut_ptr().cast()),
+            size_of_val(&info) as u32,
+            None,
+        );
+        let name = info[0].TypeName;
+        let process = w!("Process");
+        let process = process.as_wide();
+        status.is_ok()
+            && usize::from(name.Length) == size_of_val(process)
+            && std::slice::from_raw_parts(name.Buffer.0, process.len()) == process
+    }
+}
 
 enum Source {
     Event(String),
@@ -28,6 +54,7 @@ enum Source {
     Wait {
         handle: OwnedHandle,
         once: bool,
+        process: bool,
     },
 }
 
@@ -187,6 +214,7 @@ impl Subscriptions {
                     subs.add(
                         lua,
                         Source::Wait {
+                            process: is_process(&owned),
                             handle: owned,
                             once,
                         },
@@ -280,24 +308,24 @@ impl Subscriptions {
         self.entries.borrow().get(&id).map(|(_, f)| f.clone())
     }
 
-    pub fn fire_wait(&self, id: u64) -> Option<Function> {
+    pub fn fire_wait(&self, id: u64) -> Option<(Function, bool)> {
         let mut entries = self.entries.borrow_mut();
-        match entries.get(&id)? {
-            // Release the slot before Lua can rearm the wait or raise an error.
-            (Source::Wait { once: true, .. }, _) => entries.remove(&id).map(|(_, f)| f),
-            (Source::Wait { once: false, .. }, f) => Some(f.clone()),
-            _ => None,
+        let (Source::Wait { process, once, .. }, f) = entries.get(&id)? else {
+            return None;
+        };
+        let result = (f.clone(), *process);
+        // 一次性等待和进程退出都在调用 Lua 前释放槽位，回调可立即重新注册。
+        if *once || *process {
+            entries.remove(&id);
         }
+        Some(result)
     }
 
-    pub fn due(&self, now: Instant) -> Vec<u64> {
-        self.entries
-            .borrow()
-            .iter()
-            .filter_map(|(&id, (s, _))| {
-                matches!(s, Source::Timer { at, .. } if *at <= now).then_some(id)
-            })
-            .collect()
+    pub fn due(&self, now: Instant, ids: &mut Vec<u64>) {
+        ids.clear();
+        ids.extend(self.entries.borrow().iter().filter_map(|(&id, (s, _))| {
+            matches!(s, Source::Timer { at, .. } if *at <= now).then_some(id)
+        }));
     }
 
     pub fn fire_timer(&self, id: u64) -> Option<Function> {
@@ -316,9 +344,15 @@ impl Subscriptions {
 
     /// Only borrowed by the owning thread between callbacks. No Lua runs while the
     /// kernel is waiting. The inbox retains its own handle for the entire generation.
-    pub fn wait_set(&self, inbox: HANDLE, last_wait: Option<u64>) -> (Vec<HANDLE>, Vec<u64>, u32) {
-        let mut handles = Vec::new();
-        let mut ids = Vec::new();
+    pub fn wait_set(
+        &self,
+        inbox: HANDLE,
+        last_wait: Option<u64>,
+        handles: &mut Vec<HANDLE>,
+        ids: &mut Vec<u64>,
+    ) -> u32 {
+        handles.clear();
+        ids.clear();
         let mut deadline: Option<Instant> = None;
         for (&id, (s, _)) in self.entries.borrow().iter() {
             match s {
@@ -341,9 +375,8 @@ impl Subscriptions {
         }
         // The pump services the inbox on every wake, including wakes for external handles.
         handles.push(inbox);
-        let timeout = deadline.map_or(INFINITE, |at| {
+        deadline.map_or(INFINITE, |at| {
             wait_ms(at.saturating_duration_since(Instant::now()))
-        });
-        (handles, ids, timeout)
+        })
     }
 }

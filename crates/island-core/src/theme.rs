@@ -16,6 +16,7 @@ pub struct BlobMotion {
 }
 
 mod layout;
+pub mod palette;
 pub use layout::{CapsuleMetrics, ExpandedMetrics, LayoutMetrics};
 
 #[derive(Clone, Debug, Default)]
@@ -32,6 +33,12 @@ pub struct Theme {
     pub animated: bool,
     pub pointer: bool,
     pub ignore_reduced_motion: bool,
+    pub appearance: palette::Appearance,
+    pub palette: Option<Arc<palette::Palette>>,
+    pub system_light: bool,
+    pub high_contrast: bool,
+    pub reduce_transparency: bool,
+    pub system_accent: Option<Color>,
     pub colors: Arc<HashMap<Color, Color>>,
     pub font: Option<Arc<str>>,
     pub font_scale: Option<f32>,
@@ -77,21 +84,16 @@ impl Theme {
         self.shape.is_some() || self.expanded_shape.is_some()
     }
 
-    // 每次 apply 编译出独立字节码；只有同次提交的参数更新复用这份 Arc。
+    // 环境变化也会复用字节码，但需要刷新内容缓存，不能走仅更新参数的路径。
     pub fn same_program(&self, other: &Self) -> bool {
         matches!((&self.shader, &other.shader), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
             && self.uniforms.len() == other.uniforms.len()
+            && self.appearance == other.appearance
+            && self.system_light == other.system_light
+            && self.high_contrast == other.high_contrast
+            && self.reduce_transparency == other.reduce_transparency
+            && self.system_accent == other.system_accent
     }
 }
 
 pub mod controls;
-
-impl Color {
-    // 续帧、遮挡和实际绘制都按原始 RGBA 查一次，再叠加动效透明度。
-    pub fn themed(self, theme: Option<&Theme>) -> Self {
-        theme
-            .and_then(|t| t.colors.get(&self))
-            .copied()
-            .unwrap_or(self)
-    }
-}

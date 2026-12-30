@@ -1,6 +1,6 @@
 # 进度、仪表与采样图
 
-这些 View 只读，可用 `color` 覆盖默认强调色。需要用户调值时用[滑块](controls.md)。
+这些 View 只读，可用 `color` 覆盖默认强调色。宿主 0.4.15 起可用[颜色引用](index.md#颜色与局部底面)，如 `ui.sparkline(values, { color = ui.color.adaptive("#64B5FF") })`。进度、圆环、滑块和采样图中表达数值的自适应前景默认使用 `series` 规则。需要用户调值时用[滑块](controls.md)。
 
 ## 时钟快照与进度绑定
 
@@ -62,7 +62,7 @@ local buffered = ui.progress(0.42, { buffer = 0.73, segments = 5 })
 
 `ui.progress(v, opts?)` 接受有限数或进度绑定，限制在 `[0, 1]`。
 
-- `track` 默认 `#FFFFFF1A`。`buffer` 是缓冲终点，限制在 `[v, 1]`。
+- `track` 为未完成轨道色，内置主题默认 `#FFFFFF1A`。`buffer` 是缓冲终点，限制在 `[v, 1]`。
 - `segments` 为 1–64 的整数，默认 1，段内连续填充。
 - `indeterminate = true` 时仍传有限数 `v`，忽略完成度和缓冲。宿主在可见时驱动短条往返。降低动态效果和预览时短条居中静止，加载环显示静态弧。
 
